@@ -515,6 +515,9 @@ struct KsSlot {
     // Every byte outside the selected values on this line, including controls,
     // spacing, targets, storage and quotes. Independent of value lengths.
     guard: Vec<String>,
+    // The `#name` in force on this line. A bare character id is not display
+    // text, so it has no row of its own; it still says who is speaking.
+    speaker: Option<String>,
 }
 
 /// Only these runtime handlers expose the named parameters as display text.
@@ -610,10 +613,18 @@ fn scenario_slots(text: &str) -> Vec<KsSlot> {
 fn scenario_slots_with_state(text: &str, mut state: ScanState) -> Vec<KsSlot> {
     let mut slots = Vec::new();
     let mut offset = 0;
+    let mut speaker: Option<String> = None;
     for (idx, physical) in text.split_inclusive('\n').enumerate() {
         let line = physical.strip_suffix('\n').unwrap_or(physical);
         let line = line.strip_suffix('\r').unwrap_or(line);
         let scan_state = state.clone();
+        if scan_state == ScanState::default() {
+            // `#` alone returns to narration; `#name:face` keeps the name.
+            if let Some(rest) = line.trim().strip_prefix('#') {
+                let name = rest.split(':').next().unwrap_or("").trim();
+                speaker = (!name.is_empty()).then(|| name.to_owned());
+            }
+        }
         let scan = scan_line(line, &mut state);
         let line_no = idx + 1;
         let first_slot = slots.len();
@@ -625,6 +636,7 @@ fn scenario_slots_with_state(text: &str, mut state: ScanState) -> Vec<KsSlot> {
                 line_range: offset..offset + line.len(),
                 scan_state: scan_state.clone(),
                 guard: Vec::new(),
+                speaker: speaker.clone(),
             });
         } else {
             let mut attributes = Vec::new();
@@ -637,6 +649,7 @@ fn scenario_slots_with_state(text: &str, mut state: ScanState) -> Vec<KsSlot> {
                         line_range: offset..offset + line.len(),
                         scan_state: scan_state.clone(),
                         guard: Vec::new(),
+                        speaker: speaker.clone(),
                     });
                 }
             }
@@ -649,6 +662,7 @@ fn scenario_slots_with_state(text: &str, mut state: ScanState) -> Vec<KsSlot> {
                         line_range: offset..offset + line.len(),
                         scan_state: scan_state.clone(),
                         guard: Vec::new(),
+                        speaker: speaker.clone(),
                     });
                 } else {
                     for (part, range) in scan.text.into_iter().enumerate() {
@@ -659,6 +673,7 @@ fn scenario_slots_with_state(text: &str, mut state: ScanState) -> Vec<KsSlot> {
                             line_range: offset..offset + line.len(),
                             scan_state: scan_state.clone(),
                             guard: Vec::new(),
+                            speaker: speaker.clone(),
                         });
                     }
                 }
@@ -705,6 +720,12 @@ fn entries_from_ks_bytes(bytes: &[u8], rel: &str, file_path: PathBuf) -> Result<
             entry
                 .metadata
                 .insert("tyrano_guard".into(), serde_json::json!(slot.guard));
+            if let (SlotKind::Dialogue | SlotKind::Text, Some(speaker)) = (slot.kind, slot.speaker)
+            {
+                entry
+                    .metadata
+                    .insert("speaker".into(), serde_json::json!(speaker));
+            }
             entry
         })
         .collect())
@@ -3153,6 +3174,47 @@ block comment body\r\n\
         assert!(
             bytes.starts_with(UTF8_BOM),
             "BOM must be preserved after inject"
+        );
+    }
+
+    #[test]
+    fn dialogue_rows_carry_the_speaker_in_force() {
+        let rows = entries_from_ks_bytes(
+            "#akane
+Hello.
+#Display Name:happy
+Second line.
+#
+Narration.
+[iscript]
+#notaspeaker
+[endscript]
+Still narration.
+"
+            .as_bytes(),
+            "scene1.ks",
+            PathBuf::from("scene1.ks"),
+        )
+        .unwrap();
+        let speakers: Vec<_> = rows
+            .iter()
+            .filter(|row| row.tags.iter().any(|tag| tag == "dialogue"))
+            .map(|row| {
+                (
+                    row.source.as_str(),
+                    row.metadata.get("speaker").and_then(|name| name.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            speakers,
+            [
+                ("Hello.", Some("akane")),
+                ("Second line.", Some("Display Name")),
+                ("Narration.", None),
+                ("Still narration.", None),
+            ],
+            "a bare id still names the speaker; `#` alone and script blocks do not"
         );
     }
 

@@ -215,6 +215,22 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_line_still_names_its_extracted_speaker() {
+        let db = Database::open_in_memory().unwrap();
+        let mut row = StringEntry::new("scene.ks#4", "Hello.", "scene.ks".into());
+        row.tags = vec![DIALOGUE_TAG.into()];
+        row.metadata
+            .insert("speaker".into(), serde_json::json!("akane"));
+        db.save_entries(std::slice::from_ref(&row)).unwrap();
+        let hints = build(&db, std::slice::from_ref(&row), DEFAULT_PREVIOUS_LINES);
+        assert!(
+            hints["scene.ks#4"].ends_with(r#"{"speaker":"akane"}"#),
+            "{hints:?}"
+        );
+        assert!(build(&db, &[row], 0).is_empty());
+    }
+
+    #[test]
     fn long_neighbours_are_cut_on_a_character_boundary() {
         let clipped = clip(&"あ".repeat(MAX_LINE_CHARS + 5));
         assert_eq!(clipped.chars().count(), MAX_LINE_CHARS + 1);
