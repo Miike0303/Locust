@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - AI providers now receive each dialogue line together with the lines around it in the same script (three before and one after by default, with saved translations and the speaker when the script names one), so pronouns, gender and tone follow the scene. `locust translate --dialogue-window <N>` changes the number of previous lines; `0` turns it off. Google, DeepL and Argos translate source text only and are unchanged.
+- Experimental support for Liar-soft visual novels: dialogue, speaker names and choices are read from the compiled `.gsc` scripts in `scr.xfl`, and a translated copy of the archive is written without touching the commands.
+- TyranoScript dialogue keeps the speaker named by the preceding `#name` line, including plain character ids.
 
 ## [0.3.0] - 2026-11-24
 

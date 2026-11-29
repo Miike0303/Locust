@@ -16,6 +16,7 @@
 //! | kirikiri | Replace / UTF-16LE scenario | None |
 //! | yuris | Replace / generated XOR-encrypted YSTB | None |
 //! | nscripter | Replace / 0.txt | None |
+//! | liarsoft | Replace / generated XFL with one GSC | Retained archive backup |
 //! | vntextpatch | Replace / JSON | None |
 //!
 //! PCK replacement retains an owned backup by design: single-edit checks verify
@@ -66,6 +67,7 @@ const PLUGINS: &[&str] = &[
     "kirikiri",
     "yuris",
     "nscripter",
+    "liarsoft",
     "vntextpatch",
 ];
 
@@ -315,6 +317,13 @@ fn fixture(id: &str, root: &Path) -> (PathBuf, PathBuf) {
             b"*define\r\ngame\r\n*start\r\n`Hello, traveler!`\r\nend\r\n".to_vec(),
             b"*start\n`A second story.`\n".to_vec(),
         ),
+        "liarsoft" => (
+            "",
+            "scr.xfl",
+            "grpo.xfl",
+            liar_xfl("Hello, traveler!"),
+            b"LB image archive stand-in".to_vec(),
+        ),
         "vntextpatch" => (
             "",
             "main.json",
@@ -332,6 +341,50 @@ fn fixture(id: &str, root: &Path) -> (PathBuf, PathBuf) {
 
 fn story(text: &str) -> Vec<u8> {
     format!("<!doctype html><meta name=\"application-name\" content=\"SugarCube\">\r\n<tw-storydata name=\"Test\"><tw-passagedata pid=\"1\" name=\"Start\" tags=\"\">{text}</tw-passagedata></tw-storydata>\r\n").into_bytes()
+}
+
+/// One GSC script (a speaker and one message) in an XFL archive.
+fn liar_xfl(text: &str) -> Vec<u8> {
+    let mut commands = vec![0u8; 30];
+    commands[0] = 0x51; // message: speaker index at +18, text index at +22
+    commands[18] = 1;
+    commands[22] = 2;
+    commands[26] = 1;
+    let mut offsets = Vec::new();
+    let mut pool = Vec::new();
+    for string in ["", "Keigo", text] {
+        offsets.extend_from_slice(&((pool.len() / 2) as u32).to_le_bytes());
+        pool.extend(string.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    let size = 36 + commands.len() + offsets.len() + pool.len();
+    let mut script = Vec::new();
+    for field in [
+        size,
+        36,
+        commands.len(),
+        offsets.len(),
+        pool.len() / 2,
+        0,
+        0,
+        0,
+        0,
+    ] {
+        script.extend_from_slice(&(field as u32).to_le_bytes());
+    }
+    script.extend(commands);
+    script.extend(offsets);
+    script.extend(pool);
+
+    let mut archive = b"LB ".to_vec();
+    archive.extend_from_slice(&40u32.to_le_bytes());
+    archive.extend_from_slice(&1u32.to_le_bytes());
+    let mut name = [0u8; 32];
+    name[..8].copy_from_slice(b"0000.gsc");
+    archive.extend_from_slice(&name);
+    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&(script.len() as u32).to_le_bytes());
+    archive.extend(script);
+    archive
 }
 
 fn utf16(text: &str) -> Vec<u8> {
@@ -484,7 +537,10 @@ fn single_edit(id: &str) {
     }
     for (path, bytes) in &after {
         if !game.before.contains_key(path) {
-            assert_eq!(id, "godot-dialogic", "{id}: unexpected new file {path:?}");
+            assert!(
+                matches!(id, "godot-dialogic" | "liarsoft"),
+                "{id}: unexpected new file {path:?}"
+            );
             assert_eq!(
                 Some(bytes),
                 game.before.get(&game.primary),
@@ -574,6 +630,7 @@ matrix! {
     tyrano => "tyrano",
     kirikiri => "kirikiri",
     nscripter => "nscripter",
+    liarsoft => "liarsoft",
     vntextpatch => "vntextpatch",
 }
 
