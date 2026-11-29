@@ -17,6 +17,7 @@
 //! | yuris | Replace / generated XOR-encrypted YSTB | None |
 //! | nscripter | Replace / 0.txt | None |
 //! | liarsoft | Replace / generated XFL with one GSC | Retained archive backup |
+//! | gswin | Replace / generated DataPack5 with one Scw5.x | Retained archive backup |
 //! | vntextpatch | Replace / JSON | None |
 //!
 //! PCK replacement retains an owned backup by design: single-edit checks verify
@@ -68,6 +69,7 @@ const PLUGINS: &[&str] = &[
     "yuris",
     "nscripter",
     "liarsoft",
+    "gswin",
     "vntextpatch",
 ];
 
@@ -324,6 +326,13 @@ fn fixture(id: &str, root: &Path) -> (PathBuf, PathBuf) {
             liar_xfl("Hello, traveler!"),
             b"LB image archive stand-in".to_vec(),
         ),
+        "gswin" => (
+            "",
+            "System.dat",
+            "Image.dat",
+            gswin_pack("Hello, traveler!"),
+            b"image archive stand-in".to_vec(),
+        ),
         "vntextpatch" => (
             "",
             "main.json",
@@ -384,6 +393,83 @@ fn liar_xfl(text: &str) -> Vec<u8> {
     archive.extend_from_slice(&0u32.to_le_bytes());
     archive.extend_from_slice(&(script.len() as u32).to_le_bytes());
     archive.extend(script);
+    archive
+}
+
+/// GsWin stream: literal-only LZSS, then XOR with the byte position.
+fn gswin_stream(raw: &[u8]) -> Vec<u8> {
+    let mut coded = Vec::new();
+    for chunk in raw.chunks(8) {
+        coded.push((1u16 << chunk.len()).wrapping_sub(1) as u8);
+        coded.extend_from_slice(chunk);
+    }
+    for (index, byte) in coded.iter_mut().enumerate() {
+        *byte ^= index as u8;
+    }
+    coded
+}
+
+/// One Scw5.x script (a single message record) in a DataPack5 archive.
+fn gswin_pack(text: &str) -> Vec<u8> {
+    let le = |value: usize| (value as u32).to_le_bytes();
+    // Message 0x1A8 with an integer argument and the text argument.
+    let words: [u32; 13] = [
+        0x1A8 | (52 << 16),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x1FF00,
+        1,
+        0,
+        0x1FF00,
+        16,
+        0,
+        0xFFF0,
+    ];
+    let record: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let mut pool = text.as_bytes().to_vec();
+    pool.push(0);
+    let mut payload = Vec::new();
+    payload.extend(le(0)); // record table: offset, size
+    payload.extend(le(record.len()));
+    payload.extend(le(0)); // string table: offset, length with terminator
+    payload.extend(le(pool.len()));
+    payload.extend(&record);
+    payload.extend(&pool);
+    let coded = gswin_stream(&payload);
+    let mut script = vec![0u8; 0x1C8];
+    script[..6].copy_from_slice(b"Scw5.x");
+    for (offset, value) in [
+        (0x18, payload.len()),
+        (0x1C, coded.len()),
+        (0x24, 1),
+        (0x28, 1),
+        (0x30, record.len()),
+        (0x34, pool.len()),
+    ] {
+        script[offset..offset + 4].copy_from_slice(&le(value));
+    }
+    script.extend(coded);
+    script.resize(script.len().next_multiple_of(4), 0);
+
+    let mut entry = vec![0u8; 104];
+    entry[..3].copy_from_slice(b"S01");
+    entry[68..72].copy_from_slice(&le(0x1C8 + gswin_stream(&payload).len()));
+    let index = gswin_stream(&entry);
+    let mut archive = vec![0u8; 0x800];
+    archive[..9].copy_from_slice(b"DataPack5");
+    for (offset, value) in [
+        (0x34, index.len()),
+        (0x3C, 1),
+        (0x40, 0x800),
+        (0x44, 0x800 + script.len()),
+    ] {
+        archive[offset..offset + 4].copy_from_slice(&le(value));
+    }
+    archive.extend(script);
+    archive.extend(index);
     archive
 }
 
@@ -538,7 +624,7 @@ fn single_edit(id: &str) {
     for (path, bytes) in &after {
         if !game.before.contains_key(path) {
             assert!(
-                matches!(id, "godot-dialogic" | "liarsoft"),
+                matches!(id, "godot-dialogic" | "liarsoft" | "gswin"),
                 "{id}: unexpected new file {path:?}"
             );
             assert_eq!(
@@ -631,6 +717,7 @@ matrix! {
     kirikiri => "kirikiri",
     nscripter => "nscripter",
     liarsoft => "liarsoft",
+    gswin => "gswin",
     vntextpatch => "vntextpatch",
 }
 

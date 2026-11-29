@@ -25,6 +25,7 @@ mod util;
 pub mod vntextpatch;
 pub mod wolf_rpg;
 // tyrano before kirikiri: both may see loose .ks; Tyrano claims data/scenario/ + tyrano/ trees.
+pub mod gswin;
 pub mod kirikiri;
 pub mod kirikiri_xp3;
 pub mod liarsoft;
@@ -58,6 +59,7 @@ pub fn default_registry() -> FormatRegistry {
     r.register(Box::new(yuris::YurisPlugin::new()));
     r.register(Box::new(nscripter::NScripterPlugin::new()));
     r.register(Box::new(liarsoft::LiarSoftPlugin::new()));
+    r.register(Box::new(gswin::GsWinPlugin::new()));
     // vntextpatch last: only claims folders of {"message":...} JSON, so it
     // never shadows a real game format detected above.
     r.register(Box::new(vntextpatch::VnTextPatchPlugin::new()));
