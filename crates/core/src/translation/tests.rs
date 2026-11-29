@@ -5861,3 +5861,106 @@ async fn source_only_mt_receives_mv_message_soft_wraps_joined() {
         vec!["A sword forged\nin dragon fire".to_string()]
     );
 }
+
+fn dialogue_window_rows() -> Vec<StringEntry> {
+    let row = |id: &str, source: &str, file: &str, tag: Option<&str>| {
+        let mut row = StringEntry::new(id, source, PathBuf::from(file));
+        row.tags = tag.into_iter().map(String::from).collect();
+        row
+    };
+    let mut opening = row("s.ks#kag:2", "Good morning", "s.ks", Some("dialogue"));
+    opening.translation = Some("Buenos dias".into());
+    opening.status = StringStatus::Translated;
+    vec![
+        opening,
+        row("s.ks#kag:3", "Menu label", "s.ks", None),
+        row("s.ks#kag:9", "You are late", "s.ks", Some("dialogue")),
+        row("s.ks#kag:10:attr:0:text", "Akane", "s.ks", Some("speaker")),
+        row("s.ks#kag:10", "Sorry about that", "s.ks", Some("dialogue")),
+        row("s.ks#kag:11", "Never mind", "s.ks", Some("dialogue")),
+        row("t.ks#kag:9", "Other script", "t.ks", Some("dialogue")),
+    ]
+}
+
+async fn dialogue_window_contexts(
+    provider_id: &'static str,
+    dialogue_window: usize,
+) -> HashMap<String, Option<String>> {
+    let (db, glossary) = setup();
+    let rows = dialogue_window_rows();
+    db.save_entries(&rows).unwrap();
+    let provider = Arc::new(RepeatedProvider {
+        id: provider_id,
+        ..RepeatedProvider::new(RepeatedReply::Success)
+    });
+    let manager = TranslationManager::new(provider.clone(), db, glossary);
+    let (tx, _rx) = mpsc::channel(100);
+    let pending = rows
+        .into_iter()
+        .filter(|row| row.status == StringStatus::Pending)
+        .collect();
+    manager
+        .translate_entries(
+            pending,
+            TranslationOptions {
+                use_memory: false,
+                use_glossary: false,
+                dialogue_window,
+                ..Default::default()
+            },
+            tx,
+            "window".into(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let calls = provider.calls.lock().unwrap();
+    calls
+        .iter()
+        .flatten()
+        .map(|request| (request.entry_id.clone(), request.context.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn dialogue_records_carry_their_script_neighbours_in_script_order() {
+    let contexts = dialogue_window_contexts("repeat-test", 3).await;
+    let context = contexts["s.ks#kag:10"].as_deref().unwrap();
+    let (_, json) = context
+        .split_once("tone and continuity): ")
+        .expect("dialogue window hint");
+    let window: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        window,
+        serde_json::json!({
+            "speaker": "Akane",
+            "before": [
+                {"source": "Good morning", "translation": "Buenos dias"},
+                {"source": "You are late"},
+                {"speaker": "Akane"},
+            ],
+            "after": [{"source": "Never mind"}],
+        }),
+        "numeric script order, saved translations, same file, dialogue and speaker rows only"
+    );
+    assert_eq!(
+        contexts["s.ks#kag:3"], None,
+        "a row that is not dialogue gets no window"
+    );
+    assert!(!contexts["t.ks#kag:9"]
+        .as_deref()
+        .unwrap_or_default()
+        .contains("DIALOGUE WINDOW"));
+}
+
+#[tokio::test]
+async fn dialogue_window_is_off_when_disabled_or_for_source_only_providers() {
+    for (provider, lines) in [("repeat-test", 0), ("google", 3)] {
+        let contexts = dialogue_window_contexts(provider, lines).await;
+        assert_eq!(contexts.len(), 6, "{provider}: every pending row is sent");
+        assert!(
+            contexts.values().all(Option::is_none),
+            "{provider} with {lines} lines must send no window: {contexts:?}"
+        );
+    }
+}

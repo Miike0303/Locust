@@ -44,6 +44,7 @@ pub(crate) async fn cmd_translate(
     no_memory: bool,
     allow_partial: bool,
     allow_lossy_binary_fit: bool,
+    dialogue_window: Option<usize>,
     fallback: Vec<String>,
     cost_limit: Option<f64>,
     context: Option<String>,
@@ -60,6 +61,8 @@ pub(crate) async fn cmd_translate(
         target_lang: target,
         use_memory: !no_memory,
         allow_lossy_binary_fit,
+        dialogue_window: dialogue_window
+            .unwrap_or_else(|| TranslationOptions::default().dialogue_window),
         cost_limit_usd: cost_limit,
         game_context: context,
         file_paths: (!files.is_empty()).then_some(files),

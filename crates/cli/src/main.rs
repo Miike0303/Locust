@@ -69,6 +69,10 @@ enum Commands {
         /// Allow mechanical truncation/accent folding of oversized binary text
         #[arg(long)]
         allow_lossy_binary_fit: bool,
+        /// Script lines before each dialogue line sent as read-only context to
+        /// AI providers (default 3; 0 disables). Ignored by google, deepl, argos
+        #[arg(long)]
+        dialogue_window: Option<usize>,
         /// Providers to fall back to (in order) when the primary stops making
         /// progress — e.g. --fallback deepseek,lmstudio
         #[arg(long, value_delimiter = ',')]
@@ -478,6 +482,7 @@ async fn run() -> anyhow::Result<()> {
             no_memory,
             allow_partial,
             allow_lossy_binary_fit,
+            dialogue_window,
             fallback,
             cost_limit,
             context,
@@ -497,6 +502,7 @@ async fn run() -> anyhow::Result<()> {
                 no_memory,
                 allow_partial,
                 allow_lossy_binary_fit,
+                dialogue_window,
                 fallback,
                 cost_limit,
                 context,

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- AI providers now receive each dialogue line together with the lines around it in the same script (three before and one after by default, with saved translations and the speaker when the script names one), so pronouns, gender and tone follow the scene. `locust translate --dialogue-window <N>` changes the number of previous lines; `0` turns it off. Google, DeepL and Argos translate source text only and are unchanged.
+
 ## [0.3.0] - 2026-11-24
 
 ### Added

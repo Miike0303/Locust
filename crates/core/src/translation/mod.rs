@@ -1,4 +1,5 @@
 mod batching;
+mod dialogue_window;
 mod manager;
 mod protection;
 mod provider;

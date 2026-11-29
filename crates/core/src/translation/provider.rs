@@ -90,6 +90,14 @@ pub struct TranslationOptions {
     /// Explicit opt-in: mechanical shortening can destroy meaning.
     #[serde(default)]
     pub allow_lossy_binary_fit: bool,
+    /// Script lines before each dialogue record sent as read-only context to
+    /// providers that accept instructions. Zero disables the window.
+    #[serde(default = "default_dialogue_window")]
+    pub dialogue_window: usize,
+}
+
+fn default_dialogue_window() -> usize {
+    super::dialogue_window::DEFAULT_PREVIOUS_LINES
 }
 
 impl Default for TranslationOptions {
@@ -111,6 +119,7 @@ impl Default for TranslationOptions {
             file_priority: Vec::new(),
             max_batch_tokens: default_max_batch_tokens(),
             allow_lossy_binary_fit: false,
+            dialogue_window: default_dialogue_window(),
         }
     }
 }
@@ -226,6 +235,9 @@ pub struct TranslationOptionsRequest {
     pub max_batch_tokens: Option<Option<usize>>,
     #[serde(default)]
     pub allow_lossy_binary_fit: bool,
+    /// Missing keeps the default window; zero disables it.
+    #[serde(default)]
+    pub dialogue_window: Option<usize>,
 }
 
 fn deserialize_batch_token_override<'de, D>(
@@ -262,6 +274,7 @@ impl TranslationOptionsRequest {
             entry_ids: self.entry_ids,
             file_priority: self.file_priority,
             allow_lossy_binary_fit: self.allow_lossy_binary_fit,
+            dialogue_window: self.dialogue_window.unwrap_or(defaults.dialogue_window),
         }
     }
 }
@@ -283,6 +296,7 @@ impl From<TranslationOptions> for TranslationOptionsRequest {
             entry_ids: options.entry_ids,
             file_priority: options.file_priority,
             allow_lossy_binary_fit: options.allow_lossy_binary_fit,
+            dialogue_window: Some(options.dialogue_window),
         }
     }
 }

@@ -9,6 +9,7 @@ pub(super) fn default_max_batch_tokens() -> Option<usize> {
 pub(super) fn translation_batches<'a>(
     entries: &'a [StringEntry],
     opts: &TranslationOptions,
+    windows: &std::collections::HashMap<String, String>,
 ) -> Vec<&'a [StringEntry]> {
     let mut batches = Vec::new();
     let mut start = 0;
@@ -19,6 +20,7 @@ pub(super) fn translation_batches<'a>(
             .len()
             .saturating_add(entry.context.as_ref().map_or(0, String::len))
             .saturating_add(opts.game_context.as_ref().map_or(0, String::len))
+            .saturating_add(windows.get(&entry.id).map_or(0, String::len))
             .div_ceil(3)
             .saturating_add(128);
         if index > start
@@ -99,7 +101,7 @@ mod tests {
             max_batch_tokens: Some(270),
             ..Default::default()
         };
-        let batches = translation_batches(&entries, &opts);
+        let batches = translation_batches(&entries, &opts, &Default::default());
         assert_eq!(
             batches.iter().map(|b| b.len()).collect::<Vec<_>>(),
             vec![1, 1, 2]

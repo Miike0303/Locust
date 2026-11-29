@@ -1283,7 +1283,15 @@ impl TranslationManager {
             }
         }
         let (representatives, repeated) = RepeatedSources::collect(remaining);
-        let chunks = translation_batches(&representatives, &opts);
+        // After dedup: repeated lines share one request and one window, and the
+        // window never splits a repeated-source group. Source-only MT cannot
+        // read it.
+        let windows = if self.provider.supports_instructions() {
+            super::dialogue_window::build(&self.db, &representatives, opts.dialogue_window)
+        } else {
+            HashMap::new()
+        };
+        let chunks = translation_batches(&representatives, &opts, &windows);
         let mut chunk_iter: std::collections::VecDeque<_> = chunks.into();
         let mut cancelled = false;
         let mut budget_error = None;
@@ -1317,6 +1325,12 @@ impl TranslationManager {
                             (None, Some(gc)) => Some(gc.clone()),
                             (None, None) => None,
                         };
+                        if let Some(window) = windows.get(&entry.id) {
+                            context = Some(match context {
+                                Some(c) => format!("{c} | {window}"),
+                                None => window.clone(),
+                            });
+                        }
                         // Binary-slot engines (Unity/Unreal/Wolf): hint the model to stay
                         // within the inject byte budget for this string.
                         let mut slot_budget: Option<(String, usize)> = None;
