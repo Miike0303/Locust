@@ -7,15 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- AI providers now receive each dialogue line together with the lines around it in the same script (three before and one after by default, with saved translations and the speaker when the script names one), so pronouns, gender and tone follow the scene. `locust translate --dialogue-window <N>` changes the number of previous lines; `0` turns it off, and the translation dialog has a matching "Send nearby lines as context" switch. Google, DeepL and Argos translate source text only and are unchanged.
-- Experimental support for Liar-soft visual novels: dialogue, speaker names and choices are read from the compiled `.gsc` scripts in `scr.xfl`, and a translated copy of the archive is written without touching the commands.
-- Experimental support for GsWin visual novels: messages, speaker names, choices and scene titles are read from the `Scw5.x` scripts in a `DataPack5` archive. Its strings are CP932, so a translation with characters outside it, such as Spanish accents, is reported and left out instead of being altered.
-- Experimental support for KiriKiri compiled scenes: dialogue is read from loose PSB `.scn` files in a game folder or its `unencrypted` folder, with the speaker as context. Protected XP3 archives are still not opened.
-- TyranoScript dialogue keeps the speaker named by the preceding `#name` line, including plain character ids.
-
-## [0.3.0] - 2026-11-24
+## [0.3.0] - 2026-11-29
 
 ### Added
 
@@ -32,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Patch packaging, URL download/apply, rollback, backup listing/restoration and restoration previews across CLI and desktop workflows; optional distribution-entry preparation and faster patch compression options.
 - English and Spanish desktop interface languages, separate from the translation target.
 - Standalone CLI binaries for Windows x64, macOS ARM64/x64 and Linux x64, so players can apply patches without the desktop app.
+- AI providers now receive each dialogue line together with the lines around it in the same script (three before and one after by default, with saved translations and the speaker when the script names one), so pronouns, gender and tone follow the scene. `locust translate --dialogue-window <N>` changes the number of previous lines; `0` turns it off, and the translation dialog has a matching "Send nearby lines as context" switch. Google, DeepL and Argos translate source text only and are unchanged.
+- Experimental support for Liar-soft visual novels: dialogue, speaker names and choices are read from the compiled `.gsc` scripts in `scr.xfl`, and a translated copy of the archive is written without touching the commands.
+- Experimental support for GsWin visual novels: messages, speaker names, choices and scene titles are read from the `Scw5.x` scripts in a `DataPack5` archive. Its strings are CP932, so a translation with characters outside it, such as Spanish accents, is reported and left out instead of being altered.
+- Experimental support for KiriKiri compiled scenes: dialogue is read from loose PSB `.scn` files in a game folder or its `unencrypted` folder, with the speaker as context. Protected XP3 archives are still not opened.
+- TyranoScript dialogue keeps the speaker named by the preceding `#name` line, including plain character ids.
 
 ### Changed
 
