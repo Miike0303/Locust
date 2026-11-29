@@ -182,10 +182,11 @@ for (const kind of ["modal", "queue"] as const) {
     }
     if (kind === "modal") {
       const switches = nodes(form(kind)).filter(n => n.type === "input" && n.props.type === "checkbox");
-      assert.equal(switches.length, 2); switches.forEach(n => n.props.onChange({ target: { checked: false } }));
+      assert.equal(switches.length, 3); switches.forEach(n => n.props.onChange({ target: { checked: false } }));
     }
     const options = { source_lang: "ja", target_lang: "en", game_context: "Local context", batch_size: 7, max_concurrent: 4,
-      cost_limit_usd: 2.5, use_glossary: kind !== "modal", use_memory: kind !== "modal", skip_approved: true };
+      cost_limit_usd: 2.5, use_glossary: kind !== "modal", use_memory: kind !== "modal", skip_approved: true,
+      ...(kind === "modal" ? { dialogue_window: 0 } : {}) };
     const pending = estimate(kind).refresh();
     assert.equal(start(kind).props.disabled, true); await start(kind).props.onClick(); assert.deepEqual(h.starts, []);
     assert.deepEqual(h.calls, [{ provider_id: "mock", options }]);

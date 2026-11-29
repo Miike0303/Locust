@@ -1033,6 +1033,8 @@ export const es: Record<keyof typeof en, string> = {
   "translate.useGlossary": "Usar glosario",
   "translate.manageGlossary": "Gestionar glosario",
   "translate.useMemory": "Usar memoria",
+  "translate.dialogueContext": "Enviar líneas cercanas como contexto",
+  "translate.dialogueContextHint": "Los proveedores de IA reciben también las líneas que rodean cada línea de diálogo y su hablante, para que los pronombres y el tono sigan la escena. Consume más tokens. Google, DeepL y Argos lo ignoran.",
   "translate.grokThroughputPreset": "Usar ajuste rápido de Grok",
   "translate.batchSize": "Tamaño de lote",
   "translate.parallelRequests": "Peticiones en paralelo",

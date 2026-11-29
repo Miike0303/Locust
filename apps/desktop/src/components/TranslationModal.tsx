@@ -102,6 +102,7 @@ export default function TranslationModal({
 	const [gameContext, setGameContext] = useState("");
 	const [useGlossary, setUseGlossary] = useState(true);
 	const [useMemory, setUseMemory] = useState(true);
+	const [dialogueContext, setDialogueContext] = useState(true);
 	const [scope, setScope] = useState<"all" | "selected" | "files">("all");
 	const [scopeFiles, setScopeFiles] = useState<string[]>([]);
 	const [priorityFiles, setPriorityFiles] = useState("");
@@ -195,7 +196,9 @@ export default function TranslationModal({
 			entryIds: scope === "selected" ? selectedRows : undefined,
 			filePriority: priorityFiles.split(/\r?\n/).filter(path => path.length > 0),
 		});
-		return { ...base, options: { ...base.options, use_glossary: useGlossary, use_memory: useMemory } };
+		// Omitted keeps the backend default; only an explicit opt-out is sent.
+		const context = dialogueContext ? {} : { dialogue_window: 0 };
+		return { ...base, options: { ...base.options, use_glossary: useGlossary, use_memory: useMemory, ...context } };
 	};
 	const step = translationModalStep({ isTranslating, snapshot: jobSnapshot });
 	const estimate = useTranslationEstimate({ enabled: open && step === "configure", config, buildParams });
@@ -574,6 +577,14 @@ export default function TranslationModal({
 										onChange={(e) => setUseMemory(e.target.checked)}
 									/>{" "}
 									{t("translate.useMemory")}
+								</label>
+								<label className="flex items-center gap-2 text-body" title={t("translate.dialogueContextHint")}>
+									<input
+										type="checkbox"
+										checked={dialogueContext}
+										onChange={(e) => setDialogueContext(e.target.checked)}
+									/>{" "}
+									{t("translate.dialogueContext")}
 								</label>
 							</div>
 	                        {(providerId === "grok" || providerId === "grok-sub") && (

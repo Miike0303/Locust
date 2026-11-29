@@ -105,6 +105,33 @@ for (const locale of ["en", "es"] as const) {
   });
 }
 
+for (const locale of ["en", "es"] as const) {
+  test(`nearby-line context is on by default in ${locale}`, async () => {
+    h.locale = locale; setLocale(locale);
+    const checkbox = (tree: any) => find(
+      find(tree, node => node.type === "label" && text(node).includes(t("translate.dialogueContext"))),
+      node => node.type === "input",
+    );
+    let tree = render();
+    assert.equal(checkbox(tree).props.checked, true);
+    await start(tree).props.onClick();
+    assert.equal("dialogue_window" in h.calls[0].options, false, "default leaves the backend window in force");
+  });
+  test(`unchecking nearby-line context sends a zero window in ${locale}`, async () => {
+    h.locale = locale; setLocale(locale);
+    const checkbox = (tree: any) => find(
+      find(tree, node => node.type === "label" && text(node).includes(t("translate.dialogueContext"))),
+      node => node.type === "input",
+    );
+    let tree = render();
+    checkbox(tree).props.onChange({ target: { checked: false } });
+    tree = render();
+    assert.equal(checkbox(tree).props.checked, false);
+    await start(tree).props.onClick();
+    assert.equal(h.calls[0].options.dialogue_window, 0);
+  });
+}
+
 test("selected rows submit the captured IDs without file scope", async () => {
   const selectedIds = ["a", "b"];
   let tree = render({ selectedIds }); radio(tree, "selected").props.onChange();

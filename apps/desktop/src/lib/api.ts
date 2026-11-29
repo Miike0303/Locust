@@ -274,6 +274,8 @@ export interface TranslationStartParams {
     max_concurrent?: number; max_batch_tokens?: number | null; cost_limit_usd: number | null;
     game_context: string | null; use_glossary: boolean;
     use_memory: boolean; skip_approved: boolean;
+    /** Script lines before each dialogue line sent as context; 0 disables. Omitted = backend default. */
+    dialogue_window?: number;
     /** Exact catalog selectors intersect. Omitted = all; [] = none. */
     file_paths?: string[];
     entry_ids?: string[];

@@ -1052,6 +1052,8 @@ export const en = {
   "translate.useGlossary": "Use glossary",
   "translate.manageGlossary": "Manage glossary",
   "translate.useMemory": "Use memory",
+  "translate.dialogueContext": "Send nearby lines as context",
+  "translate.dialogueContextHint": "AI providers also receive the lines around each dialogue line and its speaker, so pronouns and tone follow the scene. Uses more tokens. Google, DeepL and Argos ignore it.",
   "translate.grokThroughputPreset": "Use fast Grok settings",
   "translate.batchSize": "Batch size",
   "translate.parallelRequests": "Parallel requests",
