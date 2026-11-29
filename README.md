@@ -63,6 +63,7 @@ saved rows absent from that incomplete extraction.
 | **KiriKiri / KAG**        | `.ks`, `.xp3`    | Loose + XP3; FE FE 0/1/2 (zlib); patch.xp3 write; no cxdec |
 | **YU-RIS**                | `.ybn`, `.ypf`   | Loose YSTB + YPF unpack/repack (common versions); synthetic + real-game YSTB |
 | **NScripter / ONScripter**| `0.txt`, `nscr_sec.dat`, `nscript.dat` | Shift-JIS; rot5 / XOR 0x84; synthetic; no NSA / nscript.___ |
+| **KiriKiri compiled scenes**| loose PSB `.scn` (game folder or its `unencrypted` folder) | UTF-8; dialogue text with speaker context; names and choices not rewritten; protected XP3 archives are not opened; one dumped scene measured; not launched |
 | **Liar-soft**| `scr.xfl` (`.gsc` scripts) | UTF-16; messages, speakers and choices; one real game measured; not launched with a rebuilt archive |
 | **GsWin**| `DataPack5` archive of `Scw5.x` scripts (`System.dat`) | CP932; messages, speakers, choices, titles; text outside CP932 (Spanish accents) is refused; one real game measured; not launched |
 | **Godot / Dialogic**      | `.pck`           | Selected standalone Godot 4.0–4.4 PCK v2 and Godot 4.5+ PCK v3 with supported stock Dialogic timelines; archive-only Replace. Experimental; Godot 4.4/v3 profiles have synthetic-fixture coverage only, with no verified real game or engine launch. See [support limits](docs/GODOT-DIALOGIC.md). |

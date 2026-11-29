@@ -14,6 +14,7 @@
 //! | qsp | Replace / generated UTF-16LE QSPGAME | None |
 //! | tyrano | Replace / loose scenario | None |
 //! | kirikiri | Replace / UTF-16LE scenario | None |
+//! | kirikiri-scn | Replace / generated PSB scene (checked-in fixture) | None |
 //! | yuris | Replace / generated XOR-encrypted YSTB | None |
 //! | nscripter | Replace / 0.txt | None |
 //! | liarsoft | Replace / generated XFL with one GSC | Retained archive backup |
@@ -66,6 +67,7 @@ const PLUGINS: &[&str] = &[
     "qsp",
     "tyrano",
     "kirikiri",
+    "kirikiri-scn",
     "yuris",
     "nscripter",
     "liarsoft",
@@ -304,6 +306,14 @@ fn fixture(id: &str, root: &Path) -> (PathBuf, PathBuf) {
             "other.ks",
             utf16("*start\r\nHello, traveler![p]\r\n"),
             utf16("*other\nA second story.[p]\n"),
+        ),
+        // Written by the ignored `write_identity_matrix_fixture` unit test.
+        "kirikiri-scn" => (
+            "",
+            "unencrypted/sc_0_pr00.txt.scn",
+            "unencrypted/readme.txt",
+            include_bytes!("fixtures/kirikiri_scn_minimal.scn").to_vec(),
+            b"dumped files".to_vec(),
         ),
         "yuris" => (
             "",
@@ -715,6 +725,7 @@ matrix! {
     qsp => "qsp",
     tyrano => "tyrano",
     kirikiri => "kirikiri",
+    kirikiri_scn => "kirikiri-scn",
     nscripter => "nscripter",
     liarsoft => "liarsoft",
     gswin => "gswin",

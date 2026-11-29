@@ -13,7 +13,7 @@ Six Cargo members (`Cargo.toml:2-9`), workspace package version **0.3.0** (`Carg
 | Crate | Role | Entry |
 |---|---|---|
 | `crates/core` | models, SQLite, `FormatPlugin` trait, translation engine (retry + rate limit), validation, placeholders, patch pack/apply/rollback, injection transactions, fonts, export | `crates/core/src/lib.rs:1-19` |
-| `crates/formats` | 17 format plugins | `default_registry()` `crates/formats/src/lib.rs:38-62` |
+| `crates/formats` | 18 format plugins | `default_registry()` `crates/formats/src/lib.rs:38-62` |
 | `crates/providers` | translation providers | `default_registry(&AppConfig)` `crates/providers/src/lib.rs:110-252` |
 | `crates/server` | Axum JSON + WS API, loopback by default | `create_router` `crates/server/src/lib.rs:486`, bind `:549-568` |
 | `crates/cli` | `locust` binary; use `locust --help` for subcommands | enum `crates/cli/src/main.rs:80-380` |

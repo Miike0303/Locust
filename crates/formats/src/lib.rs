@@ -27,6 +27,7 @@ pub mod wolf_rpg;
 // tyrano before kirikiri: both may see loose .ks; Tyrano claims data/scenario/ + tyrano/ trees.
 pub mod gswin;
 pub mod kirikiri;
+pub mod kirikiri_scn;
 pub mod kirikiri_xp3;
 pub mod liarsoft;
 pub mod nscripter;
@@ -53,6 +54,9 @@ pub fn default_registry() -> FormatRegistry {
     // html-game must be AFTER sugarcube (more specific wins first)
     r.register(Box::new(html_game::HtmlGamePlugin::new()));
     r.register(Box::new(qsp::QspPlugin::new()));
+    // Compiled scenes before kirikiri: a game whose scenario is PSB `.scn`
+    // files has only system scripts as `.ks`.
+    r.register(Box::new(kirikiri_scn::KirikiriScnPlugin::new()));
     // tyrano before kirikiri so TyranoBuilder dirs are not claimed as KiriKiri.
     r.register(Box::new(tyrano::TyranoPlugin::new()));
     r.register(Box::new(kirikiri::KirikiriPlugin::new()));
