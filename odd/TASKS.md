@@ -1,5 +1,9 @@
 # Current task index
 
+## Release v0.3.0 published (2026-11-29)
+
+Owner **"ppublica la nueva version"**: tag `v0.3.0` on `da603e7`, CI [46320215133](https://github.com/Miike0303/Locust/actions/runs/46320215133) green on that commit (one Ubuntu rerun for a timing flake), release run [46325680174](https://github.com/Miike0303/Locust/actions/runs/46325680174) succeeded and [v0.3.0](https://github.com/Miike0303/Locust/releases/tag/v0.3.0) is public and latest with signed installers, CLI binaries and the updater manifest. Evidence in [VN context and engines](tasks/vn-context-and-engines.md) L14. Not verified: installing or auto-updating from the published assets. This supersedes the "prepared but not released" notes below.
+
 ## VN dialogue context and engine coverage (2026-11-29, current)
 
 Owner **"hazlo ambos, un /goal hasta que termines y quede al 100% listo, no pares hasta entonces"** owns [VN context and engines](tasks/vn-context-and-engines.md) on branch `feat/vn-dialogue-context`, delivered: hosted CI 46316517211 passed on `2c3da2a` and `main` was fast-forwarded (non-force) to `2efb8b2`, which also brings the release-dating commit `07344b2`. Five gates green (Rust 3801/0/43, frontend 1840/0): AI providers receive each dialogue line with its script neighbours and speaker (`dbbca4f`, UI switch `3521e54`), Tyrano keeps the speaker in force (`5bc13ab`), and two new Experimental plugins open the owner's games that extracted nothing: Liar-soft `scr.xfl` / `.gsc` (`c841133`, UBAI Again) and GsWin `DataPack5` / `Scw5.x` (`2dfc55c`, Nozokibeya). Loose KiriKiri PSB `.scn` scenes are read too (e70ebbd): Motto Haramase is Hxv4-protected, so only scenes dumped into `unencrypted/` are reachable (one today). Open: GsWin and YU-RIS store CP932, so accented Spanish is still refused; no live-provider run and no game launched with a rebuilt archive.
