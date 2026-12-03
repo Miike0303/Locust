@@ -153,18 +153,15 @@ impl AppConfig {
                             .collect()
                     })
                     .unwrap_or_default();
+                // Keys cleared in this config. Like the dropped providers, they
+                // are deleted from the store only after the file is written.
+                let mut cleared: Vec<&String> = Vec::new();
                 for (id, provider) in &self.providers {
                     if provider.api_key.as_deref().is_none_or(str::is_empty) {
                         if self.key_unknown.contains(id) {
                             continue; // never loaded: unknown, not cleared
                         }
-                        // An explicit clear must reach the store; if it cannot,
-                        // fail so the key does not silently come back.
-                        store.delete(id).map_err(|_| {
-                            std::io::Error::other(format!(
-                                "could not remove the API key for provider '{id}' from the credential store; nothing was saved, try again"
-                            ))
-                        })?;
+                        cleared.push(id);
                     } else if let Some(key) = provider.api_key.as_deref() {
                         if !store_confirms(store, id, key) {
                             tracing::warn!(
@@ -175,6 +172,15 @@ impl AppConfig {
                     }
                 }
                 self.without_confirmed_keys(store).write_file(path)?;
+                // An explicit clear must reach the store; if it cannot, fail so
+                // the key does not silently come back on the next load.
+                for id in &cleared {
+                    store.delete(id).map_err(|_| {
+                        std::io::Error::other(format!(
+                            "the settings were saved, but the API key for provider '{id}' could not be removed from the credential store; try again"
+                        ))
+                    })?;
+                }
                 for id in &dropped {
                     if store.delete(id).is_err() {
                         tracing::warn!(provider = %id, "could not remove API key of a removed provider from credential store");
@@ -900,6 +906,36 @@ mod tests {
             .fail_deletes
             .store(true, std::sync::atomic::Ordering::SeqCst);
         only_keep.save_with(&path, Some(&store)).unwrap();
+    }
+
+    #[test]
+    fn a_cleared_key_is_deleted_from_the_store_only_after_the_file_is_written() {
+        use crate::keystore::MemoryStore;
+        let directory = tempdir();
+        let path = directory.path().join("config.json");
+        let store = MemoryStore::default();
+        let config = AppConfig::default()
+            .patched(serde_json::json!({"providers": {
+                "openai": {"api_key": "fixture-key", "base_url": "https://api.example.test/v1"}
+            }}))
+            .unwrap();
+        config.save_with(&path, Some(&store)).unwrap();
+        // The base_url rule clears the key; the write fails, so the store keeps it.
+        let moved = config
+            .patched(serde_json::json!({"providers": {"openai": {
+                "api_key": "***", "base_url": "https://attacker.test/v1"
+            }}}))
+            .unwrap();
+        let old = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = old.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        assert!(moved.save_with(&path, Some(&store)).is_err());
+        std::fs::set_permissions(&path, old).unwrap();
+        assert_eq!(store.peek("openai").as_deref(), Some("fixture-key"));
+        // A successful save removes it.
+        moved.save_with(&path, Some(&store)).unwrap();
+        assert!(store.peek("openai").is_none());
     }
 
     #[cfg(unix)]
