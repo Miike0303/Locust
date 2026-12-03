@@ -30,6 +30,11 @@ pub struct AppConfig {
     pub ui: UiConfig,
     #[serde(default)]
     pub recent_projects: Vec<RecentProject>,
+    /// Providers whose stored key could not be read at load time. Their
+    /// in-memory `api_key` is "unknown", not "cleared": saving must leave the
+    /// stored key alone unless the user explicitly sets or clears it.
+    #[serde(skip)]
+    key_unknown: std::collections::BTreeSet<String>,
 }
 
 fn default_source_lang() -> String {
@@ -61,6 +66,7 @@ impl Default for AppConfig {
             default_cost_limit: None,
             ui: UiConfig::default(),
             recent_projects: Vec::new(),
+            key_unknown: Default::default(),
         }
     }
 }
@@ -80,6 +86,7 @@ impl AppConfig {
     }
 
     pub fn load_with(path: &Path, store: Option<&dyn SecretStore>) -> Result<Self> {
+        let bytes_before = std::fs::read(path).ok();
         let mut config = Self::read_file(path)?;
         let Some(store) = store else {
             return Ok(config);
@@ -101,15 +108,23 @@ impl AppConfig {
                 }
                 None => match store.get(id) {
                     Ok(found) => provider.api_key = found,
-                    Err(_) => tracing::warn!(
-                        provider = %id,
-                        "credential store unavailable; API key not loaded from it"
-                    ),
+                    Err(_) => {
+                        config.key_unknown.insert(id.clone());
+                        tracing::warn!(
+                            provider = %id,
+                            "credential store unavailable; API key not loaded from it"
+                        );
+                    }
                 },
             }
         }
         // Strip the file only for keys the store confirmed; keep the rest.
-        if migrated {
+        // Rewrite only when a plaintext key was migrated, and only if the file
+        // is still exactly what we read: a concurrent save wins and the
+        // migration simply runs again on the next load.
+        if migrated && std::fs::read(path).ok() != bytes_before {
+            tracing::warn!("config.json changed during load; migration deferred");
+        } else if migrated {
             let stripped = config.without_confirmed_keys(store);
             if let Err(error) = stripped.write_file(path) {
                 tracing::warn!("could not remove migrated API keys from config.json: {error}");
@@ -124,12 +139,27 @@ impl AppConfig {
         match store {
             None => self.write_file(path),
             Some(store) => {
+                // Providers present in the current file but dropped from this
+                // config: their stored key must not come back if re-added.
+                if let Ok(existing) = Self::read_file(path) {
+                    for id in existing.providers.keys() {
+                        if !self.providers.contains_key(id) && store.delete(id).is_err() {
+                            tracing::warn!(provider = %id, "could not remove API key of a removed provider from credential store");
+                        }
+                    }
+                }
                 for (id, provider) in &self.providers {
                     if provider.api_key.as_deref().is_none_or(str::is_empty) {
-                        // A cleared key must not survive in the store.
-                        if store.delete(id).is_err() {
-                            tracing::warn!(provider = %id, "could not remove API key from credential store");
+                        if self.key_unknown.contains(id) {
+                            continue; // never loaded: unknown, not cleared
                         }
+                        // An explicit clear must reach the store; if it cannot,
+                        // fail so the key does not silently come back.
+                        store.delete(id).map_err(|_| {
+                            std::io::Error::other(format!(
+                                "could not remove the API key for provider '{id}' from the credential store; nothing was saved, try again"
+                            ))
+                        })?;
                     } else if let Some(key) = provider.api_key.as_deref() {
                         if !store_confirms(store, id, key) {
                             tracing::warn!(
@@ -262,12 +292,17 @@ impl AppConfig {
         if !partial.is_object() {
             return Err(anyhow::anyhow!("configuration update must be an object").into());
         }
+        let mut key_unknown = self.key_unknown.clone();
         if let Some(providers) = partial.get_mut("providers").and_then(|v| v.as_object_mut()) {
-            for provider in providers.values_mut() {
+            for (id, provider) in providers.iter_mut() {
                 if provider.get("api_key").and_then(|v| v.as_str()) == Some("***") {
                     if let Some(fields) = provider.as_object_mut() {
                         fields.remove("api_key");
                     }
+                }
+                // An explicit api_key (set or clear) resolves the unknown state.
+                if provider.get("api_key").is_some() {
+                    key_unknown.remove(id);
                 }
             }
         }
@@ -287,7 +322,9 @@ impl AppConfig {
         }
         let mut value = serde_json::to_value(self)?;
         merge(&mut value, partial);
-        Ok(serde_json::from_value(value)?)
+        let mut next: Self = serde_json::from_value(value)?;
+        next.key_unknown = key_unknown;
+        Ok(next)
     }
 
     /// Persistent state root. A nonempty LOCUST_DATA_DIR selects an isolated

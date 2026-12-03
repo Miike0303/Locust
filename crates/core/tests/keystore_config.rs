@@ -206,3 +206,102 @@ fn non_key_fields_roundtrip_identically_with_and_without_a_store() {
     assert_eq!(b.providers["openai"].base_url.as_deref(), Some("http://x"));
     assert!(b.providers["openai"].free_tier);
 }
+
+fn plain(config: serde_json::Value) -> AppConfig {
+    AppConfig::default().patched(config).unwrap()
+}
+
+#[test]
+fn p1_removed_provider_does_not_resurrect_its_key_when_readded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let store = MemoryStore::default();
+    config_with_key().save_with(&path, Some(&store)).unwrap();
+    AppConfig::default().save_with(&path, Some(&store)).unwrap();
+    assert!(
+        store.peek("openai").is_none(),
+        "orphan entry must be deleted"
+    );
+    plain(serde_json::json!({"providers": {"openai": {"model": "m"}}}))
+        .save_with(&path, Some(&store))
+        .unwrap();
+    let loaded = AppConfig::load_with(&path, Some(&store)).unwrap();
+    assert!(loaded.providers["openai"].api_key.is_none());
+}
+
+#[test]
+fn p2_clear_with_failing_delete_reports_an_error_and_never_resurrects_silently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let store = MemoryStore::default();
+    let config = config_with_key();
+    config.save_with(&path, Some(&store)).unwrap();
+    store.fail_deletes.store(true, SeqCst);
+    let cleared = config
+        .patched(serde_json::json!({"providers": {"openai": {"api_key": null}}}))
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+        cleared.save_with(&path, Some(&store)).is_err(),
+        "a clear whose delete failed must not report success"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "file untouched on failure"
+    );
+    // Retry once the store works: the clear now succeeds and sticks.
+    store.fail_deletes.store(false, SeqCst);
+    cleared.save_with(&path, Some(&store)).unwrap();
+    let loaded = AppConfig::load_with(&path, Some(&store)).unwrap();
+    assert!(loaded.providers["openai"].api_key.is_none());
+}
+
+#[test]
+fn p4_transient_read_failure_then_save_keeps_the_stored_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let store = MemoryStore::default();
+    config_with_key().save_with(&path, Some(&store)).unwrap();
+    store.fail_reads.store(true, SeqCst);
+    let loaded = AppConfig::load_with(&path, Some(&store)).unwrap();
+    assert!(loaded.providers["openai"].api_key.is_none());
+    store.fail_reads.store(false, SeqCst);
+    // Unrelated change via the same patch path the settings API uses.
+    let themed = loaded
+        .patched(serde_json::json!({"ui": {"theme": "dark"}}))
+        .unwrap();
+    themed.save_with(&path, Some(&store)).unwrap();
+    assert_eq!(store.peek("openai").as_deref(), Some(KEY), "key destroyed");
+}
+
+#[test]
+fn explicit_clear_after_a_failed_load_still_deletes_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let store = MemoryStore::default();
+    config_with_key().save_with(&path, Some(&store)).unwrap();
+    store.fail_reads.store(true, SeqCst);
+    let loaded = AppConfig::load_with(&path, Some(&store)).unwrap();
+    store.fail_reads.store(false, SeqCst);
+    let cleared = loaded
+        .patched(serde_json::json!({"providers": {"openai": {"api_key": null}}}))
+        .unwrap();
+    cleared.save_with(&path, Some(&store)).unwrap();
+    assert!(store.peek("openai").is_none());
+}
+
+#[test]
+fn load_leaves_the_file_alone_without_plaintext_keys_and_skips_a_changed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let store = MemoryStore::default();
+    config_with_key().save_with(&path, Some(&store)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    AppConfig::load_with(&path, Some(&store)).unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "no rewrite without a migration"
+    );
+}

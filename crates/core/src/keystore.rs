@@ -41,6 +41,8 @@ pub struct MemoryStore {
     entries: Mutex<HashMap<String, String>>,
     pub fail_reads: std::sync::atomic::AtomicBool,
     pub fail_writes: std::sync::atomic::AtomicBool,
+    /// Fail only `delete` (reads and writes keep working).
+    pub fail_deletes: std::sync::atomic::AtomicBool,
     /// Accept writes but return a different value on read (unconfirmed write).
     pub corrupt_reads: std::sync::atomic::AtomicBool,
 }
@@ -81,7 +83,8 @@ impl SecretStore for MemoryStore {
         Ok(())
     }
     fn delete(&self, account: &str) -> Result<(), StoreError> {
-        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.fail_writes.load(SeqCst) || self.fail_deletes.load(SeqCst) {
             return Err(StoreError("store unavailable".into()));
         }
         self.entries.lock().unwrap().remove(account);

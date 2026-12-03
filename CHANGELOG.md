@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - Provider API keys are stored in the Windows Credential Manager (macOS Keychain on macOS) instead of `config.json`. A key still in the file is migrated on first load and removed from the file only after the store confirms it; if the store is unavailable the key stays in the file as before. Isolated profiles (`LOCUST_DATA_DIR`) and custom config paths keep keys in their own file; Linux keeps the 0600 file.
+- Downgrading: an older Locust does not read the credential store, so after migration it sees no key and the user must enter it again; the entry stays in Credential Manager until removed by hand.
 - The desktop webview now runs under a Content-Security-Policy (no `unsafe-inline`/`unsafe-eval` for scripts) instead of `"csp": null`.
 
 ## [0.3.0] - 2026-11-29
