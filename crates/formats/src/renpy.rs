@@ -5002,9 +5002,7 @@ mod tests {
         for _ in 0..1000 {
             pickle.extend_from_slice(b"](]");
         }
-        for _ in 0..1000 {
-            pickle.push(b'e');
-        }
+        pickle.extend(std::iter::repeat_n(b'e', 1000));
         pickle.push(b'.');
         assert_rpa_pickle_bounds_error(&pickle, "nesting depth limit");
     }
