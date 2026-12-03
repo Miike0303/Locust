@@ -48,7 +48,7 @@ Per-game project DB at `<game-parent>/<game-name>.locust.db`, with a fallback un
 
 `string_revisions` and triggers retain up to 50 text/status revisions per row (`:151-189`). `project_content_revision` and triggers track a database identity and monotonic content token across writers (`:190-232`). Global translation memory lives in `global_memory.db` and opens through the same `Database` schema (`crates/core/src/database/global_memory.rs:13-27`, `crates/core/src/database/connection.rs:8-19`).
 
-Config: `config_dir()/config.json`. `LOCUST_DATA_DIR` overrides the root (`crates/core/src/config.rs:180-208`). API keys live in `config.providers[id].api_key` and are never read from env (`crates/providers/src/lib.rs:19`, `:131`). Other env vars: `LOCUST_CONFIG` (`crates/cli/src/main.rs:75`), `LOCUST_BACKUP_ROOT` (`crates/cli/src/main.rs:635-649`).
+Config: `config_dir()/config.json`. `LOCUST_DATA_DIR` overrides the root (`crates/core/src/config.rs:180-208`). API keys are in `config.providers[id].api_key` in memory; on the default profile of Windows/macOS builds that call `locust_core::keystore::enable_os_store()` they are persisted in the OS credential store (service `project-locust`, account = provider id) and stripped from `config.json` once the store read-back matches (`crates/core/src/keystore.rs`, `AppConfig::load_with`/`save_with`); otherwise they stay in the file. They are never read from env (`crates/providers/src/lib.rs:19`, `:131`). Other env vars: `LOCUST_CONFIG` (`crates/cli/src/main.rs:75`), `LOCUST_BACKUP_ROOT` (`crates/cli/src/main.rs:635-649`).
 
 ## Formats (15)
 

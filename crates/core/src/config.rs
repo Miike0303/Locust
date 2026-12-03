@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+use crate::keystore::SecretStore;
 use crate::model_policy::ModelOverrides;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,7 +66,99 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Load the configuration. In a process that enabled the OS credential
+    /// store (default profile only) API keys are read from it, and a key still
+    /// present in the file is migrated into it once.
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with(path, crate::keystore::global_store_for(path))
+    }
+
+    /// Persist the configuration, keeping API keys in the credential store when
+    /// one is active and confirms the write.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_with(path, crate::keystore::global_store_for(path))
+    }
+
+    pub fn load_with(path: &Path, store: Option<&dyn SecretStore>) -> Result<Self> {
+        let mut config = Self::read_file(path)?;
+        let Some(store) = store else {
+            return Ok(config);
+        };
+        let mut migrated = false;
+        let mut all_confirmed = true;
+        for (id, provider) in config.providers.iter_mut() {
+            match provider.api_key.as_deref().filter(|k| !k.is_empty()) {
+                Some(key) => {
+                    if store_confirms(store, id, key) {
+                        migrated = true;
+                    } else {
+                        all_confirmed = false;
+                        tracing::warn!(
+                            provider = %id,
+                            "credential store did not confirm the API key; it stays in config.json"
+                        );
+                    }
+                }
+                None => match store.get(id) {
+                    Ok(found) => provider.api_key = found,
+                    Err(_) => tracing::warn!(
+                        provider = %id,
+                        "credential store unavailable; API key not loaded from it"
+                    ),
+                },
+            }
+        }
+        // Strip the file only for keys the store confirmed; keep the rest.
+        if migrated {
+            let stripped = config.without_confirmed_keys(store);
+            if let Err(error) = stripped.write_file(path) {
+                tracing::warn!("could not remove migrated API keys from config.json: {error}");
+            } else if !all_confirmed {
+                tracing::warn!("some API keys remain in config.json (credential store failed)");
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn save_with(&self, path: &Path, store: Option<&dyn SecretStore>) -> Result<()> {
+        match store {
+            None => self.write_file(path),
+            Some(store) => {
+                for (id, provider) in &self.providers {
+                    if provider.api_key.as_deref().is_none_or(str::is_empty) {
+                        // A cleared key must not survive in the store.
+                        if store.delete(id).is_err() {
+                            tracing::warn!(provider = %id, "could not remove API key from credential store");
+                        }
+                    } else if let Some(key) = provider.api_key.as_deref() {
+                        if !store_confirms(store, id, key) {
+                            tracing::warn!(
+                                provider = %id,
+                                "credential store did not confirm the API key; it stays in config.json"
+                            );
+                        }
+                    }
+                }
+                self.without_confirmed_keys(store).write_file(path)
+            }
+        }
+    }
+
+    /// Copy for the file: drop each key whose stored value matches. A failed
+    /// read-back means the key stays in the file.
+    fn without_confirmed_keys(&self, store: &dyn SecretStore) -> Self {
+        let mut copy = self.clone();
+        for (id, provider) in copy.providers.iter_mut() {
+            if let Some(key) = provider.api_key.as_deref().filter(|k| !k.is_empty()) {
+                if matches!(store.get(id), Ok(Some(stored)) if stored == key) {
+                    provider.api_key = None;
+                }
+            }
+        }
+        copy
+    }
+
+    fn read_file(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(contents) => {
                 let value: serde_json::Value = serde_json::from_str(&contents)?;
@@ -80,7 +173,7 @@ impl AppConfig {
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    fn write_file(&self, path: &Path) -> Result<()> {
         use std::io::Write;
         for policy in self
             .model_overrides
@@ -115,7 +208,7 @@ impl AppConfig {
             Ok(meta) => {
                 // Defaults loaded after a read failure must never overwrite a
                 // damaged file that may still contain recoverable credentials.
-                Self::load(&target).map_err(|_| {
+                Self::read_file(&target).map_err(|_| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "existing configuration is unreadable or invalid; repair it before saving",
@@ -267,6 +360,11 @@ impl AppConfig {
     pub fn get_provider_config(&self, provider_id: &str) -> Option<&ProviderConfig> {
         self.providers.get(provider_id)
     }
+}
+
+/// Write the key and read it back; only an exact match counts as stored.
+fn store_confirms(store: &dyn SecretStore, account: &str, key: &str) -> bool {
+    store.set(account, key).is_ok() && matches!(store.get(account), Ok(Some(s)) if s == key)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

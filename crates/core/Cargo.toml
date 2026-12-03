@@ -46,6 +46,12 @@ flate2 = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 
+# OS credential store for provider API keys. Windows Credential Manager and
+# macOS Keychain only; other platforms keep the 0600 config file, so the
+# Secret Service/D-Bus stack is never built.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+keyring = "4.2"
+
 [features]
 default = []
 wasm-plugins = ["wasmtime"]

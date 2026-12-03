@@ -156,6 +156,10 @@ fn main() {
     #[cfg(not(debug_assertions))]
     setup_panic!();
 
+    // Provider API keys go to the OS credential store (Windows Credential
+    // Manager, macOS Keychain); an unavailable store keeps the config file.
+    locust_core::keystore::enable_os_store();
+
     // Initialize tracing
     tracing_subscriber::fmt()
         .with_env_filter(
