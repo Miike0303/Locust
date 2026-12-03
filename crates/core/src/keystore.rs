@@ -121,7 +121,13 @@ impl SecretStore for OsStore {
     }
 }
 
-static OS_STORE: OnceLock<Arc<dyn SecretStore>> = OnceLock::new();
+struct Installed {
+    store: Arc<dyn SecretStore>,
+    /// Config file this store serves; `None` means the default profile path.
+    path: Option<std::path::PathBuf>,
+}
+
+static OS_STORE: OnceLock<Installed> = OnceLock::new();
 
 /// Turn on the OS credential store for this process (Windows Credential
 /// Manager, macOS Keychain). Returns false where unsupported (Linux keeps the
@@ -133,7 +139,10 @@ pub fn enable_os_store() -> bool {
             tracing::warn!("OS credential store unavailable ({e}); keys stay in config.json");
             return false;
         }
-        let _ = OS_STORE.set(Arc::new(OsStore));
+        let _ = OS_STORE.set(Installed {
+            store: Arc::new(OsStore),
+            path: None,
+        });
         true
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -142,12 +151,29 @@ pub fn enable_os_store() -> bool {
     }
 }
 
+/// Install a store for one explicit config path (first install wins). For
+/// tests of consumers such as the CLI; production uses [`enable_os_store`].
+#[doc(hidden)]
+pub fn install_store_for_path(path: std::path::PathBuf, store: Arc<dyn SecretStore>) -> bool {
+    OS_STORE
+        .set(Installed {
+            store,
+            path: Some(path),
+        })
+        .is_ok()
+}
+
 /// The process-wide store, only for the default profile. An isolated profile
 /// (`LOCUST_DATA_DIR`) or a custom `--config` path stays self-contained.
 pub(crate) fn global_store_for(path: &std::path::Path) -> Option<&'static dyn SecretStore> {
-    let store = OS_STORE.get()?;
-    if std::env::var_os("LOCUST_DATA_DIR").is_some_and(|p| !p.is_empty()) {
-        return None;
+    let installed = OS_STORE.get()?;
+    match &installed.path {
+        Some(served) => (served == path).then_some(installed.store.as_ref()),
+        None => {
+            if std::env::var_os("LOCUST_DATA_DIR").is_some_and(|p| !p.is_empty()) {
+                return None;
+            }
+            (path == crate::config::AppConfig::default_path()).then_some(installed.store.as_ref())
+        }
     }
-    (path == crate::config::AppConfig::default_path()).then_some(store.as_ref())
 }

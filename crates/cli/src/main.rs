@@ -431,6 +431,9 @@ struct PatchIdentityArgs {
 }
 
 fn main() -> anyhow::Result<()> {
+    // The CLI reads the same keys as the desktop app; without this a key
+    // migrated to the OS credential store would look missing here.
+    locust_core::keystore::enable_os_store();
     // Keep parsing and the large debug dispatch future off Windows' small
     // OS main-thread stack, including construction of the future itself.
     std::thread::Builder::new()
@@ -660,6 +663,27 @@ async fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key that exists only in the credential store (the desktop app moved it
+    /// out of config.json) must still reach the CLI through `load_config`.
+    #[test]
+    fn load_config_resolves_a_key_that_only_the_credential_store_holds() {
+        use locust_core::keystore::{install_store_for_path, MemoryStore, SecretStore};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"providers": {"openai": {"api_key": null, "model": "m"}}}"#,
+        )
+        .unwrap();
+        let store = std::sync::Arc::new(MemoryStore::default());
+        store.set("openai", "sk-store-only").unwrap();
+        assert!(install_store_for_path(path.clone(), store));
+        let config = util::load_config(&Some(path));
+        let provider = &config.providers["openai"];
+        assert_eq!(provider.api_key.as_deref(), Some("sk-store-only"));
+        assert_eq!(provider.model.as_deref(), Some("m"));
+    }
 
     #[test]
     fn test_cli_parses() {

@@ -87,7 +87,7 @@ When API keys are configured: **DeepL**, **OpenAI**, **Anthropic Claude**, **Dee
 
 ### Providers and credentials
 
-Configure provider credentials in Settings or in `config.json` under the [config directory](#where-locust-keeps-data). Keys are stored as JSON in `providers.<id>.api_key`; the settings API masks stored keys in its responses.
+Configure provider credentials in Settings or in `config.json` under the [config directory](#where-locust-keeps-data). Where keys live: on Windows and macOS, the desktop app and the CLI keep keys in the OS credential store (Windows Credential Manager / macOS Keychain, service `project-locust`, one entry per provider id) for the default profile. A key still present in `providers.<id>.api_key` of an older `config.json` is migrated once on the first load: it is written to the store, read back, and removed from the file only if the read-back matches; if the store is unavailable the key stays in the file and Locust keeps working as before. On Linux, with a custom `--config` / `LOCUST_CONFIG` path, or with `LOCUST_DATA_DIR` set (portable or isolated profiles), keys stay in `providers.<id>.api_key` of that `config.json` (created with 0600 permissions on Unix). The settings API masks stored keys in its responses.
 
 | Provider IDs | Credentials |
 | ------------ | ----------- |
@@ -350,7 +350,7 @@ Translation jobs snapshot notes once (including across fallback providers). A ma
 
 Saved translations live in the project database described [above](#saving-progress). The desktop/HTTP project opener uses the game folder's parent when writable, with a config-directory `projects/` fallback. CLI `extract` without `-o` instead writes `<game-folder-name>.locust.db` in the current working directory; pass `-o` to choose the database explicitly.
 
-The config directory contains `config.json` (including API keys), `xai-oauth.json` after Grok login, and the default `backups/` store:
+The config directory contains `config.json` (API keys only when the OS credential store is not used, see [Providers and credentials](#providers-and-credentials)), `xai-oauth.json` after Grok login, and the default `backups/` store:
 
 | OS | Default config directory |
 | -- | ------------------------ |

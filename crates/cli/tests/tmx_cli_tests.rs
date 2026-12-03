@@ -703,7 +703,9 @@ fn source_lang_export_default_is_preserved_and_import_flag_asserts_the_pair() {
 #[test]
 fn cli_help_names_restricted_tmx_and_source_flag_scope() {
     for action in ["import", "export"] {
+        let profile = tempfile::tempdir().unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_locust"))
+            .env("LOCUST_DATA_DIR", profile.path())
             .args([action, "--help"])
             .output()
             .unwrap();

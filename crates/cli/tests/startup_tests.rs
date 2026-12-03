@@ -45,6 +45,7 @@ fn startup_succeeds_with_a_small_windows_main_thread_stack() {
     std::fs::write(&executable, image).unwrap();
 
     assert_cmd::Command::new(executable)
+        .env("LOCUST_DATA_DIR", dir.path().join("profile"))
         .arg("--help")
         .assert()
         .code(0)

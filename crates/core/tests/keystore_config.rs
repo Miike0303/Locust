@@ -172,3 +172,37 @@ fn config_without_keys_is_not_touched_by_load() {
     AppConfig::load_with(&path, Some(&store)).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
+
+#[test]
+fn non_key_fields_roundtrip_identically_with_and_without_a_store() {
+    let patch = serde_json::json!({
+        "default_source_lang": "en", "default_target_lang": "de",
+        "default_batch_size": 25, "default_cost_limit": 3.5,
+        "default_provider": "openai",
+        "ui": {"theme": "dark", "font_size": 16},
+        "providers": {"openai": {"api_key": KEY, "base_url": "http://x", "model": "m", "free_tier": true, "extra": {"a": "b"}}}
+    });
+    let config = AppConfig::default().patched(patch).unwrap();
+    let strip = |mut v: serde_json::Value| {
+        v["providers"]["openai"]["api_key"] = serde_json::Value::Null;
+        v
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.json");
+    let stored = dir.path().join("stored.json");
+    config.save_with(&plain, None).unwrap();
+    let store = MemoryStore::default();
+    config.save_with(&stored, Some(&store)).unwrap();
+    // Same file apart from the key itself.
+    assert_eq!(strip(file_json(&plain)), file_json(&stored));
+    // Both load back to the same values, key included.
+    let a = AppConfig::load_with(&plain, None).unwrap();
+    let b = AppConfig::load_with(&stored, Some(&store)).unwrap();
+    assert_eq!(
+        serde_json::to_value(&a).unwrap(),
+        serde_json::to_value(&b).unwrap()
+    );
+    assert_eq!(b.default_batch_size, Some(25));
+    assert_eq!(b.providers["openai"].base_url.as_deref(), Some("http://x"));
+    assert!(b.providers["openai"].free_tier);
+}
