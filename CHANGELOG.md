@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A configuration update that changes a provider's `base_url` now drops the stored API key unless it brings a new one, and `PATCH /api/config` refuses to change `providers.<id>.extra.agy_path` (a program path; edit `config.json`). A per-session API secret is a design note only: `docs/DESIGN-API-SESSION-SECRET.md`.
 - On Unix every save of `config.json` makes the file owner-only (0600), even when an older file was world-readable. Keys of providers removed from the configuration are deleted from the credential store only after the file is written.
 - Applying a patch refuses before staging, and a patch download refuses before writing, when the target volume lacks free space for the declared size plus a reserve of the larger of 1 GiB and 5% of the volume (Windows; other platforms follow once `libc` is a dependency of `locust-core`). The 32 GiB ceilings are unchanged.
+- `locust apply --url` and the HTTP `zip_url` refuse a plain `http://` patch URL unless `--allow-insecure-http` / `allow_insecure_http: true` is given. A download prints its SHA-256, and `locust apply --sha256 <hex>` refuses a patch that does not match.
 
 ## [0.3.0] - 2026-11-29
 

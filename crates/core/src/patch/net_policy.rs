@@ -8,7 +8,17 @@ pub const DOWNGRADE: &str = "patch URL redirects from https to http; download re
 pub const REDIRECT_LIMIT: &str = "patch URL exceeded the redirect limit; download refused";
 pub const INVALID_REDIRECT: &str = "patch URL has an invalid redirect target; download refused";
 pub const DNS_FAILED: &str = "patch URL host could not be resolved; download refused";
+pub const PLAIN_HTTP: &str = "patch URL uses plain http, which anyone on the network path can alter; use https, or pass the explicit allow-insecure-http option to accept the risk";
 pub const MAX_REDIRECTS: usize = 5;
+
+/// First-hop rule: a plain-http patch URL is refused unless the caller opted in.
+pub fn validate_first_scheme(scheme: &str, allow_http: bool) -> Result<(), &'static str> {
+    validate_scheme(scheme, None)?;
+    if scheme == "http" && !allow_http {
+        return Err(PLAIN_HTTP);
+    }
+    Ok(())
+}
 
 /// Check before resolving or connecting, including the first URL.
 pub fn validate_scheme(scheme: &str, previous: Option<&str>) -> Result<(), &'static str> {
@@ -141,6 +151,10 @@ mod tests {
 
     #[test]
     fn patch_network_policy_refuses_https_downgrade_and_non_http_hops() {
+        assert_eq!(validate_first_scheme("http", false), Err(PLAIN_HTTP));
+        assert_eq!(validate_first_scheme("http", true), Ok(()));
+        assert_eq!(validate_first_scheme("https", false), Ok(()));
+        assert!(validate_first_scheme("ftp", true).is_err());
         assert_eq!(validate_scheme("http", Some("https")), Err(DOWNGRADE));
         for scheme in ["file", "ftp", "data"] {
             assert!(validate_scheme(scheme, None).is_err());

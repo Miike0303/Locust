@@ -181,6 +181,8 @@ locust apply "<game-copy>" game-es-patch.zip
 locust apply "<game-copy>" --url "https://example.com/game-es-patch.zip"
 ```
 
+A plain `http://` URL is refused unless you pass `--allow-insecure-http`. A download prints its SHA-256; pass `--sha256 <64 hex digits>` to refuse any archive that does not match.
+
 ### Build from source
 
 Use current stable Rust (validated with Rust 1.94) and Node.js 20+.

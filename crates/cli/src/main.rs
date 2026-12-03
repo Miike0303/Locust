@@ -238,6 +238,13 @@ enum Commands {
         /// Plan only — no files written
         #[arg(long)]
         dry_run: bool,
+        /// Allow a plain http:// --url (refused by default: anyone on the
+        /// network path can alter an http download)
+        #[arg(long)]
+        allow_insecure_http: bool,
+        /// Refuse the patch unless its SHA-256 matches this 64-digit hex value
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
     },
     /// Roll a game back to the pre-apply state stored in .locust/backup/
     PatchRollback {
@@ -586,7 +593,18 @@ async fn run() -> anyhow::Result<()> {
             force,
             confirm_legacy,
             dry_run,
-        } => patch::cmd_apply(game_path, zip, url, force, confirm_legacy, dry_run)?,
+            allow_insecure_http,
+            sha256,
+        } => patch::cmd_apply(
+            game_path,
+            zip,
+            url,
+            force,
+            confirm_legacy,
+            dry_run,
+            allow_insecure_http,
+            sha256,
+        )?,
         Commands::PatchRollback {
             game_path,
             force,

@@ -65,6 +65,10 @@ pub(crate) struct PatchPathsRequest {
     confirm_legacy: bool,
     #[serde(default)]
     dry_run: bool,
+    /// Accept a plain `http://` zip_url. Off by default: an http download can
+    /// be altered by anyone on the network path.
+    #[serde(default)]
+    allow_insecure_http: bool,
     #[cfg(test)]
     #[serde(skip)]
     apply_hooks: Option<PatchApplyTestHooks>,
@@ -74,13 +78,15 @@ pub(crate) struct PatchPathsRequest {
 async fn resolve_patch_zip(
     zip_path: Option<String>,
     zip_url: Option<String>,
+    allow_http: bool,
 ) -> Result<(PathBuf, Option<tempfile::TempDir>), ApiError> {
-    resolve_patch_zip_cancellable(zip_path, zip_url, None).await
+    resolve_patch_zip_cancellable(zip_path, zip_url, allow_http, None).await
 }
 
 async fn resolve_patch_zip_cancellable(
     zip_path: Option<String>,
     zip_url: Option<String>,
+    allow_http: bool,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<(PathBuf, Option<tempfile::TempDir>), ApiError> {
     match (zip_path, zip_url) {
@@ -98,7 +104,7 @@ async fn resolve_patch_zip_cancellable(
             let dir =
                 tempfile::TempDir::new().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
             let dest = dir.path().join("locust-patch.zip");
-            download_patch_zip_async(&url, &dest, cancel).await?;
+            download_patch_zip_async(&url, &dest, cancel, allow_http).await?;
             Ok((dest, Some(dir)))
         }
         (Some(_), Some(_)) => Err(err(
@@ -113,8 +119,9 @@ async fn download_patch_zip_async(
     url: &str,
     dest: &Path,
     cancel: Option<&tokio_util::sync::CancellationToken>,
+    allow_http: bool,
 ) -> Result<(), ApiError> {
-    download_patch_zip_with_policy(url, dest, cancel, |addr| {
+    download_patch_zip_with_policy(url, dest, cancel, allow_http, |addr| {
         locust_core::patch::net_policy::is_public_address(addr.ip())
     })
     .await
@@ -124,6 +131,7 @@ async fn download_patch_zip_async(
 /// connection. The original URL retains the hostname for Host and TLS checks.
 async fn patch_response_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
     url: &str,
+    allow_http: bool,
     allow: &F,
 ) -> Result<reqwest::Response, ApiError> {
     use locust_core::patch::net_policy;
@@ -132,8 +140,12 @@ async fn patch_response_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid zip_url: {e}")))?;
     let mut redirects = 0;
     loop {
-        net_policy::validate_scheme(parsed.scheme(), None)
-            .map_err(|message| err(StatusCode::BAD_REQUEST, message))?;
+        if redirects == 0 {
+            net_policy::validate_first_scheme(parsed.scheme(), allow_http)
+        } else {
+            net_policy::validate_scheme(parsed.scheme(), None)
+        }
+        .map_err(|message| err(StatusCode::BAD_REQUEST, message))?;
         let host = parsed
             .host_str()
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, net_policy::DNS_FAILED))?
@@ -194,10 +206,11 @@ async fn download_patch_zip_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
     url: &str,
     dest: &Path,
     cancel: Option<&tokio_util::sync::CancellationToken>,
+    allow_http: bool,
     allow: F,
 ) -> Result<(), ApiError> {
     let max_bytes = locust_core::patch::zipsec::max_download_bytes();
-    let request = patch_response_with_policy(url, &allow);
+    let request = patch_response_with_policy(url, allow_http, &allow);
     let mut resp = if let Some(cancel) = cancel {
         tokio::select! {
             biased;
@@ -573,7 +586,7 @@ pub(crate) async fn patch_recordings(
 pub(crate) async fn patch_verify(
     Json(req): Json<PatchPathsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (zip, _guard) = resolve_patch_zip(req.zip_path, req.zip_url).await?;
+    let (zip, _guard) = resolve_patch_zip(req.zip_path, req.zip_url, req.allow_insecure_http).await?;
     let report =
         locust_core::patch::verify(&PathBuf::from(&req.game_path), &zip).map_err(map_patch_err)?;
     Ok(Json(serde_json::json!({
@@ -699,7 +712,13 @@ async fn run_patch_apply_job(
     }
 
     let (zip, guard) =
-        match resolve_patch_zip_cancellable(req.zip_path, req.zip_url, Some(&cancel)).await {
+        match resolve_patch_zip_cancellable(
+            req.zip_path,
+            req.zip_url,
+            req.allow_insecure_http,
+            Some(&cancel),
+        )
+        .await {
             Ok(v) => v,
             Err((_, msg)) => {
                 if cancel.is_cancelled() || msg == "cancelled" {
@@ -1510,7 +1529,7 @@ mod download_guard_tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("patch.zip");
         let (_, error) =
-            download_patch_zip_with_policy(&source.url("/patch.zip"), &dest, None, |addr| {
+            download_patch_zip_with_policy(&source.url("/patch.zip"), &dest, None, true, |addr| {
                 addr.port() == source.port()
             })
             .await
@@ -1550,7 +1569,7 @@ mod download_guard_tests {
         // A DNS hostname, rather than an IP literal, exercises the pinned resolver.
         let url = format!("http://localhost:{}/first", server.port());
         let checks = std::sync::atomic::AtomicUsize::new(0);
-        download_patch_zip_with_policy(&url, &dest, None, |addr| {
+        download_patch_zip_with_policy(&url, &dest, None, true, |addr| {
             checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             addr.port() == server.port()
         })
@@ -1575,7 +1594,7 @@ mod download_guard_tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("patch.zip");
         let (_, error) =
-            download_patch_zip_with_policy(&server.url("/loop"), &dest, None, |_| true)
+            download_patch_zip_with_policy(&server.url("/loop"), &dest, None, true, |_| true)
                 .await
                 .unwrap_err();
         assert_eq!(
@@ -1602,7 +1621,7 @@ mod download_guard_tests {
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("patch.zip");
             let (_, error) =
-                download_patch_zip_with_policy(&server.url("/patch.zip"), &dest, None, |_| true)
+                download_patch_zip_with_policy(&server.url("/patch.zip"), &dest, None, true, |_| true)
                     .await
                     .unwrap_err();
             assert_eq!(error, locust_core::patch::net_policy::INVALID_REDIRECT);
@@ -1623,7 +1642,7 @@ mod download_guard_tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("patch.zip");
         let (_, error) =
-            download_patch_zip_with_policy(&server.url("/patch.zip"), &dest, None, |_| true)
+            download_patch_zip_with_policy(&server.url("/patch.zip"), &dest, None, true, |_| true)
                 .await
                 .unwrap_err();
         assert!(error.contains("only http/https"), "{error}");
@@ -1684,7 +1703,7 @@ mod download_guard_tests {
         ] {
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                download_patch_zip_async(&url, &dest, None),
+                download_patch_zip_async(&url, &dest, None, true),
             )
             .await
             .expect("private addresses must be refused before connecting");
@@ -1706,7 +1725,7 @@ mod download_guard_tests {
     async fn download_rejects_non_http_scheme() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("p.zip");
-        let e = download_patch_zip_async("file:///C:/Windows/win.ini", &dest, None)
+        let e = download_patch_zip_async("file:///C:/Windows/win.ini", &dest, None, false)
             .await
             .expect_err("file:// must be rejected");
         assert!(format!("{e:?}").contains("http"), "{e:?}");
@@ -1728,7 +1747,7 @@ mod download_guard_tests {
 
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            download_patch_zip_with_policy(&url, &dest, None, |addr| addr.ip().is_loopback()),
+            download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback()),
         )
         .await;
         std::env::remove_var(locust_core::patch::zipsec::MAX_DOWNLOAD_ENV);
@@ -1748,7 +1767,7 @@ mod download_guard_tests {
         {
             let _forced = locust_core::patch::diskspace::ForcedSpace::set(gib - 1, 10 * gib);
             let (status, message) =
-                download_patch_zip_with_policy(&url, &dest, None, |addr| addr.ip().is_loopback())
+                download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback())
                     .await
                     .expect_err("a full volume must refuse the download");
             assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
@@ -1758,10 +1777,39 @@ mod download_guard_tests {
         // The same download works when there is room.
         let url = serve_chunked(4096).await;
         let _forced = locust_core::patch::diskspace::ForcedSpace::set(10 * gib, 100 * gib);
-        download_patch_zip_with_policy(&url, &dest, None, |addr| addr.ip().is_loopback())
+        download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback())
             .await
             .unwrap();
         assert!(dest.exists());
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_refused_unless_explicitly_allowed_and_nothing_connects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/patch.zip", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("p.zip");
+        let (status, message) = download_patch_zip_with_policy(&url, &dest, None, false, |_| true)
+            .await
+            .expect_err("plain http must be refused by default");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("plain http"), "{message}");
+        assert!(!dest.exists());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "the refusal must happen before any connection"
+        );
+        // The documented request field turns the opt-in on.
+        let request: PatchPathsRequest = serde_json::from_value(serde_json::json!({
+            "game_path": "g", "zip_url": url, "allow_insecure_http": true
+        }))
+        .unwrap();
+        assert!(request.allow_insecure_http);
+        let request: PatchPathsRequest =
+            serde_json::from_value(serde_json::json!({"game_path": "g"})).unwrap();
+        assert!(!request.allow_insecure_http);
     }
 
     #[tokio::test]
@@ -1769,7 +1817,7 @@ mod download_guard_tests {
         let url = serve_chunked(0).await;
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("p.zip");
-        let e = download_patch_zip_with_policy(&url, &dest, None, |addr| addr.ip().is_loopback())
+        let e = download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback())
             .await
             .expect_err("empty body must be rejected");
         assert!(format!("{e:?}").contains("empty"), "{e:?}");

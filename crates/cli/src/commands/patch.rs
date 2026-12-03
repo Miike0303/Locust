@@ -183,8 +183,14 @@ pub(crate) fn cmd_apply(
     force: bool,
     confirm_legacy: bool,
     dry_run: bool,
+    allow_insecure_http: bool,
+    pinned_sha256: Option<String>,
 ) -> anyhow::Result<()> {
     use locust_core::patch::{apply, ApplyOptions};
+
+    let pinned_sha256 = pinned_sha256
+        .map(|value| normalize_pinned_sha256(&value))
+        .transpose()?;
 
     if !game_path.is_dir() {
         anyhow::bail!("game path is not a directory: {}", game_path.display());
@@ -203,8 +209,10 @@ pub(crate) fn cmd_apply(
             let dir = tempfile::tempdir()?;
             let dest = dir.path().join("locust-patch.zip");
             println!("downloading {u} …");
-            download_patch_zip(&u, &dest)?;
+            download_patch_zip(&u, &dest, allow_insecure_http)?;
             println!("saved {}", dest.display());
+            let (digest, _) = locust_core::database::sha256_file(&dest)?;
+            println!("sha256 {digest}");
             _download_guard = Some(dir);
             dest
         }
@@ -215,6 +223,15 @@ pub(crate) fn cmd_apply(
             anyhow::bail!("patch zip path or --url is required");
         }
     };
+
+    if let Some(pinned) = &pinned_sha256 {
+        let (digest, _) = locust_core::database::sha256_file(&zip_path)?;
+        if &digest != pinned {
+            anyhow::bail!(
+                "patch zip SHA-256 mismatch: expected {pinned}, got {digest}; nothing was applied"
+            );
+        }
+    }
 
     let opts = ApplyOptions {
         force,
@@ -250,15 +267,25 @@ pub(crate) fn cmd_apply(
 }
 
 /// Download a patch zip with per-hop network validation and pinned DNS answers.
-fn download_patch_zip(url: &str, dest: &Path) -> anyhow::Result<()> {
-    download_patch_zip_with_policy(url, dest, |addr| {
+fn download_patch_zip(url: &str, dest: &Path, allow_http: bool) -> anyhow::Result<()> {
+    download_patch_zip_with_policy(url, dest, allow_http, |addr| {
         locust_core::patch::net_policy::is_public_address(addr.ip())
     })
+}
+
+/// A pinned digest is 64 hex digits; case and surrounding space do not matter.
+fn normalize_pinned_sha256(value: &str) -> anyhow::Result<String> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("--sha256 must be 64 hexadecimal digits");
+    }
+    Ok(value)
 }
 
 fn download_patch_zip_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
     url: &str,
     dest: &Path,
+    allow_http: bool,
     allow: F,
 ) -> anyhow::Result<()> {
     use locust_core::patch::net_policy;
@@ -268,7 +295,12 @@ fn download_patch_zip_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
     let mut parsed = reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("invalid URL: {e}"))?;
     let mut redirects = 0;
     let mut resp = loop {
-        net_policy::validate_scheme(parsed.scheme(), None).map_err(anyhow::Error::msg)?;
+        if redirects == 0 {
+            net_policy::validate_first_scheme(parsed.scheme(), allow_http)
+        } else {
+            net_policy::validate_scheme(parsed.scheme(), None)
+        }
+        .map_err(anyhow::Error::msg)?;
         let host = parsed
             .host_str()
             .ok_or_else(|| anyhow::anyhow!(net_policy::DNS_FAILED))?
@@ -560,6 +592,7 @@ mod tests {
         let error = download_patch_zip_with_policy(
             &format!("http://localhost:{}/patch.zip", source.port()),
             &dest,
+            true,
             |addr| addr.port() == source.port(),
         )
         .unwrap_err()
@@ -581,7 +614,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("patch.zip");
         for url in ["http://127.0.0.1:1/p.zip", "http://[::1]:1/p.zip"] {
-            let error = download_patch_zip(url, &dest).unwrap_err().to_string();
+            let error = download_patch_zip(url, &dest, true).unwrap_err().to_string();
             assert!(error.contains("private network address"), "{error}");
             assert!(!dest.exists());
         }
@@ -612,6 +645,7 @@ mod tests {
             let error = download_patch_zip_with_policy(
                 &format!("http://127.0.0.1:{port}/patch.zip"),
                 &dest,
+                true,
                 |addr| addr.ip().is_loopback(),
             )
             .unwrap_err()
@@ -627,11 +661,44 @@ mod tests {
         download_patch_zip_with_policy(
             &format!("http://127.0.0.1:{port}/patch.zip"),
             &dest,
+            true,
             |addr| addr.ip().is_loopback(),
         )
         .unwrap();
         server.join().unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"PK\x03\x04");
+    }
+
+    #[test]
+    fn plain_http_patch_url_is_refused_unless_allowed_and_no_connection_is_made() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/patch.zip", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("patch.zip");
+        let error = download_patch_zip_with_policy(&url, &dest, false, |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("plain http"), "{error}");
+        assert!(error.contains("allow-insecure-http"), "{error}");
+        assert!(!dest.exists());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn pinned_sha256_accepts_only_sixty_four_hex_digits() {
+        let digest = "AB".repeat(32);
+        assert_eq!(
+            normalize_pinned_sha256(&format!(" {digest}
+")).unwrap(),
+            digest.to_ascii_lowercase()
+        );
+        for bad in ["", "abc", &"g".repeat(64), &"a".repeat(63)] {
+            assert!(normalize_pinned_sha256(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -645,7 +712,7 @@ mod tests {
             "ftp://example.com/a.zip",
             "data:application/zip;base64,UEsDBA==",
         ] {
-            let e = download_patch_zip(url, &dest)
+            let e = download_patch_zip(url, &dest, true)
                 .expect_err("must refuse non-http scheme")
                 .to_string();
             assert!(e.contains("http"), "{url} -> {e}");
