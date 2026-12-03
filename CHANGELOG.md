@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Unix every save of `config.json` makes the file owner-only (0600), even when an older file was world-readable. Keys of providers removed from the configuration are deleted from the credential store only after the file is written.
 - Applying a patch refuses before staging, and a patch download refuses before writing, when the target volume lacks free space for the declared size plus a reserve of the larger of 1 GiB and 5% of the volume (Windows; other platforms follow once `libc` is a dependency of `locust-core`). The 32 GiB ceilings are unchanged.
 - `locust apply --url` and the HTTP `zip_url` refuse a plain `http://` patch URL unless `--allow-insecure-http` / `allow_insecure_http: true` is given. A download prints its SHA-256, and `locust apply --sha256 <hex>` refuses a patch that does not match.
+- Reading a Ren'Py `.rpa` archive is now bounded: the index parser stops at the operation, stack, memo, string and nesting caps of the script-pickle reader and at a budget on copied nodes (a few dozen bytes could double a list until the app aborted), and an index may list at most 100,000 members and at most 1 GiB of script data in total (members may overlap). Extraction also refuses when the temp volume lacks free space for the declared bytes plus the reserve.
 
 ## [0.3.0] - 2026-11-29
 

@@ -1,13 +1,13 @@
 //! Inert, bounded pickle graph reader for RPC2 scripts. No imports or calls execute.
 use std::collections::{HashMap, HashSet};
 
-const MAX_OPS: usize = 4_000_000;
-const MAX_NODES: usize = 1_000_000;
-const MAX_STACK: usize = 32_768;
-const MAX_MEMO: usize = 1_000_000;
-const MAX_STRING_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_OPS: usize = 4_000_000;
+pub(crate) const MAX_NODES: usize = 1_000_000;
+pub(crate) const MAX_STACK: usize = 32_768;
+pub(crate) const MAX_MEMO: usize = 1_000_000;
+pub(crate) const MAX_STRING_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EDGES: usize = 4_000_000;
-const MAX_DEPTH: usize = 256;
+pub(crate) const MAX_DEPTH: usize = 256;
 type Id = usize;
 type Error = &'static str;
 

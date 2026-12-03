@@ -11,6 +11,18 @@ pub struct RenPyPlugin;
 
 const MAX_RPA_MEMBER_SIZE: usize = 64 * 1024 * 1024;
 const MAX_RPA_INDEX_SIZE: usize = 64 * 1024 * 1024;
+/// Most members one archive index may list.
+const MAX_RPA_MEMBERS: usize = 100_000;
+/// Most bytes one archive may write to the temp volume, counting a region once
+/// per member that names it (members may overlap).
+const MAX_RPA_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+/// Stack bound sized for a member-limit-sized index written without batching
+/// (a key and a list per member), on top of the shared stack allowance.
+const MAX_RPA_STACK: usize = 2 * MAX_RPA_MEMBERS + crate::renpy_pickle::MAX_STACK;
+/// Most nodes the index parser may copy or walk in total. A memoized list that
+/// is read back and appended to itself doubles on every round, so the number
+/// of operations alone does not bound memory.
+const MAX_PICKLE_CLONED_NODES: usize = 4 * crate::renpy_pickle::MAX_NODES;
 
 /// Treat both archive separators identically on every host. Check the raw
 /// components before Path can normalize away `.` or repeated separators.
@@ -684,6 +696,34 @@ impl RenPyPlugin {
                     .to_string(),
             });
         }
+
+        // Members may overlap, so the sum of declared lengths can far exceed
+        // the archive. Bound what will be written, and check room for it,
+        // before the first file is created.
+        let declared_total = index
+            .iter()
+            .filter(|(name, offset, length)| {
+                (name.ends_with(".rpy") || name.ends_with(".rpyc"))
+                    && *length <= MAX_RPA_MEMBER_SIZE
+                    && offset
+                        .checked_add(*length as u64)
+                        .is_some_and(|end| end <= archive_len)
+            })
+            .fold(0u64, |total, (_, _, length)| total.saturating_add(*length as u64));
+        if declared_total > MAX_RPA_TOTAL_BYTES {
+            return Err(locust_core::error::LocustError::ParseError {
+                file: rpa_path.display().to_string(),
+                message: format!(
+                    "RPA members declare {declared_total} bytes in total, over the \
+                     {MAX_RPA_TOTAL_BYTES} byte limit; refusing a corrupt or hostile archive"
+                ),
+            });
+        }
+        locust_core::patch::diskspace::ensure_free_space(
+            temp_dir,
+            declared_total,
+            "extracting the RPA archive",
+        )?;
 
         let names: HashSet<&str> = index.iter().map(|(name, _, _)| name.as_str()).collect();
         let mut extracted_files = Vec::new();
@@ -2343,10 +2383,51 @@ fn python_escape(s: &str) -> String {
     out
 }
 
+/// Charge the cost of copying or re-reading `value` against `work` before the
+/// copy happens: one unit per node plus its string bytes. Also refuses values
+/// nested deeper than the shared depth cap, so a later drop cannot recurse
+/// without bound.
+fn charge_pickle_value(value: &PickleVal, work: &mut usize) -> std::result::Result<(), &'static str> {
+    let mut pending = vec![(value, 0usize)];
+    while let Some((value, depth)) = pending.pop() {
+        if depth > crate::renpy_pickle::MAX_DEPTH {
+            return Err("nesting depth limit");
+        }
+        *work = work.saturating_add(1);
+        match value {
+            PickleVal::Str(text) => *work = work.saturating_add(text.len()),
+            PickleVal::List(items) | PickleVal::Tuple(items) => {
+                // Count before pushing so a huge list is refused without a
+                // second allocation.
+                *work = work.saturating_add(items.len());
+                if *work > MAX_PICKLE_CLONED_NODES {
+                    return Err("copy budget");
+                }
+                pending.extend(items.iter().map(|item| (item, depth + 1)));
+            }
+            _ => {}
+        }
+        if *work > MAX_PICKLE_CLONED_NODES {
+            return Err("copy budget");
+        }
+    }
+    Ok(())
+}
+
 fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u64, usize)>> {
     let mut result = Vec::new();
     let mut pos = 0;
     let len = data.len();
+    let limit_error = |what: &str, offset: usize| locust_core::error::LocustError::ParseError {
+        file: file.to_string(),
+        message: format!(
+            "RPA index exceeds its {what} at index byte offset {offset}; \
+             refusing a corrupt or hostile archive"
+        ),
+    };
+    let mut ops = 0usize;
+    let mut copied = 0usize;
+    let mut string_bytes = 0usize;
 
     // Python 2 pickle protocol 2 tokens we care about:
     // \x80\x02 = proto 2
@@ -2396,6 +2477,9 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                 ),
             });
         }
+        if idx >= crate::renpy_pickle::MAX_MEMO {
+            return Err(limit_error("memo slot limit", offset));
+        }
         Ok(())
     };
 
@@ -2408,6 +2492,13 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
         let op_offset = pos;
         let op = data[pos];
         pos += 1;
+        ops += 1;
+        if ops > crate::renpy_pickle::MAX_OPS {
+            return Err(limit_error("operation limit", op_offset));
+        }
+        if stack.len() > MAX_RPA_STACK {
+            return Err(limit_error("stack limit", op_offset));
+        }
         match op {
             0x80 => {
                 read_bytes(&mut pos, 1)?;
@@ -2419,6 +2510,8 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                 // MEMOIZE (protocol 4+) — store stack top in memo
                 if let Some(top) = stack.last() {
                     check_memo_index(memo.len(), op_offset)?;
+                    charge_pickle_value(top, &mut copied)
+                        .map_err(|what| limit_error(what, op_offset))?;
                     memo.push(top.clone());
                 }
             }
@@ -2439,6 +2532,8 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                         // idx < len guarantees this addition cannot overflow.
                         memo.resize(idx + 1, PickleVal::None);
                     }
+                    charge_pickle_value(top, &mut copied)
+                        .map_err(|what| limit_error(what, op_offset))?;
                     memo[idx] = top.clone();
                 }
             }
@@ -2451,7 +2546,14 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize
                 };
                 check_memo_index(idx, op_offset)?;
-                let val = memo.get(idx).cloned().unwrap_or(PickleVal::None);
+                let val = match memo.get(idx) {
+                    Some(stored) => {
+                        charge_pickle_value(stored, &mut copied)
+                            .map_err(|what| limit_error(what, op_offset))?;
+                        stored.clone()
+                    }
+                    None => PickleVal::None,
+                };
                 stack.push(val);
             }
             0x43 | 0x42 | 0x44 | 0x8e | 0x58 | 0x8d | 0x8c | 0x55 | 0x54 => {
@@ -2482,6 +2584,10 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                     }
                 })?;
                 let s = String::from_utf8_lossy(read_bytes(&mut pos, slen)?).to_string();
+                string_bytes = string_bytes.saturating_add(slen);
+                if string_bytes > crate::renpy_pickle::MAX_STRING_BYTES {
+                    return Err(limit_error("string byte limit", op_offset));
+                }
                 stack.push(PickleVal::Str(s));
             }
             0x4a => {
@@ -2514,25 +2620,37 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                 // TUPLE
                 let mark = mark_stack.pop().unwrap_or(0).min(stack.len());
                 let items: Vec<PickleVal> = stack.drain(mark..).collect();
-                stack.push(PickleVal::Tuple(items));
+                let tuple = PickleVal::Tuple(items);
+                charge_pickle_value(&tuple, &mut copied)
+                    .map_err(|what| limit_error(what, op_offset))?;
+                stack.push(tuple);
             }
             0x85 => {
                 // TUPLE1
                 let v = stack.pop().unwrap_or(PickleVal::None);
-                stack.push(PickleVal::Tuple(vec![v]));
+                let tuple = PickleVal::Tuple(vec![v]);
+                charge_pickle_value(&tuple, &mut copied)
+                    .map_err(|what| limit_error(what, op_offset))?;
+                stack.push(tuple);
             }
             0x86 => {
                 // TUPLE2
                 let b = stack.pop().unwrap_or(PickleVal::None);
                 let a = stack.pop().unwrap_or(PickleVal::None);
-                stack.push(PickleVal::Tuple(vec![a, b]));
+                let tuple = PickleVal::Tuple(vec![a, b]);
+                charge_pickle_value(&tuple, &mut copied)
+                    .map_err(|what| limit_error(what, op_offset))?;
+                stack.push(tuple);
             }
             0x87 => {
                 // TUPLE3
                 let c = stack.pop().unwrap_or(PickleVal::None);
                 let b = stack.pop().unwrap_or(PickleVal::None);
                 let a = stack.pop().unwrap_or(PickleVal::None);
-                stack.push(PickleVal::Tuple(vec![a, b, c]));
+                let tuple = PickleVal::Tuple(vec![a, b, c]);
+                charge_pickle_value(&tuple, &mut copied)
+                    .map_err(|what| limit_error(what, op_offset))?;
+                stack.push(tuple);
             }
             0x61 => {
                 // APPEND
@@ -2572,6 +2690,9 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                                 } else {
                                     0
                                 };
+                                if result.len() >= MAX_RPA_MEMBERS {
+                                    return Err(limit_error("member limit", op_offset));
+                                }
                                 result.push((
                                     filename.clone(),
                                     // Preserve an invalid range for the extraction
@@ -2609,6 +2730,9 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                                         } else {
                                             0
                                         };
+                                        if result.len() >= MAX_RPA_MEMBERS {
+                                            return Err(limit_error("member limit", op_offset));
+                                        }
                                         result.push((
                                             filename.clone(),
                                             (offset as u64).saturating_add(prefix_len as u64),
@@ -4759,6 +4883,129 @@ mod tests {
             );
             assert!(warning.contains(reason), "{warning}");
         }
+    }
+
+    /// Fixture for a hostile index: write `pickle` at offset 34 with `data_len`
+    /// zero bytes of payload ahead of it, and return the archive path.
+    fn write_hostile_rpa(dir: &Path, data_len: usize, pickle: &[u8]) -> PathBuf {
+        use std::io::Write;
+        let index_offset = 34 + data_len;
+        let archive = dir.join("scripts.rpa");
+        let mut file = fs::File::create(&archive).unwrap();
+        file.write_all(format!("RPA-3.0 {index_offset:016x} 00000000
+").as_bytes())
+            .unwrap();
+        file.write_all(&vec![0u8; data_len]).unwrap();
+        file.write_all(&miniz_oxide::deflate::compress_to_vec_zlib(pickle, 6))
+            .unwrap();
+        archive
+    }
+
+    #[test]
+    fn rpa_pickle_that_doubles_a_memoized_list_is_refused_quickly() {
+        // `]` BINPUT 0, then 22 times: BINGET 0, APPEND, BINPUT 0. Each round
+        // copies the whole list into itself, so the list doubles: a few dozen
+        // bytes of input would otherwise need gigabytes.
+        let mut pickle = vec![0x80, 0x02, b']', b'q', 0];
+        for _ in 0..22 {
+            pickle.extend_from_slice(&[b'h', 0, b'a', b'q', 0]);
+        }
+        pickle.push(b'.');
+        assert!(pickle.len() < 200);
+        let started = std::time::Instant::now();
+        assert_rpa_pickle_bounds_error(&pickle, "copy budget");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "a {} byte archive must be rejected quickly, took {:?}",
+            pickle.len(),
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn rpa_pickle_nested_deeper_than_the_cap_is_refused() {
+        // 1000 nested one-element tuples: TUPLE1 on top of the previous one.
+        let mut pickle = vec![0x80, 0x02, b'N'];
+        pickle.extend(std::iter::repeat_n(0x85u8, 1000));
+        pickle.push(b'.');
+        assert_rpa_pickle_bounds_error(&pickle, "nesting depth limit");
+    }
+
+    #[test]
+    fn rpa_pickle_with_too_many_operations_is_refused() {
+        let mut pickle = vec![0x80, 0x02];
+        pickle.extend(std::iter::repeat_n(b'N', crate::renpy_pickle::MAX_OPS + 1));
+        pickle.push(b'.');
+        // The stack bound trips first for pushes; the cap still names an offset.
+        let root = tempfile::tempdir().unwrap();
+        let archive = write_hostile_rpa(root.path(), 0, &pickle);
+        let error = RenPyPlugin::new()
+            .extract_with_diagnostics(&archive)
+            .expect_err("operation flood must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("stack limit") || text.contains("operation limit"),
+            "{text}"
+        );
+        assert!(text.contains("offset"), "{text}");
+    }
+
+    #[test]
+    fn rpa_index_with_more_than_the_member_limit_is_refused() {
+        let names: Vec<String> = (0..=MAX_RPA_MEMBERS).map(|i| format!("m{i}.txt")).collect();
+        let members: Vec<(&str, i64, i64)> =
+            names.iter().map(|n| (n.as_str(), 34, 1)).collect();
+        let pickle = rpa_range_index(&members);
+        let root = tempfile::tempdir().unwrap();
+        let archive = write_hostile_rpa(root.path(), 16, &pickle);
+        let error = RenPyPlugin::new()
+            .extract_with_diagnostics(&archive)
+            .expect_err("too many members must fail");
+        let text = error.to_string();
+        assert!(text.contains("member limit"), "{text}");
+        assert!(text.contains("offset"), "{text}");
+    }
+
+    #[test]
+    fn rpa_members_that_overlap_past_the_total_budget_write_nothing() {
+        // 1100 names over the same 1 MiB region would write 1.1 GiB.
+        let region = 1024 * 1024usize;
+        let names: Vec<String> = (0..1100).map(|i| format!("s{i}.rpy")).collect();
+        let members: Vec<(&str, i64, i64)> = names
+            .iter()
+            .map(|n| (n.as_str(), 34, region as i64))
+            .collect();
+        let pickle = rpa_range_index(&members);
+        let root = tempfile::tempdir().unwrap();
+        let archive = write_hostile_rpa(root.path(), region, &pickle);
+        let started = std::time::Instant::now();
+        let error = RenPyPlugin::new()
+            .extract_with_diagnostics(&archive)
+            .expect_err("overlapping members must exceed the budget");
+        assert!(error.to_string().contains("in total"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // Nothing was staged next to the archive or left in the temp area.
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rpa_extraction_refuses_when_the_temp_volume_has_no_room() {
+        use locust_core::patch::diskspace::ForcedSpace;
+        let gib = 1024u64 * 1024 * 1024;
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("scripts.rpa");
+        fs::write(&archive, build_rpa(&[("a.rpy", b"label start:
+".to_vec())])).unwrap();
+        {
+            let _forced = ForcedSpace::set(gib - 1, 10 * gib);
+            let error = RenPyPlugin::new()
+                .extract_with_diagnostics(&archive)
+                .expect_err("a full volume must refuse extraction");
+            assert!(error.to_string().contains("not enough free disk space"), "{error}");
+        }
+        // The same archive extracts normally when there is room.
+        let _forced = ForcedSpace::set(10 * gib, 100 * gib);
+        assert!(RenPyPlugin::new().extract_with_diagnostics(&archive).is_ok());
     }
 
     fn assert_rpa_pickle_oversized_length(op: u8, length: &[u8]) {
