@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Applying a patch refuses before staging, and a patch download refuses before writing, when the target volume lacks free space for the declared size plus a reserve of the larger of 1 GiB and 5% of the volume (Windows; other platforms follow once `libc` is a dependency of `locust-core`). The 32 GiB ceilings are unchanged.
 - `locust apply --url` and the HTTP `zip_url` refuse a plain `http://` patch URL unless `--allow-insecure-http` / `allow_insecure_http: true` is given. A download prints its SHA-256, and `locust apply --sha256 <hex>` refuses a patch that does not match.
 - Reading a Ren'Py `.rpa` archive is now bounded: the index parser stops at the operation, stack, memo, string and nesting caps of the script-pickle reader and at a budget on copied nodes (a few dozen bytes could double a list until the app aborted), and an index may list at most 100,000 members and at most 1 GiB of script data in total (members may overlap). Extraction also refuses when the temp volume lacks free space for the declared bytes plus the reserve.
+- The patch download address check now also refuses 192.0.0.0/24, 192.0.2.0/24, 198.18.0.0/15, and IPv6 6to4, NAT64 and Teredo addresses that embed a non-public IPv4 address.
 
 ## [0.3.0] - 2026-11-29
 
