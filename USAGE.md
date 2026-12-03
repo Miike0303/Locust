@@ -137,10 +137,11 @@ Players who only want to apply that zip do not need the desktop app:
 locust apply "<game-copy>" game-es-patch.zip
 ```
 
-Or download and apply in one step (http/https only; do not pass a local zip at the same time):
+Or download and apply in one step (do not pass a local zip at the same time). Use an `https://` URL: a plain `http://` URL is refused unless you add `--allow-insecure-http`. The command prints the SHA-256 of the downloaded archive; add `--sha256 <64 hex digits>` to refuse any archive that does not match:
 
 ```bash
 locust apply "<game-copy>" --url "https://example.com/game-es-patch.zip"
+locust apply "<game-copy>" --url "https://example.com/game-es-patch.zip" --sha256 <64-hex-digits>
 ```
 
 Check or undo:
