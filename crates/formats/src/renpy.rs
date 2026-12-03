@@ -16,6 +16,11 @@ const MAX_RPA_MEMBERS: usize = 100_000;
 /// Most bytes one archive may write to the temp volume, counting a region once
 /// per member that names it (members may overlap).
 const MAX_RPA_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+/// Longest member name the index may carry.
+const MAX_RPA_NAME_BYTES: usize = 4096;
+/// Sum of member-name bytes across all members. Every member holds its own copy
+/// of the name, so this bounds what the result vector can hold.
+const MAX_RPA_NAME_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Stack bound sized for a member-limit-sized index written without batching
 /// (a key and a list per member), on top of the shared stack allowance.
 const MAX_RPA_STACK: usize = 2 * MAX_RPA_MEMBERS + crate::renpy_pickle::MAX_STACK;
@@ -2419,6 +2424,18 @@ fn charge_pickle_value(
     Ok(())
 }
 
+/// Charge one member's copy of its name against the per-name and total caps.
+fn charge_member_name(name: &str, total: &mut usize) -> std::result::Result<(), &'static str> {
+    if name.len() > MAX_RPA_NAME_BYTES {
+        return Err("member name length limit");
+    }
+    *total = total.saturating_add(name.len());
+    if *total > MAX_RPA_NAME_TOTAL_BYTES {
+        return Err("member name byte budget");
+    }
+    Ok(())
+}
+
 fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u64, usize)>> {
     let mut result = Vec::new();
     let mut pos = 0;
@@ -2433,6 +2450,7 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
     let mut ops = 0usize;
     let mut copied = 0usize;
     let mut string_bytes = 0usize;
+    let mut name_bytes = 0usize;
 
     // Python 2 pickle protocol 2 tokens we care about:
     // \x80\x02 = proto 2
@@ -2660,6 +2678,13 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
             0x61 => {
                 // APPEND
                 let val = stack.pop().unwrap_or(PickleVal::None);
+                // Nesting grows only through values that pass the depth check
+                // (here, tuples and memo reads), so no opcode sequence builds a
+                // structure deeper than MAX_DEPTH + 1. That is what keeps the
+                // recursive Drop and Clone of PickleVal from overflowing the
+                // stack. Charging also bounds the walk work by the copy budget.
+                charge_pickle_value(&val, &mut copied)
+                    .map_err(|what| limit_error(what, op_offset))?;
                 if let Some(PickleVal::List(ref mut list)) = stack.last_mut() {
                     list.push(val);
                 }
@@ -2668,6 +2693,11 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                 // APPENDS
                 let mark = mark_stack.pop().unwrap_or(stack.len()).min(stack.len());
                 let items: Vec<PickleVal> = stack.drain(mark..).collect();
+                // Same rule as APPEND: every appended value is depth-checked.
+                for item in &items {
+                    charge_pickle_value(item, &mut copied)
+                        .map_err(|what| limit_error(what, op_offset))?;
+                }
                 if let Some(PickleVal::List(ref mut list)) = stack.last_mut() {
                     list.extend(items);
                 }
@@ -2698,6 +2728,8 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                                 if result.len() >= MAX_RPA_MEMBERS {
                                     return Err(limit_error("member limit", op_offset));
                                 }
+                                charge_member_name(filename, &mut name_bytes)
+                                    .map_err(|what| limit_error(what, op_offset))?;
                                 result.push((
                                     filename.clone(),
                                     // Preserve an invalid range for the extraction
@@ -2738,6 +2770,8 @@ fn parse_rpa_pickle(data: &[u8], key: i64, file: &str) -> Result<Vec<(String, u6
                                         if result.len() >= MAX_RPA_MEMBERS {
                                             return Err(limit_error("member limit", op_offset));
                                         }
+                                        charge_member_name(filename, &mut name_bytes)
+                                            .map_err(|what| limit_error(what, op_offset))?;
                                         result.push((
                                             filename.clone(),
                                             (offset as u64).saturating_add(prefix_len as u64),
@@ -4939,6 +4973,82 @@ mod tests {
         pickle.extend(std::iter::repeat_n(0x85u8, 1000));
         pickle.push(b'.');
         assert_rpa_pickle_bounds_error(&pickle, "nesting depth limit");
+    }
+
+    #[test]
+    fn rpa_pickle_nested_lists_built_with_append_are_refused_without_overflow() {
+        // 200,000 EMPTY_LIST then 200,000 APPEND nests one list inside the
+        // next, each step one level deeper. It stays under the stack and
+        // operation caps, so only the depth check can stop it.
+        let n = 200_000;
+        let mut pickle = vec![0x80, 0x02];
+        pickle.extend(std::iter::repeat_n(b']', n));
+        pickle.extend(std::iter::repeat_n(b'a', n));
+        pickle.push(b'.');
+        let started = std::time::Instant::now();
+        let root = tempfile::tempdir().unwrap();
+        let archive = write_hostile_rpa(root.path(), 0, &pickle);
+        let error = RenPyPlugin::new()
+            .extract_with_diagnostics(&archive)
+            .expect_err("deep nesting must fail");
+        let text = error.to_string();
+        assert!(
+            text.contains("nesting depth limit") || text.contains("stack limit"),
+            "{text}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // Also through APPENDS (MARK, list, APPENDS) repeated.
+        let mut pickle = vec![0x80, 0x02];
+        for _ in 0..1000 {
+            pickle.extend_from_slice(b"](]");
+        }
+        for _ in 0..1000 {
+            pickle.push(b'e');
+        }
+        pickle.push(b'.');
+        assert_rpa_pickle_bounds_error(&pickle, "nesting depth limit");
+    }
+
+    #[test]
+    fn rpa_pickle_long_member_name_over_many_tuples_is_refused() {
+        // One 3 MiB name with 100,000 tuples would make the result hold ~300 GB.
+        let name = "a".repeat(3 * 1024 * 1024);
+        let mut pickle = vec![0x80, 0x02, b'}', b'('];
+        pickle.extend(ast_text(&name));
+        pickle.push(b']');
+        for _ in 0..100_000 {
+            pickle.extend_from_slice(&[b'K', 1, b'K', 1, 0x86, b'a']);
+        }
+        pickle.extend_from_slice(b"u.");
+        let started = std::time::Instant::now();
+        let root = tempfile::tempdir().unwrap();
+        let archive = write_hostile_rpa(root.path(), 0, &pickle);
+        let error = RenPyPlugin::new()
+            .extract_with_diagnostics(&archive)
+            .expect_err("a huge name must fail");
+        assert!(
+            error.to_string().contains("member name length limit"),
+            "{error}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // Many members with names under the per-name cap still hit the total.
+        let name = "b".repeat(MAX_RPA_NAME_BYTES);
+        let tuples = MAX_RPA_NAME_TOTAL_BYTES / MAX_RPA_NAME_BYTES + 1;
+        let mut pickle = vec![0x80, 0x02, b'}', b'('];
+        pickle.extend(ast_text(&name));
+        pickle.push(b']');
+        for _ in 0..tuples {
+            pickle.extend_from_slice(&[b'K', 1, b'K', 1, 0x86, b'a']);
+        }
+        pickle.extend_from_slice(b"u.");
+        let archive = write_hostile_rpa(root.path(), 0, &pickle);
+        let error = RenPyPlugin::new()
+            .extract_with_diagnostics(&archive)
+            .expect_err("the name budget must fail");
+        assert!(
+            error.to_string().contains("member name byte budget"),
+            "{error}"
+        );
     }
 
     #[test]
