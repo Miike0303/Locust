@@ -318,6 +318,11 @@ fn download_patch_zip_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
         }
     }
 
+    locust_core::patch::diskspace::ensure_free_space(
+        dest.parent().unwrap_or(Path::new(".")),
+        resp.content_length().unwrap_or(0),
+        "downloading the patch",
+    )?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -580,6 +585,53 @@ mod tests {
             assert!(error.contains("private network address"), "{error}");
             assert!(!dest.exists());
         }
+    }
+
+    #[test]
+    fn patch_download_refuses_when_the_volume_has_no_room_for_the_reserve() {
+        use std::io::{Read, Write};
+        fn serve() -> (u16, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buffer = [0; 4096];
+                let _ = socket.read(&mut buffer);
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPK\x03\x04",
+                );
+            });
+            (port, handle)
+        }
+        let gib = 1024u64 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("patch.zip");
+        let (port, server) = serve();
+        {
+            let _forced = locust_core::patch::diskspace::ForcedSpace::set(gib - 1, 10 * gib);
+            let error = download_patch_zip_with_policy(
+                &format!("http://127.0.0.1:{port}/patch.zip"),
+                &dest,
+                |addr| addr.ip().is_loopback(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("not enough free disk space"), "{error}");
+            assert!(!dest.exists());
+        }
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
+        // With room, the same shape of download completes.
+        let (port, server) = serve();
+        let _forced = locust_core::patch::diskspace::ForcedSpace::set(10 * gib, 100 * gib);
+        download_patch_zip_with_policy(
+            &format!("http://127.0.0.1:{port}/patch.zip"),
+            &dest,
+            |addr| addr.ip().is_loopback(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"PK\x03\x04");
     }
 
     #[test]

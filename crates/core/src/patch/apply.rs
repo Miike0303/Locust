@@ -121,6 +121,18 @@ where
     // Stage and validate once BEFORE rollback or any asset/receipt mutation.
     // The operation-owned directory is outside .locust so rollback cannot
     // erase incoming content, and replacing the source ZIP cannot alter it.
+    // Refuse before staging when the game volume cannot hold the declared
+    // total plus a reserve; nothing is written yet.
+    let mut declared_total = 0u64;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(i)
+            .map_err(|e| LocustError::PatchError(format!("zip entry {i}: {e}")))?;
+        if !entry.is_dir() {
+            declared_total = declared_total.saturating_add(entry.size());
+        }
+    }
+    super::diskspace::ensure_free_space(game_root, declared_total, "staging the patch")?;
     let _staging = StagingDir::create_prepared(game_root)?;
     let entries = scan_zip_entries(&mut archive, Some(&_staging))?;
     drop(archive);
@@ -807,6 +819,54 @@ mod tests {
         zip.start_file(&manifest.files[0].path, options).unwrap();
         zip.write_all(content).unwrap();
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn apply_refuses_before_staging_when_the_volume_is_too_small() {
+        use crate::patch::diskspace::ForcedSpace;
+        let game = tempfile::tempdir().unwrap();
+        let archive_dir = tempfile::tempdir().unwrap();
+        let zip_path = archive_dir.path().join("patch.zip");
+        let content = vec![7u8; 4096];
+        let manifest = PatchManifest {
+            game: None,
+            schema_version: PatchManifest::SCHEMA_VERSION,
+            patch_id: "space-fixture".into(),
+            game_name: "fixture".into(),
+            engine: "unreal".into(),
+            language: "es".into(),
+            patch_version: "1.0.0".into(),
+            generator_version: "test".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            files: vec![PatchFileEntry {
+                added: true,
+                path: "added.bin".into(),
+                patched_sha256: sha256_hex(&content),
+                size: content.len() as u64,
+                original_sha256: None,
+            }],
+        };
+        write_added_patch(&zip_path, &manifest, &content);
+        let gib = 1024u64 * 1024 * 1024;
+        {
+            // 4 KiB declared, 1 GiB volume with 1 GiB free: no room for the reserve.
+            let _forced = ForcedSpace::set(gib, gib);
+            let error = apply(game.path(), &zip_path, ApplyOptions::default(), |_| {})
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not enough free disk space"), "{error}");
+            assert!(!game.path().join("added.bin").exists());
+            assert!(!game.path().join(".locust").join("receipt.json").exists());
+        }
+        // Behaviour that shares the code still works with enough space.
+        let _forced = ForcedSpace::set(10 * gib, 100 * gib);
+        let options = ApplyOptions {
+            confirm_legacy: true,
+            ..ApplyOptions::default()
+        };
+        let report = apply(game.path(), &zip_path, options, |_| {}).unwrap();
+        assert_eq!(report.added, 1);
+        assert_eq!(std::fs::read(game.path().join("added.bin")).unwrap(), content);
     }
 
     /// Exercise the public apply path, including its single GameLock and receipt writes.

@@ -215,6 +215,14 @@ async fn download_patch_zip_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
             ));
         }
     }
+    // Refuse before creating the file when the target volume cannot hold the
+    // announced size (or, for a chunked body, even the reserve).
+    locust_core::patch::diskspace::ensure_free_space(
+        dest.parent().unwrap_or(Path::new(".")),
+        resp.content_length().unwrap_or(0),
+        "downloading the patch",
+    )
+    .map_err(|e| err(StatusCode::INSUFFICIENT_STORAGE, e.to_string()))?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
@@ -1729,6 +1737,31 @@ mod download_guard_tests {
         let e = res.expect_err("oversize chunked download must abort");
         assert!(format!("{e:?}").contains("too large"), "{e:?}");
         assert!(!dest.exists(), "partial download must be unlinked");
+    }
+
+    #[tokio::test]
+    async fn download_refuses_when_the_volume_has_no_room_for_the_reserve() {
+        let url = serve_chunked(4096).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("p.zip");
+        let gib = 1024u64 * 1024 * 1024;
+        {
+            let _forced = locust_core::patch::diskspace::ForcedSpace::set(gib - 1, 10 * gib);
+            let (status, message) =
+                download_patch_zip_with_policy(&url, &dest, None, |addr| addr.ip().is_loopback())
+                    .await
+                    .expect_err("a full volume must refuse the download");
+            assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+            assert!(message.contains("not enough free disk space"), "{message}");
+            assert!(!dest.exists());
+        }
+        // The same download works when there is room.
+        let url = serve_chunked(4096).await;
+        let _forced = locust_core::patch::diskspace::ForcedSpace::set(10 * gib, 100 * gib);
+        download_patch_zip_with_policy(&url, &dest, None, |addr| addr.ip().is_loopback())
+            .await
+            .unwrap();
+        assert!(dest.exists());
     }
 
     #[tokio::test]

@@ -16,6 +16,7 @@
 //!   any version/id/file-set change is rollback-then-fresh.
 
 pub mod apply;
+pub mod diskspace;
 pub mod identity;
 mod lock;
 pub mod manifest;
