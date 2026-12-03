@@ -12,9 +12,49 @@ pub const MIN_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Reserve as a share of the volume: 5%, expressed as `total / 20`.
 pub const RESERVE_DIVISOR: u64 = 20;
 
-/// Reserve for a volume of `volume_total` bytes: the larger of 1 GiB and 5%.
+/// Largest reserve, so a nearly full large volume still accepts a small patch.
+pub const MAX_RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Reserve for a volume of `volume_total` bytes: the larger of 1 GiB and 5%,
+/// but never more than 8 GiB.
 pub fn reserve_for(volume_total: u64) -> u64 {
-    MIN_RESERVE_BYTES.max(volume_total / RESERVE_DIVISOR)
+    MIN_RESERVE_BYTES
+        .max(volume_total / RESERVE_DIVISOR)
+        .min(MAX_RESERVE_BYTES)
+}
+
+/// Checks the free space again while a download of unknown length grows.
+///
+/// A chunked response carries no `Content-Length`, so the up-front check can
+/// only prove the reserve exists. Call [`GrowthGuard::check`] with each chunk
+/// size: every [`GrowthGuard::STEP`] bytes it re-reads the free space and
+/// stops the download when the bytes written would leave less than the reserve.
+pub struct GrowthGuard {
+    dir: std::path::PathBuf,
+    since_check: u64,
+}
+
+impl GrowthGuard {
+    /// Bytes written between two free-space queries.
+    pub const STEP: u64 = 16 * 1024 * 1024;
+
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            since_check: 0,
+        }
+    }
+
+    pub fn check(&mut self, chunk_len: u64) -> Result<()> {
+        self.since_check = self.since_check.saturating_add(chunk_len);
+        if self.since_check < Self::STEP {
+            return Ok(());
+        }
+        // The file already holds the bytes written before the last check, so
+        // the volume's current free space only has to cover what came since.
+        let pending = std::mem::take(&mut self.since_check);
+        ensure_free_space(&self.dir, pending, "the growing download")
+    }
 }
 
 /// Pure decision, so the rule is testable without a full disk.
@@ -103,9 +143,39 @@ fn platform_volume_space(path: &Path) -> Option<(u64, u64)> {
     (ok != 0).then_some((available, total))
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn platform_volume_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // Use the nearest existing ancestor: the target may not exist yet.
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return None;
+        }
+    }
+    let c_path = std::ffi::CString::new(probe.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `statvfs` is plain old data, so a zeroed value is valid.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a NUL-terminated string that outlives the call and
+    // `stats` is a valid out-pointer.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) } != 0 {
+        return None;
+    }
+    let block = if stats.f_frsize > 0 {
+        stats.f_frsize
+    } else {
+        stats.f_bsize
+    } as u64;
+    // f_bavail is what an unprivileged process may use, like Windows' "available to caller".
+    Some((
+        (stats.f_bavail as u64).saturating_mul(block),
+        (stats.f_blocks as u64).saturating_mul(block),
+    ))
+}
+
+#[cfg(not(any(windows, unix)))]
 fn platform_volume_space(_path: &Path) -> Option<(u64, u64)> {
-    // No portable std API and no libc dependency in this crate yet.
     None
 }
 
@@ -118,7 +188,46 @@ pub(crate) mod tests {
     fn reserve_is_the_larger_of_one_gib_and_five_percent() {
         assert_eq!(reserve_for(10 * GIB), GIB);
         assert_eq!(reserve_for(20 * GIB), GIB);
-        assert_eq!(reserve_for(1000 * GIB), 50 * GIB);
+        assert_eq!(reserve_for(100 * GIB), 5 * GIB);
+        // The reserve never exceeds 8 GiB, so a 2 TB drive does not refuse
+        // every patch once it has less than 100 GB free.
+        assert_eq!(reserve_for(1000 * GIB), 8 * GIB);
+        assert_eq!(reserve_for(2000 * GIB), 8 * GIB);
+    }
+
+    #[test]
+    fn a_small_patch_fits_on_a_large_nearly_full_volume() {
+        // 2 TB volume with 10 GiB free: 4 KiB plus the 8 GiB cap still fits.
+        assert!(check_space("x", 4096, 10 * GIB, 2000 * GIB).is_ok());
+        assert!(check_space("x", 4096, 8 * GIB + 4095, 2000 * GIB).is_err());
+    }
+
+    #[test]
+    fn growth_guard_stops_an_unknown_length_download_that_would_eat_the_reserve() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1 GiB reserve, 1 MiB spare: the first 16 MiB step does not fit.
+        let _forced = ForcedSpace::set(GIB + 1024 * 1024, 10 * GIB);
+        let mut guard = GrowthGuard::new(dir.path());
+        for _ in 0..3 {
+            assert!(guard.check(4 * 1024 * 1024).is_ok());
+        }
+        let error = guard.check(4 * 1024 * 1024).unwrap_err().to_string();
+        assert!(error.contains("not enough free disk space"), "{error}");
+        // With room the same writes pass.
+        let _roomy = ForcedSpace::set(100 * GIB, 200 * GIB);
+        let mut guard = GrowthGuard::new(dir.path());
+        for _ in 0..16 {
+            assert!(guard.check(4 * 1024 * 1024).is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_platform_reports_free_space_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let (free, total) = volume_space(dir.path()).expect("volume space");
+        assert!(total > 0 && free <= total);
+        assert!(volume_space(&dir.path().join("missing").join("deeper")).is_some());
     }
 
     #[test]

@@ -3434,6 +3434,7 @@ dependencies = [
  "flate2",
  "hex",
  "keyring",
+ "libc",
  "quick-xml",
  "rusqlite",
  "semver",

@@ -372,6 +372,8 @@ fn download_patch_zip_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
     }
     let mut file = std::fs::File::create(dest)?;
     let mut written: u64 = 0;
+    let mut growth =
+        locust_core::patch::diskspace::GrowthGuard::new(dest.parent().unwrap_or(Path::new(".")));
     let mut buf = [0u8; 1024 * 256];
     loop {
         let n = {
@@ -385,6 +387,11 @@ fn download_patch_zip_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
         if written > max_bytes {
             let _ = std::fs::remove_file(dest);
             anyhow::bail!("download exceeded {max_bytes} bytes — aborted");
+        }
+        if let Err(error) = growth.check(n as u64) {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err(error.into());
         }
         use std::io::Write;
         file.write_all(&buf[..n])?;

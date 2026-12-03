@@ -246,6 +246,8 @@ async fn download_patch_zip_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
     let mut file =
         std::fs::File::create(dest).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let mut written: u64 = 0;
+    let mut growth =
+        locust_core::patch::diskspace::GrowthGuard::new(dest.parent().unwrap_or(Path::new(".")));
     loop {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             drop(file);
@@ -271,6 +273,11 @@ async fn download_patch_zip_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
             drop(file);
             let _ = std::fs::remove_file(dest);
             return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "remote zip too large"));
+        }
+        if let Err(error) = growth.check(chunk.len() as u64) {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err(err(StatusCode::INSUFFICIENT_STORAGE, error.to_string()));
         }
         use std::io::Write;
         file.write_all(&chunk)
@@ -1818,6 +1825,23 @@ mod download_guard_tests {
         let request: PatchPathsRequest =
             serde_json::from_value(serde_json::json!({"game_path": "g"})).unwrap();
         assert!(!request.allow_insecure_http);
+    }
+
+    #[tokio::test]
+    async fn chunked_download_stops_when_it_would_eat_the_reserve() {
+        let gib = 1024u64 * 1024 * 1024;
+        let url = serve_chunked(20 * 1024 * 1024).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("p.zip");
+        // The reserve fits at the start, but 16 MiB more would not.
+        let _forced = locust_core::patch::diskspace::ForcedSpace::set(gib + 1024 * 1024, 10 * gib);
+        let (status, message) =
+            download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback())
+                .await
+                .expect_err("a growing download must stop at the reserve");
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert!(message.contains("not enough free disk space"), "{message}");
+        assert!(!dest.exists(), "the partial download is removed");
     }
 
     #[tokio::test]
