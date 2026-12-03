@@ -140,14 +140,19 @@ impl AppConfig {
             None => self.write_file(path),
             Some(store) => {
                 // Providers present in the current file but dropped from this
-                // config: their stored key must not come back if re-added.
-                if let Ok(existing) = Self::read_file(path) {
-                    for id in existing.providers.keys() {
-                        if !self.providers.contains_key(id) && store.delete(id).is_err() {
-                            tracing::warn!(provider = %id, "could not remove API key of a removed provider from credential store");
-                        }
-                    }
-                }
+                // config: their stored key must not come back if re-added. The
+                // delete runs after the file is written, so a failed write
+                // never leaves the file listing providers whose keys are gone.
+                let dropped: Vec<String> = Self::read_file(path)
+                    .map(|existing| {
+                        existing
+                            .providers
+                            .keys()
+                            .filter(|id| !self.providers.contains_key(*id))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 for (id, provider) in &self.providers {
                     if provider.api_key.as_deref().is_none_or(str::is_empty) {
                         if self.key_unknown.contains(id) {
@@ -169,7 +174,13 @@ impl AppConfig {
                         }
                     }
                 }
-                self.without_confirmed_keys(store).write_file(path)
+                self.without_confirmed_keys(store).write_file(path)?;
+                for id in &dropped {
+                    if store.delete(id).is_err() {
+                        tracing::warn!(provider = %id, "could not remove API key of a removed provider from credential store");
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -251,14 +262,17 @@ impl AppConfig {
         };
         let stage = crate::patch::stream::StagingDir::create_prepared(&parent)?;
         let mut file = stage.create_file("config.json")?;
+        // The file can hold API keys: on Unix every save is owner-only, even
+        // when an older file was world-readable. Elsewhere keep the attributes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = permissions;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
-        } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
         }
         file.write_all(&json)?;
         file.sync_all()?;
@@ -844,6 +858,63 @@ mod tests {
             same.providers["openai"].api_key.as_deref(),
             Some("fixture-key-one")
         );
+    }
+
+    #[test]
+    fn dropped_provider_keys_are_deleted_only_after_the_file_is_written() {
+        use crate::keystore::MemoryStore;
+        let directory = tempdir();
+        let path = directory.path().join("config.json");
+        let store = MemoryStore::default();
+        let both = AppConfig::default()
+            .patched(serde_json::json!({"providers": {
+                "keep": {"api_key": "fixture-key-keep"}, "drop": {"api_key": "fixture-key-drop"}
+            }}))
+            .unwrap();
+        both.save_with(&path, Some(&store)).unwrap();
+        assert_eq!(store.peek("drop").as_deref(), Some("fixture-key-drop"));
+        let only_keep = {
+            let mut next = both.clone();
+            next.providers.remove("drop");
+            next
+        };
+        // A failing write (read-only destination) must leave every stored key.
+        let old = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = old.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        assert!(only_keep.save_with(&path, Some(&store)).is_err());
+        std::fs::set_permissions(&path, old).unwrap();
+        assert_eq!(store.peek("drop").as_deref(), Some("fixture-key-drop"));
+        assert_eq!(store.peek("keep").as_deref(), Some("fixture-key-keep"));
+        // A successful write removes the dropped provider's key.
+        only_keep.save_with(&path, Some(&store)).unwrap();
+        assert!(store.peek("drop").is_none());
+        assert_eq!(store.peek("keep").as_deref(), Some("fixture-key-keep"));
+        // A failing delete after the write is only a warning.
+        let again = both.clone();
+        again.save_with(&path, Some(&store)).unwrap();
+        store
+            .fail_deletes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        only_keep.save_with(&path, Some(&store)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_save_makes_the_config_file_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempdir();
+        let path = directory.path().join("config.json");
+        let config = AppConfig::default()
+            .patched(serde_json::json!({"providers": {"openai": {"api_key": "fixture-key"}}}))
+            .unwrap();
+        config.save_with(&path, None).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        config.save_with(&path, None).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(AppConfig::load_with(&path, None).unwrap().providers.len(), 1);
     }
 
     #[test]

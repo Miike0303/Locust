@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Downgrading: an older Locust does not read the credential store, so after migration it sees no key and the user must enter it again; the entry stays in Credential Manager until removed by hand.
 - The desktop webview now runs under a Content-Security-Policy (no `unsafe-inline`/`unsafe-eval` for scripts) instead of `"csp": null`.
 - A configuration update that changes a provider's `base_url` now drops the stored API key unless it brings a new one, and `PATCH /api/config` refuses to change `providers.<id>.extra.agy_path` (a program path; edit `config.json`). A per-session API secret is a design note only: `docs/DESIGN-API-SESSION-SECRET.md`.
+- On Unix every save of `config.json` makes the file owner-only (0600), even when an older file was world-readable. Keys of providers removed from the configuration are deleted from the credential store only after the file is written.
 
 ## [0.3.0] - 2026-11-29
 
