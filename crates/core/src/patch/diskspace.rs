@@ -145,6 +145,9 @@ fn platform_volume_space(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(unix)]
+// The `statvfs` fields are 64-bit on 64-bit Linux and narrower on macOS and on
+// 32-bit targets, so the casts below are needed there and redundant here.
+#[allow(clippy::unnecessary_cast)]
 fn platform_volume_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
 
