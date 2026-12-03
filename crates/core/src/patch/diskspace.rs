@@ -71,7 +71,8 @@ pub fn check_space(what: &str, needed: u64, free: u64, volume_total: u64) -> Res
 }
 
 /// `(free, total)` bytes of the volume holding `path`, or `None` when the
-/// platform cannot report it (the check is then skipped, never guessed).
+/// platform cannot report it or the volume reports no size (the check is
+/// then skipped, never guessed).
 pub fn volume_space(path: &Path) -> Option<(u64, u64)> {
     if let Some(forced) = FORCED.with(|cell| cell.get()) {
         return Some(forced);
@@ -168,15 +169,26 @@ fn platform_volume_space(path: &Path) -> Option<(u64, u64)> {
         stats.f_bsize
     } as u64;
     // f_bavail is what an unprivileged process may use, like Windows' "available to caller".
-    Some((
-        (stats.f_bavail as u64).saturating_mul(block),
-        (stats.f_blocks as u64).saturating_mul(block),
-    ))
+    space_from_blocks(block, stats.f_bavail as u64, stats.f_blocks as u64)
 }
 
 #[cfg(not(any(windows, unix)))]
 fn platform_volume_space(_path: &Path) -> Option<(u64, u64)> {
     None
+}
+
+/// Turns the block counts a filesystem reports into `(free, total)` bytes.
+///
+/// A volume that reports no size at all (some FUSE, network and overlay
+/// mounts do) has unknown free space, not zero: `None` skips the check
+/// instead of refusing every patch on that volume.
+#[cfg(any(unix, test))]
+fn space_from_blocks(block_size: u64, available: u64, total: u64) -> Option<(u64, u64)> {
+    let total_bytes = total.saturating_mul(block_size);
+    if total_bytes == 0 {
+        return None;
+    }
+    Some((available.saturating_mul(block_size), total_bytes))
 }
 
 #[cfg(test)]
@@ -219,6 +231,22 @@ pub(crate) mod tests {
         for _ in 0..16 {
             assert!(guard.check(4 * 1024 * 1024).is_ok());
         }
+    }
+
+    #[test]
+    fn a_volume_that_reports_no_size_has_unknown_free_space() {
+        // Some FUSE, network and overlay mounts report zero blocks. That is
+        // "unknown", not "full": the check must be skipped, not fail.
+        assert_eq!(space_from_blocks(4096, 0, 0), None);
+        assert_eq!(space_from_blocks(0, 10, 10), None);
+        // A volume that is really full still reports zero free bytes.
+        assert_eq!(space_from_blocks(4096, 0, 10), Some((0, 40_960)));
+        assert_eq!(space_from_blocks(4096, 5, 10), Some((20_480, 40_960)));
+        // Huge counts saturate; they never wrap around to a small number.
+        assert_eq!(
+            space_from_blocks(u64::MAX, 2, 2),
+            Some((u64::MAX, u64::MAX))
+        );
     }
 
     #[cfg(unix)]
