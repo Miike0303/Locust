@@ -75,7 +75,47 @@ pub(crate) async fn patch_config(
     State(state): State<Arc<AppState>>,
     Json(partial): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    reject_executable_path_changes(&state, &partial).await?;
     update_app_config(&state, partial).await.map(Json)
+}
+
+/// Provider `extra` values the code runs as an executable. The settings UI
+/// never sets them; they are edited in `config.json` only, so no caller of the
+/// unauthenticated HTTP route can point the application at a program.
+const EXECUTABLE_EXTRA_KEYS: &[&str] = &["agy_path"];
+
+async fn reject_executable_path_changes(
+    state: &AppState,
+    partial: &serde_json::Value,
+) -> Result<(), ApiError> {
+    let Some(providers) = partial.get("providers").and_then(|v| v.as_object()) else {
+        return Ok(());
+    };
+    let config = state.config.read().await;
+    for (id, provider) in providers {
+        let Some(extra) = provider.get("extra").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for key in EXECUTABLE_EXTRA_KEYS {
+            let Some(requested) = extra.get(*key) else {
+                continue;
+            };
+            let current = config
+                .providers
+                .get(id)
+                .and_then(|existing| existing.extra.get(*key));
+            // Sending back the value already stored (a settings round trip) is fine.
+            if requested.as_str() != current.map(String::as_str) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "providers.{id}.extra.{key} runs a program and cannot be changed through the API; edit config.json instead"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Rebuild the in-process provider registry from the current config.

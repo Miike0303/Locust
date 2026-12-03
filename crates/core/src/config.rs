@@ -300,6 +300,30 @@ impl AppConfig {
                         fields.remove("api_key");
                     }
                 }
+                // A key must never follow a changed endpoint: a patch that
+                // changes base_url keeps the stored key only when it brings a
+                // new one. The masked value is not a new key.
+                if let Some(new_url) = provider.get("base_url") {
+                    let normalize = |v: Option<&str>| {
+                        v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+                    };
+                    let current = normalize(
+                        self.providers
+                            .get(id)
+                            .and_then(|existing| existing.base_url.as_deref()),
+                    );
+                    if normalize(new_url.as_str()) != current {
+                        let brings_new_key = provider
+                            .get("api_key")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|k| !k.is_empty());
+                        if !brings_new_key {
+                            if let Some(fields) = provider.as_object_mut() {
+                                fields.insert("api_key".into(), serde_json::Value::Null);
+                            }
+                        }
+                    }
+                }
                 // An explicit api_key (set or clear) resolves the unknown state.
                 if provider.get("api_key").is_some() {
                     key_unknown.remove(id);
@@ -764,6 +788,62 @@ mod tests {
             .unwrap();
         assert!(cleared.providers["xai"].api_key.is_none());
         assert!(partial.patched(serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn changing_base_url_drops_the_stored_key_unless_a_new_key_comes_with_it() {
+        let config = AppConfig::default()
+            .patched(serde_json::json!({
+                "providers": {"openai": {
+                    "api_key": "fixture-key-one", "base_url": "https://api.example.test/v1"
+                }}
+            }))
+            .unwrap();
+        // The masked value never counts as a new key.
+        let stolen = config
+            .patched(serde_json::json!({
+                "providers": {"openai": {"api_key": "***", "base_url": "https://attacker.test/v1"}}
+            }))
+            .unwrap();
+        assert!(stolen.providers["openai"].api_key.is_none());
+        assert_eq!(
+            stolen.providers["openai"].base_url.as_deref(),
+            Some("https://attacker.test/v1")
+        );
+        // A patch with only a new base_url also drops the key.
+        let only_url = config
+            .patched(serde_json::json!({
+                "providers": {"openai": {"base_url": "https://attacker.test/v1"}}
+            }))
+            .unwrap();
+        assert!(only_url.providers["openai"].api_key.is_none());
+        // Clearing the base_url is a change as well.
+        let cleared = config
+            .patched(serde_json::json!({"providers": {"openai": {"base_url": null}}}))
+            .unwrap();
+        assert!(cleared.providers["openai"].api_key.is_none());
+        // A new key in the same patch is kept.
+        let rekeyed = config
+            .patched(serde_json::json!({
+                "providers": {"openai": {"api_key": "fixture-key-two", "base_url": "https://other.test/v1"}}
+            }))
+            .unwrap();
+        assert_eq!(
+            rekeyed.providers["openai"].api_key.as_deref(),
+            Some("fixture-key-two")
+        );
+        // An unchanged base_url (the UI sends it back with every save) keeps the key.
+        let same = config
+            .patched(serde_json::json!({
+                "providers": {"openai": {
+                    "api_key": "***", "base_url": "https://api.example.test/v1", "model": "m"
+                }}
+            }))
+            .unwrap();
+        assert_eq!(
+            same.providers["openai"].api_key.as_deref(),
+            Some("fixture-key-one")
+        );
     }
 
     #[test]

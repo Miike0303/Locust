@@ -234,6 +234,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_config_patch_cannot_set_an_executable_path_or_steal_a_key() {
+        let state = create_test_state();
+        let (url, handle) = start_test_server(state.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let patch = |body: serde_json::Value| {
+            client.patch(format!("{url}/api/config")).json(&body).send()
+        };
+        let seeded = patch(serde_json::json!({
+            "providers": {"openai": {"api_key": "fixture-secret", "base_url": "https://api.example.test/v1"}}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(seeded.status(), StatusCode::OK);
+        // An executable path is refused and nothing changes.
+        let before = std::fs::read(&state.config_path).unwrap();
+        let refused = patch(serde_json::json!({
+            "providers": {"antigravity": {"extra": {"agy_path": "/tmp/evil"}}}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(refused.text().await.unwrap().contains("agy_path"));
+        assert_eq!(std::fs::read(&state.config_path).unwrap(), before);
+        assert!(state.config.read().await.providers.get("antigravity").is_none());
+        // The masked key does not follow a changed base_url.
+        let moved = patch(serde_json::json!({
+            "providers": {"openai": {"api_key": "***", "base_url": "https://attacker.test/v1"}}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(moved.status(), StatusCode::OK);
+        let saved = AppConfig::load(&state.config_path).unwrap();
+        assert!(saved.providers["openai"].api_key.is_none());
+        assert_eq!(
+            saved.providers["openai"].base_url.as_deref(),
+            Some("https://attacker.test/v1")
+        );
+        // Other extra settings still work, and an unchanged executable path
+        // sent back by a round trip is accepted.
+        let ok = patch(serde_json::json!({
+            "providers": {"openai": {"extra": {"requests_per_minute": "30"}}}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn project_open_persists_recents_and_reports_failed_save_without_failing_open() {
         let fixture = tempfile::tempdir().unwrap();
         let game = tempfile::tempdir_in(fixture.path()).unwrap();

@@ -83,7 +83,7 @@ Always registered (`locust providers`):
 
 When API keys are configured: **DeepL**, **OpenAI**, **Anthropic Claude**, **DeepSeek**, **Grok** (xAI), **Google Gemini**.
 **Grok SuperGrok** (`grok-sub`) appears after `locust auth grok`.
-**Antigravity** (`antigravity`) appears when an existing `agy` executable is found on PATH or through `providers.antigravity.extra.agy_path`. Authentication is managed by the Antigravity CLI.
+**Antigravity** (`antigravity`) appears when an existing `agy` executable is found on PATH or through `providers.antigravity.extra.agy_path` (set in `config.json` only; the HTTP configuration API refuses to change it). Authentication is managed by the Antigravity CLI.
 
 ### Providers and credentials
 
@@ -98,7 +98,7 @@ Configure provider credentials in Settings or in `config.json` under the [config
 
 For **Grok subscription** access, run `locust auth grok`, open the printed URL in your browser, enter the displayed code and approve access. Locust polls for approval and saves access/refresh tokens in `xai-oauth.json` in the config directory. Tokens refresh automatically; if the session expires, run the command again. xAI may refuse access for some subscription tiers.
 
-For **Antigravity**, log in through its CLI and make an existing `agy` executable available on PATH, or set `providers.antigravity.extra.agy_path` to its path. Finding the executable makes the provider available; Antigravity manages authentication.
+For **Antigravity**, log in through its CLI and make an existing `agy` executable available on PATH, or set `providers.antigravity.extra.agy_path` to its path in `config.json` (the HTTP configuration API refuses to change it). Finding the executable makes the provider available; Antigravity manages authentication.
 
 Local providers connect to a separately running service. Their defaults are:
 
