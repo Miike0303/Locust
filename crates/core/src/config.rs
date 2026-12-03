@@ -319,7 +319,9 @@ impl AppConfig {
                 // new one. The masked value is not a new key.
                 if let Some(new_url) = provider.get("base_url") {
                     let normalize = |v: Option<&str>| {
-                        v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+                        v.map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
                     };
                     let current = normalize(
                         self.providers
@@ -914,7 +916,10 @@ mod tests {
         config.save_with(&path, None).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        assert_eq!(AppConfig::load_with(&path, None).unwrap().providers.len(), 1);
+        assert_eq!(
+            AppConfig::load_with(&path, None).unwrap().providers.len(),
+            1
+        );
     }
 
     #[test]

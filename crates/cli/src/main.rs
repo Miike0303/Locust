@@ -602,8 +602,10 @@ async fn run() -> anyhow::Result<()> {
             force,
             confirm_legacy,
             dry_run,
-            allow_insecure_http,
-            sha256,
+            patch::SourceChecks {
+                allow_insecure_http,
+                sha256,
+            },
         )?,
         Commands::PatchRollback {
             game_path,

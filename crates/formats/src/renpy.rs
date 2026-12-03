@@ -709,7 +709,9 @@ impl RenPyPlugin {
                         .checked_add(*length as u64)
                         .is_some_and(|end| end <= archive_len)
             })
-            .fold(0u64, |total, (_, _, length)| total.saturating_add(*length as u64));
+            .fold(0u64, |total, (_, _, length)| {
+                total.saturating_add(*length as u64)
+            });
         if declared_total > MAX_RPA_TOTAL_BYTES {
             return Err(locust_core::error::LocustError::ParseError {
                 file: rpa_path.display().to_string(),
@@ -2387,7 +2389,10 @@ fn python_escape(s: &str) -> String {
 /// copy happens: one unit per node plus its string bytes. Also refuses values
 /// nested deeper than the shared depth cap, so a later drop cannot recurse
 /// without bound.
-fn charge_pickle_value(value: &PickleVal, work: &mut usize) -> std::result::Result<(), &'static str> {
+fn charge_pickle_value(
+    value: &PickleVal,
+    work: &mut usize,
+) -> std::result::Result<(), &'static str> {
     let mut pending = vec![(value, 0usize)];
     while let Some((value, depth)) = pending.pop() {
         if depth > crate::renpy_pickle::MAX_DEPTH {
@@ -4892,9 +4897,14 @@ mod tests {
         let index_offset = 34 + data_len;
         let archive = dir.join("scripts.rpa");
         let mut file = fs::File::create(&archive).unwrap();
-        file.write_all(format!("RPA-3.0 {index_offset:016x} 00000000
-").as_bytes())
-            .unwrap();
+        file.write_all(
+            format!(
+                "RPA-3.0 {index_offset:016x} 00000000
+"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         file.write_all(&vec![0u8; data_len]).unwrap();
         file.write_all(&miniz_oxide::deflate::compress_to_vec_zlib(pickle, 6))
             .unwrap();
@@ -4953,8 +4963,7 @@ mod tests {
     #[test]
     fn rpa_index_with_more_than_the_member_limit_is_refused() {
         let names: Vec<String> = (0..=MAX_RPA_MEMBERS).map(|i| format!("m{i}.txt")).collect();
-        let members: Vec<(&str, i64, i64)> =
-            names.iter().map(|n| (n.as_str(), 34, 1)).collect();
+        let members: Vec<(&str, i64, i64)> = names.iter().map(|n| (n.as_str(), 34, 1)).collect();
         let pickle = rpa_range_index(&members);
         let root = tempfile::tempdir().unwrap();
         let archive = write_hostile_rpa(root.path(), 16, &pickle);
@@ -4994,18 +5003,31 @@ mod tests {
         let gib = 1024u64 * 1024 * 1024;
         let root = tempfile::tempdir().unwrap();
         let archive = root.path().join("scripts.rpa");
-        fs::write(&archive, build_rpa(&[("a.rpy", b"label start:
-".to_vec())])).unwrap();
+        fs::write(
+            &archive,
+            build_rpa(&[(
+                "a.rpy",
+                b"label start:
+"
+                .to_vec(),
+            )]),
+        )
+        .unwrap();
         {
             let _forced = ForcedSpace::set(gib - 1, 10 * gib);
             let error = RenPyPlugin::new()
                 .extract_with_diagnostics(&archive)
                 .expect_err("a full volume must refuse extraction");
-            assert!(error.to_string().contains("not enough free disk space"), "{error}");
+            assert!(
+                error.to_string().contains("not enough free disk space"),
+                "{error}"
+            );
         }
         // The same archive extracts normally when there is room.
         let _forced = ForcedSpace::set(10 * gib, 100 * gib);
-        assert!(RenPyPlugin::new().extract_with_diagnostics(&archive).is_ok());
+        assert!(RenPyPlugin::new()
+            .extract_with_diagnostics(&archive)
+            .is_ok());
     }
 
     fn assert_rpa_pickle_oversized_length(op: u8, length: &[u8]) {

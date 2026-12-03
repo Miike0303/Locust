@@ -18,12 +18,7 @@ pub fn reserve_for(volume_total: u64) -> u64 {
 }
 
 /// Pure decision, so the rule is testable without a full disk.
-pub fn check_space(
-    what: &str,
-    needed: u64,
-    free: u64,
-    volume_total: u64,
-) -> Result<()> {
+pub fn check_space(what: &str, needed: u64, free: u64, volume_total: u64) -> Result<()> {
     let reserve = reserve_for(volume_total);
     let required = needed.saturating_add(reserve);
     if free < required {

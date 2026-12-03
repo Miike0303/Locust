@@ -176,6 +176,15 @@ fn detect_engine_label(db: &Database, game_path: &Path) -> anyhow::Result<Option
     Ok(registry.detect(game_path).map(|p| p.id().to_string()))
 }
 
+/// Checks on where a patch zip comes from, before anything is applied.
+#[derive(Default)]
+pub(crate) struct SourceChecks {
+    /// Accept a plain `http://` --url.
+    pub allow_insecure_http: bool,
+    /// Required SHA-256 of the zip (64 hex digits).
+    pub sha256: Option<String>,
+}
+
 pub(crate) fn cmd_apply(
     game_path: PathBuf,
     zip: Option<PathBuf>,
@@ -183,9 +192,12 @@ pub(crate) fn cmd_apply(
     force: bool,
     confirm_legacy: bool,
     dry_run: bool,
-    allow_insecure_http: bool,
-    pinned_sha256: Option<String>,
+    checks: SourceChecks,
 ) -> anyhow::Result<()> {
+    let SourceChecks {
+        allow_insecure_http,
+        sha256: pinned_sha256,
+    } = checks;
     use locust_core::patch::{apply, ApplyOptions};
 
     let pinned_sha256 = pinned_sha256
@@ -614,7 +626,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("patch.zip");
         for url in ["http://127.0.0.1:1/p.zip", "http://[::1]:1/p.zip"] {
-            let error = download_patch_zip(url, &dest, true).unwrap_err().to_string();
+            let error = download_patch_zip(url, &dest, true)
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("private network address"), "{error}");
             assert!(!dest.exists());
         }
@@ -692,8 +706,7 @@ mod tests {
     fn pinned_sha256_accepts_only_sixty_four_hex_digits() {
         let digest = "AB".repeat(32);
         assert_eq!(
-            normalize_pinned_sha256(&format!(" {digest}
-")).unwrap(),
+            normalize_pinned_sha256(&format!(" {digest}\n")).unwrap(),
             digest.to_ascii_lowercase()
         );
         for bad in ["", "abc", &"g".repeat(64), &"a".repeat(63)] {

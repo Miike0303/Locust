@@ -32,7 +32,11 @@ fn apply_refuses_a_plain_http_url_unless_allowed() {
     let allowed = command(dir.path())
         .arg("apply")
         .arg(&game)
-        .args(["--url", "http://127.0.0.1:1/patch.zip", "--allow-insecure-http"])
+        .args([
+            "--url",
+            "http://127.0.0.1:1/patch.zip",
+            "--allow-insecure-http",
+        ])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&allowed.stderr);

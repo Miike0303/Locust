@@ -238,9 +238,8 @@ mod tests {
         let state = create_test_state();
         let (url, handle) = start_test_server(state.clone()).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let patch = |body: serde_json::Value| {
-            client.patch(format!("{url}/api/config")).json(&body).send()
-        };
+        let patch =
+            |body: serde_json::Value| client.patch(format!("{url}/api/config")).json(&body).send();
         let seeded = patch(serde_json::json!({
             "providers": {"openai": {"api_key": "fixture-secret", "base_url": "https://api.example.test/v1"}}
         }))
@@ -257,7 +256,12 @@ mod tests {
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
         assert!(refused.text().await.unwrap().contains("agy_path"));
         assert_eq!(std::fs::read(&state.config_path).unwrap(), before);
-        assert!(state.config.read().await.providers.get("antigravity").is_none());
+        assert!(!state
+            .config
+            .read()
+            .await
+            .providers
+            .contains_key("antigravity"));
         // The masked key does not follow a changed base_url.
         let moved = patch(serde_json::json!({
             "providers": {"openai": {"api_key": "***", "base_url": "https://attacker.test/v1"}}

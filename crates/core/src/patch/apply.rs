@@ -866,7 +866,10 @@ mod tests {
         };
         let report = apply(game.path(), &zip_path, options, |_| {}).unwrap();
         assert_eq!(report.added, 1);
-        assert_eq!(std::fs::read(game.path().join("added.bin")).unwrap(), content);
+        assert_eq!(
+            std::fs::read(game.path().join("added.bin")).unwrap(),
+            content
+        );
     }
 
     /// Exercise the public apply path, including its single GameLock and receipt writes.

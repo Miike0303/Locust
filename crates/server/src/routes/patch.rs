@@ -586,7 +586,8 @@ pub(crate) async fn patch_recordings(
 pub(crate) async fn patch_verify(
     Json(req): Json<PatchPathsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (zip, _guard) = resolve_patch_zip(req.zip_path, req.zip_url, req.allow_insecure_http).await?;
+    let (zip, _guard) =
+        resolve_patch_zip(req.zip_path, req.zip_url, req.allow_insecure_http).await?;
     let report =
         locust_core::patch::verify(&PathBuf::from(&req.game_path), &zip).map_err(map_patch_err)?;
     Ok(Json(serde_json::json!({
@@ -711,24 +712,24 @@ async fn run_patch_apply_job(
         return;
     }
 
-    let (zip, guard) =
-        match resolve_patch_zip_cancellable(
-            req.zip_path,
-            req.zip_url,
-            req.allow_insecure_http,
-            Some(&cancel),
-        )
-        .await {
-            Ok(v) => v,
-            Err((_, msg)) => {
-                if cancel.is_cancelled() || msg == "cancelled" {
-                    publish(serde_json::json!({"type": "error", "message": "cancelled"}));
-                } else {
-                    publish(serde_json::json!({"type": "error", "message": msg}));
-                }
-                return;
+    let (zip, guard) = match resolve_patch_zip_cancellable(
+        req.zip_path,
+        req.zip_url,
+        req.allow_insecure_http,
+        Some(&cancel),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err((_, msg)) => {
+            if cancel.is_cancelled() || msg == "cancelled" {
+                publish(serde_json::json!({"type": "error", "message": "cancelled"}));
+            } else {
+                publish(serde_json::json!({"type": "error", "message": msg}));
             }
-        };
+            return;
+        }
+    };
 
     if cancel.is_cancelled() {
         publish(serde_json::json!({"type": "error", "message": "cancelled"}));
@@ -1620,10 +1621,15 @@ mod download_guard_tests {
                 .await;
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("patch.zip");
-            let (_, error) =
-                download_patch_zip_with_policy(&server.url("/patch.zip"), &dest, None, true, |_| true)
-                    .await
-                    .unwrap_err();
+            let (_, error) = download_patch_zip_with_policy(
+                &server.url("/patch.zip"),
+                &dest,
+                None,
+                true,
+                |_| true,
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error, locust_core::patch::net_policy::INVALID_REDIRECT);
             redirect.assert_hits_async(1).await;
             assert!(!dest.exists());
@@ -1767,9 +1773,11 @@ mod download_guard_tests {
         {
             let _forced = locust_core::patch::diskspace::ForcedSpace::set(gib - 1, 10 * gib);
             let (status, message) =
-                download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback())
-                    .await
-                    .expect_err("a full volume must refuse the download");
+                download_patch_zip_with_policy(&url, &dest, None, true, |addr| {
+                    addr.ip().is_loopback()
+                })
+                .await
+                .expect_err("a full volume must refuse the download");
             assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
             assert!(message.contains("not enough free disk space"), "{message}");
             assert!(!dest.exists());
@@ -1817,9 +1825,10 @@ mod download_guard_tests {
         let url = serve_chunked(0).await;
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("p.zip");
-        let e = download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback())
-            .await
-            .expect_err("empty body must be rejected");
+        let e =
+            download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback())
+                .await
+                .expect_err("empty body must be rejected");
         assert!(format!("{e:?}").contains("empty"), "{e:?}");
         assert!(!dest.exists());
     }

@@ -47,8 +47,8 @@ pub fn is_public_address(address: IpAddr) -> bool {
                 // Shared carrier space can also route to internal services.
                 && !(octets[0] == 100 && (64..=127).contains(&octets[1]))
                 // IETF protocol assignments, documentation and benchmarking ranges.
-                && !(octets[..3] == [192, 0, 0])
-                && !(octets[..3] == [192, 0, 2])
+                && octets[..3] != [192, 0, 0]
+                && octets[..3] != [192, 0, 2]
                 && !(octets[0] == 198 && (18..=19).contains(&octets[1]))
         }
         IpAddr::V6(ip) => {
