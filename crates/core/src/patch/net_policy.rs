@@ -46,10 +46,40 @@ pub fn is_public_address(address: IpAddr) -> bool {
                 && octets[0] < 240
                 // Shared carrier space can also route to internal services.
                 && !(octets[0] == 100 && (64..=127).contains(&octets[1]))
+                // IETF protocol assignments, documentation and benchmarking ranges.
+                && !(octets[..3] == [192, 0, 0])
+                && !(octets[..3] == [192, 0, 2])
+                && !(octets[0] == 198 && (18..=19).contains(&octets[1]))
         }
         IpAddr::V6(ip) => {
             if let Some(ipv4) = ip.to_ipv4() {
                 return is_public_address(IpAddr::V4(ipv4));
+            }
+            let segments = ip.segments();
+            let embedded = |high: u16, low: u16| {
+                let [a, b] = high.to_be_bytes();
+                let [c, d] = low.to_be_bytes();
+                std::net::Ipv4Addr::new(a, b, c, d)
+            };
+            // 6to4 (2002::/16) carries the IPv4 target in bits 16-47.
+            if segments[0] == 0x2002 {
+                return is_public_address(IpAddr::V4(embedded(segments[1], segments[2])));
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 carries it in the last 32 bits;
+            // the local-use prefix 64:ff9b:1::/48 is never a public target.
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return is_public_address(IpAddr::V4(embedded(segments[6], segments[7])));
+            }
+            if segments[..3] == [0x64, 0xff9b, 1] {
+                return false;
+            }
+            // Teredo (2001::/32): server in bits 32-63, client inverted in the
+            // last 32 bits. Both must be public.
+            if segments[0] == 0x2001 && segments[1] == 0 {
+                let server = embedded(segments[2], segments[3]);
+                let client = embedded(!segments[6], !segments[7]);
+                return is_public_address(IpAddr::V4(server))
+                    && is_public_address(IpAddr::V4(client));
             }
             !ip.is_loopback()
                 && !ip.is_unspecified()
@@ -112,6 +142,25 @@ mod tests {
             "::ffff:10.0.0.1",
             "::ffff:169.254.169.254",
             "::127.0.0.1",
+            // IETF protocol assignments, documentation and benchmarking space.
+            "192.0.0.1",
+            "192.0.0.255",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            // 6to4 and NAT64 embed an IPv4 address that decides the target.
+            "2002:7f00:1::1",
+            "2002:0a00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:c000:0201::1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::1",
+            // Teredo: the server is embedded in bits 32-63, the client (inverted)
+            // in the last 32 bits.
+            "2001:0:7f00:1::1",
+            "2001:0:808:808:0:0:80ff:fefe",
         ] {
             assert!(!is_public_address(address.parse().unwrap()), "{address}");
         }
@@ -127,6 +176,13 @@ mod tests {
             "2001:4860:4860::8888",
             "2606:4700:4700::1111",
             "::ffff:8.8.8.8",
+            "192.0.1.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "2002:0808:0808::1",
+            "64:ff9b::808:808",
+            // Teredo with a public server and a public client (inverted 8.8.4.4).
+            "2001:0:808:808:0:0:f7f7:fbfb",
         ] {
             assert!(is_public_address(address.parse().unwrap()), "{address}");
         }
