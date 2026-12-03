@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `locust apply --url` and the HTTP `zip_url` refuse a plain `http://` patch URL unless `--allow-insecure-http` / `allow_insecure_http: true` is given. A download prints its SHA-256, and `locust apply --sha256 <hex>` refuses a patch that does not match.
 - Reading a Ren'Py `.rpa` archive is now bounded: the index parser stops at the operation, stack, memo, string and nesting caps of the script-pickle reader and at a budget on copied nodes (a few dozen bytes could double a list until the app aborted), and an index may list at most 100,000 members and at most 1 GiB of script data in total (members may overlap). Extraction also refuses when the temp volume lacks free space for the declared bytes plus the reserve.
 - The patch download address check now also refuses 192.0.0.0/24, 192.0.2.0/24, 198.18.0.0/15, and IPv6 6to4, NAT64 and Teredo addresses that embed a non-public IPv4 address.
+- Patch entry names such as `CON .txt` or `COM²` are refused as Windows device names: spaces and dots before the extension are ignored and the superscript-digit COM/LPT names are included.
 
 ## [0.3.0] - 2026-11-29
 

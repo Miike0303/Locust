@@ -12,6 +12,8 @@ const RESERVED: &[&str] = &[
     "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5",
     "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
     "LPT9",
+    // Superscript digits: Windows treats these as COM/LPT ports too.
+    "COM\u{b9}", "COM\u{b2}", "COM\u{b3}", "LPT\u{b9}", "LPT\u{b2}", "LPT\u{b3}",
 ];
 
 /// Normalize a zip entry name before any security or extraction work.
@@ -46,7 +48,13 @@ fn is_reserved_device(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    let base = name.split('.').next().unwrap_or(name);
+    // Windows ignores trailing spaces and dots on the part before the
+    // extension, so `CON .txt` resolves to the device `CON`.
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
     RESERVED.iter().any(|r| base.eq_ignore_ascii_case(r))
 }
 
@@ -378,11 +386,45 @@ mod tests {
             "game/conout$",
             "game/ConIn$.txt",
             "game/sub/CONOUT$.log",
+            // Windows drops spaces and dots before the extension when it
+            // resolves a name, so these reach the device too.
+            "game/CON .txt",
+            "game/nul  .txt",
+            "game/AUX. .txt",
+            "game/com1 .log",
+            "game/PRN.. .x",
+            // Superscript digits are device names on Windows.
+            "game/COM\u{b9}",
+            "game/COM\u{b2}.txt",
+            "game/com\u{b3}",
+            "game/LPT\u{b9}.txt",
+            "game/lpt\u{b2} .txt",
+            "game/LPT\u{b3}",
         ] {
             let normalized = normalize_entry_name(path);
             assert!(
                 safe_entry_path(&normalized, path).is_err(),
                 "accepted reserved device {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_names_that_only_look_like_devices() {
+        for path in [
+            "game/CONFIG.txt",
+            "game/console.rpy",
+            "game/com10.txt",
+            "game/COM0.txt",
+            "game/LPT.txt",
+            "game/auxiliary",
+            "game/nul_file.txt",
+            "game/COM\u{b9}x",
+        ] {
+            let normalized = normalize_entry_name(path);
+            assert!(
+                safe_entry_path(&normalized, path).is_ok(),
+                "refused ordinary name {path}"
             );
         }
     }
