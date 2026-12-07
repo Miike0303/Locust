@@ -6,7 +6,16 @@ pub(crate) const MAX_NODES: usize = 1_000_000;
 pub(crate) const MAX_STACK: usize = 32_768;
 pub(crate) const MAX_MEMO: usize = 1_000_000;
 pub(crate) const MAX_STRING_BYTES: usize = 64 * 1024 * 1024;
-const MAX_EDGES: usize = 4_000_000;
+// MAX_OPS, MAX_NODES and MAX_MEMO bound the RPA archive-index parser.
+// Compiled scripts are much larger: the largest on disk, a 16.7 MB pickle,
+// runs 5.1M opcodes into 4.0M nodes and 667k memo entries (8 MB ones already
+// pass 1M nodes). These budgets leave headroom above that. A hostile script
+// can still make one read hold about 1 GB at its peak (6M nodes and their
+// child lists); scripts are read one at a time.
+pub(crate) const MAX_SCRIPT_OPS: usize = 8_000_000;
+pub(crate) const MAX_SCRIPT_NODES: usize = 6_000_000;
+pub(crate) const MAX_SCRIPT_MEMO: usize = 2_000_000;
+const MAX_EDGES: usize = 12_000_000;
 pub(crate) const MAX_DEPTH: usize = 256;
 type Id = usize;
 type Error = &'static str;
@@ -36,9 +45,23 @@ struct Reader<'a> {
     sets: HashSet<Id>, // mutable set identities; bounded by the arena node cap
     strings: usize,
     edges: usize,
+    max_nodes: usize,
 }
 
 impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Reader {
+            data,
+            pos: 0,
+            arena: Vec::new(),
+            stack: Vec::new(),
+            memo: HashMap::new(),
+            sets: HashSet::new(),
+            strings: 0,
+            edges: 0,
+            max_nodes: MAX_SCRIPT_NODES,
+        }
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
         let end = self.pos.checked_add(n).ok_or("length overflow")?;
         let bytes = self.data.get(self.pos..end).ok_or("truncated argument")?;
@@ -75,10 +98,15 @@ impl<'a> Reader<'a> {
         Ok(())
     }
     fn add(&mut self, v: Value<'a>) -> Result<(), Error> {
-        if self.arena.len() >= MAX_NODES {
+        if self.arena.len() >= self.max_nodes {
             return Err("node limit");
         }
         let id = self.arena.len();
+        if id == self.arena.capacity() {
+            // Grow by doubling, but never past the budget.
+            let extra = id.max(4).min(self.max_nodes - id);
+            self.arena.reserve_exact(extra);
+        }
         self.arena.push(v);
         self.push(Some(id))
     }
@@ -179,7 +207,9 @@ impl<'a> Reader<'a> {
         })
     }
     fn memo_put(&mut self, index: usize) -> Result<(), Error> {
-        if index >= MAX_MEMO || (self.memo.len() >= MAX_MEMO && !self.memo.contains_key(&index)) {
+        if index >= MAX_SCRIPT_MEMO
+            || (self.memo.len() >= MAX_SCRIPT_MEMO && !self.memo.contains_key(&index))
+        {
             return Err("memo limit");
         }
         self.memo.insert(index, self.top()?);
@@ -190,7 +220,7 @@ impl<'a> Reader<'a> {
         self.push(Some(id))
     }
     fn read(mut self) -> Result<(Vec<Value<'a>>, Id), Error> {
-        for _ in 0..MAX_OPS {
+        for _ in 0..MAX_SCRIPT_OPS {
             let op = self.byte()?;
             match op {
                 0x80 => {
@@ -412,18 +442,34 @@ impl<'a> Graph<'a> {
     fn class_is(&self, id: Id, module: &str, name: &str) -> bool {
         matches!(self.values[id], Value::Global(m, n) if m == module && n == name)
     }
-    fn fields(&self, state: Id, out: &mut Vec<(Id, Id)>) {
+    /// Fields of a BUILD state. Returns the work spent (list entries scanned
+    /// plus pairs copied), refusing before it passes `limit`: many nodes may
+    /// share one state list, and it may name the same large dict many times.
+    fn fields(&self, state: Id, out: &mut Vec<(Id, Id)>, limit: usize) -> Result<usize, Error> {
         // BUILD commonly uses either a dict or (dict, slotdict). Do not search
         // arbitrary nested state: it could contain code or cyclic containers.
+        let mut cost = 0usize;
+        let mut charge = |n: usize| {
+            cost = cost.saturating_add(n);
+            if cost > limit {
+                Err("field walk limit")
+            } else {
+                Ok(())
+            }
+        };
         if let Value::Dict(v) = &self.values[state] {
+            charge(v.len() / 2)?;
             out.extend(v.chunks_exact(2).map(|v| (v[0], v[1])));
         } else if let Value::Seq(v) = &self.values[state] {
+            charge(v.len())?;
             for &id in v {
                 if let Value::Dict(d) = &self.values[id] {
+                    charge(d.len() / 2)?;
                     out.extend(d.chunks_exact(2).map(|v| (v[0], v[1])));
                 }
             }
         }
+        Ok(cost)
     }
 }
 
@@ -445,17 +491,7 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
     if data.len() > MAX_STRING_BYTES {
         return Err("pickle byte limit");
     }
-    let reader = Reader {
-        data,
-        pos: 0,
-        arena: Vec::new(),
-        stack: Vec::new(),
-        memo: HashMap::new(),
-        sets: HashSet::new(),
-        strings: 0,
-        edges: 0,
-    };
-    let (values, root) = reader.read()?;
+    let (values, root) = Reader::new(data).read()?;
     let graph = Graph { values };
     let mut pending = vec![(root, 0usize)];
     let mut visited = vec![false; graph.values.len()];
@@ -483,11 +519,8 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                 };
                 let mut fields = Vec::new();
                 if let Some(state) = state {
-                    graph.fields(*state, &mut fields);
-                }
-                work = work.saturating_add(fields.len());
-                if work > MAX_EDGES {
-                    return Err("field walk limit");
+                    let cost = graph.fields(*state, &mut fields, MAX_EDGES.saturating_sub(work))?;
+                    charge_walk(&mut work, cost)?;
                 }
                 let field = |name: &str| {
                     fields
@@ -518,6 +551,8 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                     }
                     ("renpy.ast", "Menu") => {
                         if let Some(items) = field("items") {
+                            // Many nodes may share one list: charge every pass.
+                            charge_walk(&mut work, graph.seq(items).len())?;
                             for &item in graph.seq(items) {
                                 let parts = graph.seq(item);
                                 if parts.len() == 3 {
@@ -539,6 +574,7 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                     ("renpy.ast", "Screen") => children.extend(field("screen")),
                     ("renpy.ast", "If") | ("renpy.sl2.slast", "SLIf" | "SLShowIf") => {
                         if let Some(entries) = field("entries") {
+                            charge_walk(&mut work, graph.seq(entries).len())?;
                             for &entry in graph.seq(entries) {
                                 if let Some(&block) = graph.seq(entry).get(1) {
                                     children.push(block);
@@ -571,6 +607,7 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                                 }
                             }
                             if let Some(keywords) = field("keyword") {
+                                charge_walk(&mut work, graph.seq(keywords).len())?;
                                 for &pair in graph.seq(keywords) {
                                     let pair = graph.seq(pair);
                                     if pair.len() == 2
@@ -612,6 +649,15 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
     // Sort before deduplication by the caller; never trim or re-escape what.
     out.sort_by_key(|(id, _)| *id);
     Ok(out.into_iter().map(|(_, s)| s).collect())
+}
+
+/// Walk work: nodes visited plus fields and list entries scanned.
+fn charge_walk(work: &mut usize, n: usize) -> Result<(), Error> {
+    *work = work.saturating_add(n);
+    if *work > MAX_EDGES {
+        return Err("field walk limit");
+    }
+    Ok(())
 }
 
 fn charge_output(bytes: &mut usize, n: usize) -> Result<(), Error> {
@@ -785,16 +831,7 @@ pub(crate) mod tests {
     use super::*;
 
     fn reader(data: &[u8]) -> Reader<'_> {
-        Reader {
-            data,
-            pos: 0,
-            arena: Vec::new(),
-            stack: Vec::new(),
-            memo: HashMap::new(),
-            sets: HashSet::new(),
-            strings: 0,
-            edges: 0,
-        }
+        Reader::new(data)
     }
 
     // Handwritten CPython protocol-5 layout for ({}, [Say(), Menu()]), with
@@ -1068,8 +1105,10 @@ pub(crate) mod tests {
         assert_eq!(r.pos, 0);
         let mut r = reader(&[]);
         r.add(Value::Scalar).unwrap();
-        assert_eq!(r.memo_put(MAX_MEMO), Err("memo limit"));
+        assert_eq!(r.memo_put(MAX_SCRIPT_MEMO), Err("memo limit"));
         assert!(r.memo.is_empty());
+        // Scripts memoize more than archive indexes do.
+        assert_eq!(r.memo_put(MAX_MEMO), Ok(()));
         r.edges = MAX_EDGES;
         assert_eq!(r.charge_edges(1), Err("edge limit"));
         let mut bytes = MAX_STRING_BYTES;
@@ -1081,18 +1120,108 @@ pub(crate) mod tests {
 
     #[test]
     fn operation_and_node_budgets_are_enforced() {
-        let mut p = Vec::with_capacity(MAX_OPS + 2);
+        let mut p = Vec::with_capacity(MAX_SCRIPT_OPS + 2);
         p.extend_from_slice(&[0x80, 2]);
-        for _ in 0..MAX_OPS / 2 {
+        for _ in 0..MAX_SCRIPT_OPS / 2 {
             p.extend_from_slice(b"(0");
         }
         assert_eq!(visible_text(&p), Err("opcode limit"));
-        let mut p = Vec::with_capacity(MAX_NODES * 2 + 2);
-        p.extend_from_slice(&[0x80, 2]);
-        for _ in 0..=MAX_NODES {
+        // Every reader starts with the script node budget; a small one here
+        // proves the check without allocating millions of nodes.
+        assert_eq!(reader(&[]).max_nodes, MAX_SCRIPT_NODES);
+        let mut p = vec![0x80, 2];
+        for _ in 0..=1_000 {
             p.extend_from_slice(b"N0");
         }
-        assert_eq!(visible_text(&p), Err("node limit"));
+        let mut r = reader(&p);
+        r.max_nodes = 1_000;
+        assert!(matches!(r.read(), Err("node limit")));
+    }
+
+    #[test]
+    fn large_compiled_scripts_fit_the_budgets() {
+        // A real 5.2 MB script.rpyc (an 8.4 MB pickle) builds about 1.5M nodes,
+        // and the largest on disk (16.7 MB) runs 5.1M opcodes. Both used to
+        // fail the archive-index budgets and fall back to the string scan.
+        let mut p = vec![0x80, 2];
+        for _ in 0..1_100_000 {
+            p.extend_from_slice(b"(0"); // MARK + POP: opcodes without nodes
+        }
+        for _ in 0..1_500_000 {
+            p.extend_from_slice(b"N0");
+        }
+        p.extend_from_slice(b"]."); // the root must be a sequence, as in a script
+        assert_eq!(visible_text(&p), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn fields_stop_before_copying_past_the_limit() {
+        // A BUILD state list may name one large dict many times.
+        let graph = Graph {
+            values: vec![
+                Value::Scalar,
+                Value::Dict(vec![0, 0, 0, 0, 0, 0]),
+                Value::Seq(vec![1, 1, 1]),
+            ],
+        };
+        // Cost: 3 list entries scanned plus 9 pairs copied.
+        let mut out = Vec::new();
+        assert_eq!(graph.fields(2, &mut out, 8), Err("field walk limit"));
+        assert_eq!(out.len(), 3);
+        let mut out = Vec::new();
+        assert_eq!(graph.fields(2, &mut out, 12), Ok(12));
+        assert_eq!(out.len(), 9);
+        // Many nodes may share one long state list with no dicts in it: the
+        // scan itself is charged.
+        let graph = Graph {
+            values: vec![Value::Scalar, Value::Seq(vec![0; 4])],
+        };
+        assert_eq!(graph.fields(1, &mut Vec::new(), 3), Err("field walk limit"));
+        assert_eq!(graph.fields(1, &mut Vec::new(), 4), Ok(4));
+    }
+
+    #[test]
+    fn nodes_sharing_one_list_charge_every_scan() {
+        // 3,100 Menu nodes share one 4,000-entry items list: 12.4M scans of
+        // entries that push no work, past MAX_EDGES, from a 40 KB pickle.
+        let (menus, entries) = (3_100, 4_000);
+        assert!(menus * entries > MAX_EDGES);
+        let mut p = vec![0x80, 2, b']', b'('];
+        p.extend_from_slice(b"](");
+        p.extend(std::iter::repeat_n(b'N', entries));
+        p.extend_from_slice(b"eq\x00");
+        for i in 0..menus {
+            if i == 0 {
+                p.extend_from_slice(b"crenpy.ast\nMenu\nq\x01");
+            } else {
+                p.extend_from_slice(b"h\x01");
+            }
+            p.extend_from_slice(b")\x81}X\x05\x00\x00\x00itemsh\x00sb");
+        }
+        p.extend_from_slice(b"e.");
+        assert_eq!(visible_text(&p), Err("field walk limit"));
+    }
+
+    #[test]
+    fn nodes_sharing_one_build_state_charge_every_scan() {
+        // 3,100 Say nodes BUILD from one shared 4,000-entry list that holds no
+        // dict, so no field is ever copied; the scans alone pass MAX_EDGES.
+        let (nodes, entries) = (3_100, 4_000);
+        assert!(nodes * entries > MAX_EDGES);
+        let mut p = vec![0x80, 2, b']', b'('];
+        p.extend_from_slice(b"](");
+        p.extend(std::iter::repeat_n(b'N', entries));
+        p.extend_from_slice(b"eq\x00");
+        for i in 0..nodes {
+            if i == 0 {
+                p.extend_from_slice(b"crenpy.ast\nSay\nq\x01");
+            } else {
+                p.extend_from_slice(b"h\x01");
+            }
+            p.extend_from_slice(b")\x81h\x00b");
+        }
+        p.extend_from_slice(b"e.");
+        assert_eq!(visible_text(&p), Err("field walk limit"));
     }
 
     #[test]
