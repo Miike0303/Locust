@@ -948,6 +948,8 @@ impl RenPyPlugin {
             // Match the Python block tracker: count each leading space/tab as
             // one byte, consistently for headers, choices and branch bodies.
             let indent = line.len() - line.trim_start().len();
+            // A say line among a menu's choices is its caption (nointeract).
+            let mut menu_caption = false;
 
             // Track label definitions: `label start:`, `label foo(arg):`
             if trimmed.starts_with("label ") && trimmed.ends_with(':') {
@@ -1055,6 +1057,7 @@ impl RenPyPlugin {
                         if trimmed.starts_with("set ") {
                             continue;
                         }
+                        menu_caption = true;
                     }
                 }
             }
@@ -1146,6 +1149,7 @@ impl RenPyPlugin {
                                 serde_json::Value::String(lbl.clone()),
                             );
                         }
+                        insert_say_code(&mut entry, trimmed, menu_caption);
                         entries.push(entry);
                         continue;
                     }
@@ -1167,6 +1171,7 @@ impl RenPyPlugin {
                         .metadata
                         .insert("label".to_string(), serde_json::Value::String(lbl.clone()));
                 }
+                insert_say_code(&mut entry, trimmed, menu_caption);
                 entries.push(entry);
             }
         }
@@ -1446,6 +1451,256 @@ fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
     None
 }
 
+/// Metadata keys holding the parts of a say statement's code that the
+/// speaker context does not give: Ren'Py hashes the whole statement into the
+/// translation block ID. Stored only when a line has them.
+const SAY_PREFIX_KEY: &str = "renpy_say_prefix";
+const SAY_SUFFIX_KEY: &str = "renpy_say_suffix";
+const SAY_ID_KEY: &str = "renpy_say_id";
+
+/// A say statement's code around its text, as Ren'Py's `Say.get_code` writes
+/// it: who and attributes before the text, then `nointeract`, `id`,
+/// arguments and `with` after it, in that order, single-spaced.
+#[derive(Debug, PartialEq)]
+struct SayCode<'a> {
+    prefix: String,
+    what: &'a str,
+    suffix: String,
+    id: Option<&'a str>,
+}
+
+/// Parse a one-line say statement the way Ren'Py's parser reads it. None for
+/// any shape this does not model (triple quotes, a tail it cannot read), so
+/// the caller keeps the code it can build from the speaker alone.
+fn renpy_say_code(line: &str, menu_caption: bool) -> Option<SayCode<'_>> {
+    let line = line.trim();
+    if line.starts_with("\"\"\"") {
+        return None;
+    }
+    // Ren'Py tries `"text" clauses` first and falls back to `who attrs "text"`.
+    let (prefix, rest) = if line.starts_with('"') {
+        let (_, end) = extract_quoted_string(line)?;
+        match say_attributes(&line[end..]) {
+            Some((attributes, rest)) if rest.starts_with('"') => {
+                let mut prefix = vec![&line[..end]];
+                prefix.extend(attributes);
+                (prefix.join(" "), rest)
+            }
+            _ => (String::new(), line),
+        }
+    } else {
+        let who_end = line
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(line.len());
+        if who_end == 0 {
+            return None;
+        }
+        let (attributes, rest) = say_attributes(&line[who_end..])?;
+        let mut prefix = vec![&line[..who_end]];
+        prefix.extend(attributes);
+        (prefix.join(" "), rest)
+    };
+    let (what, end) = extract_quoted_string(rest)?;
+    let mut rest = &rest[end..];
+    let (mut nointeract, mut id, mut arguments, mut with) = (menu_caption, None, None, None);
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('#') {
+            break;
+        }
+        if let Some(after) = say_keyword(rest, "nointeract") {
+            nointeract = true;
+            rest = after;
+        } else if let Some(after) = say_keyword(rest, "with") {
+            let (expression, after) = python_span(after.trim_start(), "", true)?;
+            if after.trim_start().starts_with(['(', '[', '.']) {
+                return None;
+            }
+            if with.is_some() || expression.is_empty() {
+                return None;
+            }
+            with = Some(expression);
+            rest = after;
+        } else if let Some(after) = say_keyword(rest, "id") {
+            let after = after.trim_start();
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            if end == 0 {
+                return None;
+            }
+            id = Some(&after[..end]);
+            rest = &after[end..];
+        } else if let Some(after) = rest.strip_prefix('(') {
+            if arguments.is_some() {
+                return None;
+            }
+            let (code, after) = say_arguments(after)?;
+            arguments = Some(code);
+            rest = after;
+        } else {
+            return None;
+        }
+    }
+    let mut suffix = Vec::new();
+    if nointeract {
+        suffix.push("nointeract".to_string());
+    }
+    if let Some(id) = id {
+        suffix.push(format!("id {id}"));
+    }
+    suffix.extend(arguments);
+    if let Some(with) = with {
+        suffix.push(format!("with {with}"));
+    }
+    Some(SayCode {
+        prefix,
+        what,
+        suffix: suffix.join(" "),
+        id,
+    })
+}
+
+/// Say attributes up to the text: `-name` / `name` words and one `@` group.
+fn say_attributes(mut rest: &str) -> Option<(Vec<&str>, &str)> {
+    let mut attributes = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('"') {
+            if attributes.last() == Some(&"@") {
+                attributes.pop();
+            }
+            return Some((attributes, rest));
+        }
+        if let Some(after) = rest.strip_prefix('@') {
+            if attributes.contains(&"@") {
+                return None;
+            }
+            attributes.push("@");
+            rest = after;
+            continue;
+        }
+        let start = usize::from(rest.starts_with('-'));
+        let end = rest[start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(rest.len(), |end| start + end);
+        if end == start {
+            return None;
+        }
+        attributes.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+}
+
+fn say_keyword<'a>(rest: &'a str, keyword: &str) -> Option<&'a str> {
+    rest.strip_prefix(keyword)
+        .filter(|after| !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// Ren'Py's `parse_arguments` after the `(`: each argument as written (a
+/// keyword's spaces around `=` dropped, the expression kept to its
+/// delimiter), joined as `ArgumentInfo.get_code` joins them.
+fn say_arguments(mut rest: &str) -> Option<(String, &str)> {
+    let mut arguments = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix(')') {
+            return Some((format!("({})", arguments.join(", ")), after));
+        }
+        let star = if rest.starts_with("**") {
+            "**"
+        } else if rest.starts_with('*') {
+            "*"
+        } else {
+            ""
+        };
+        rest = &rest[star.len()..];
+        let mut keyword = "";
+        if star.is_empty() {
+            let name = rest.trim_start();
+            let end = name
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(name.len());
+            let after = name[end..].trim_start();
+            if end > 0
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && after.starts_with('=')
+                && !after.starts_with("==")
+            {
+                keyword = &name[..end];
+                rest = &after[1..];
+            }
+        }
+        let (expression, after) = python_span(rest.trim_start(), "),", false)?;
+        arguments.push(if keyword.is_empty() {
+            format!("{star}{expression}")
+        } else {
+            format!("{keyword}={expression}")
+        });
+        rest = after;
+        if !rest.starts_with(')') {
+            rest = rest.strip_prefix(',')?;
+        }
+    }
+}
+
+/// Python text up to a delimiter at bracket depth 0 (or whitespace, for a
+/// `with` expression), skipping strings. None when a delimiter is required
+/// and the line ends first, or the brackets do not balance.
+fn python_span<'a>(
+    text: &'a str,
+    delimiters: &str,
+    stop_at_space: bool,
+) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0usize;
+    let mut chars = text.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if depth == 0
+            && (delimiters.contains(ch) || (stop_at_space && (ch.is_whitespace() || ch == '#')))
+        {
+            return Some((&text[..index], &text[index..]));
+        }
+        match ch {
+            '"' | '\'' => loop {
+                match chars.next()?.1 {
+                    '\\' => {
+                        chars.next()?;
+                    }
+                    c if c == ch => break,
+                    _ => {}
+                }
+            },
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    (delimiters.is_empty() && depth == 0).then_some((text, ""))
+}
+
+/// Keep the parts of a say line's code that its speaker context lacks.
+fn insert_say_code(entry: &mut StringEntry, line: &str, menu_caption: bool) {
+    let Some(code) = renpy_say_code(line, menu_caption) else {
+        return;
+    };
+    if code.what != entry.source {
+        return;
+    }
+    if code.prefix != entry.context.as_deref().unwrap_or("") {
+        entry
+            .metadata
+            .insert(SAY_PREFIX_KEY.into(), code.prefix.into());
+    }
+    if !code.suffix.is_empty() {
+        entry
+            .metadata
+            .insert(SAY_SUFFIX_KEY.into(), code.suffix.into());
+    }
+    if let Some(id) = code.id {
+        entry.metadata.insert(SAY_ID_KEY.into(), id.into());
+    }
+}
+
 fn is_renpy_keyword(word: &str) -> bool {
     matches!(
         word,
@@ -1718,6 +1973,40 @@ fn renpy_numbered_translation_id(
             return id;
         }
     }
+}
+
+/// The code before and after a dialogue row's text: stored say parts when
+/// extraction found any, else the speaker context alone.
+fn renpy_add_say_parts(entry: &StringEntry) -> (&str, &str) {
+    let part = |key| {
+        entry
+            .metadata
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|part| !part.contains(char::is_control))
+    };
+    (
+        part(SAY_PREFIX_KEY)
+            .or(entry.context.as_deref())
+            .unwrap_or(""),
+        part(SAY_SUFFIX_KEY).unwrap_or(""),
+    )
+}
+
+fn renpy_add_say_id(entry: &StringEntry) -> Option<&str> {
+    entry
+        .metadata
+        .get(SAY_ID_KEY)
+        .and_then(|v| v.as_str())
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn renpy_add_say_line(prefix: &str, quoted: &str, suffix: &str) -> String {
+    [prefix, quoted, suffix]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn renpy_add_line_number(entry: &StringEntry) -> usize {
@@ -3608,19 +3897,26 @@ impl FormatPlugin for RenPyPlugin {
                 renpy_add_line_number(entry),
             )
         });
-        let mut allocated = HashMap::new();
+        // An explicit `id` clause is the block ID. Ren'Py reserves every one
+        // before numbering, so a line whose hash equals it takes `_1`.
+        let mut allocated: HashMap<String, usize> = dialogue_entries
+            .iter()
+            .filter_map(|(_, entry)| renpy_add_say_id(entry))
+            .map(|id| (id.to_string(), 1))
+            .collect();
         let mut dialogue_ids = HashMap::new();
         for (index, entry) in dialogue_entries {
             let label = entry.metadata["label"].as_str().unwrap();
-            let safe_source = canonical_say_string(&entry.source);
-            let code = match &entry.context {
-                Some(ch) => format!("{} {}", ch, safe_source),
-                None => safe_source,
+            let (prefix, suffix) = renpy_add_say_parts(entry);
+            let code = renpy_add_say_line(prefix, &canonical_say_string(&entry.source), suffix);
+            let id = match renpy_add_say_id(entry) {
+                Some(id) => id.to_string(),
+                None => renpy_numbered_translation_id(
+                    renpy_translation_id(label, &code),
+                    &mut allocated,
+                ),
             };
-            dialogue_ids.insert(
-                index,
-                renpy_numbered_translation_id(renpy_translation_id(label, &code), &mut allocated),
-            );
+            dialogue_ids.insert(index, id);
         }
 
         for (index, entry) in entries.iter().enumerate() {
@@ -3671,23 +3967,20 @@ impl FormatPlugin for RenPyPlugin {
                 let translation = entry.translation.as_ref().unwrap();
 
                 // Use the same canonical code for the ID and original comment.
-                // Extraction does not retain say attributes or with/id/nointeract
-                // clauses (nor other statements in a translation group), so these
-                // entries can only use the best available character/text form.
-                let safe_source = canonical_say_string(&entry.source);
-                let orig_line = match &entry.context {
-                    Some(ch) => format!("{} {}", ch, safe_source),
-                    None => safe_source,
-                };
+                // Other statements grouped into one translation block (such as
+                // a `voice` line) are not retained, so those blocks keep the
+                // say statement's code alone.
+                let (prefix, suffix) = renpy_add_say_parts(entry);
+                let orig_line =
+                    renpy_add_say_line(prefix, &canonical_say_string(&entry.source), suffix);
                 // Extract line number from entry ID (format: filename.rpy#N)
                 let line_num = renpy_add_line_number(entry);
 
-                // Reconstruct the translated "character text" or just "text" line.
-                let safe_trans = escape_say_translation(translation);
-                let trans_line = match &entry.context {
-                    Some(ch) => format!("{} \"{}\"", ch, safe_trans),
-                    None => format!("\"{}\"", safe_trans),
-                };
+                // The translated statement keeps every clause, as Ren'Py's own
+                // template does: attributes still change the sprite, `with`
+                // still runs its transition.
+                let safe_trans = format!("\"{}\"", escape_say_translation(translation));
+                let trans_line = renpy_add_say_line(prefix, &safe_trans, suffix);
 
                 lines.push(format!("# game/{}:{}", filename, line_num));
                 lines.push(format!("translate {} {}:", lang, translation_id));
@@ -6514,6 +6807,170 @@ label start:
                 "Hello."
             ]
         );
+    }
+
+    #[test]
+    fn add_mode_ids_hash_the_whole_say_statement_like_renpy_does() {
+        // Ren'Py hashes the statement's whole code (`Say.get_code`): who,
+        // attributes, text, then nointeract / id / arguments / with in that
+        // order. An explicit `id` is the block ID. A block whose ID the game
+        // does not know is ignored, so the line stays untranslated (25% of
+        // CelebrityHunter 0.30's lines). Expected IDs and lines are what Ren'Py
+        // 8.1's own `translate` command wrote for this script.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        fs::write(
+            &script,
+            [
+                "label start:",
+                "    p rindo \"Legal!\"",
+                "    p rindo  feliz   \"Two attrs.\"",
+                "    p \"With a transition.\" with vpunch",
+                "    p rindo \"Attr and with.\" with hpunch",
+                "    p \"No interact.\" nointeract",
+                "    p \"Explicit id.\" id start_custom_1",
+                "    p rindo \"Id and with.\" id start_custom_2 with hpunch",
+                "    p \"Args.\"(multiple=2)",
+                "    p \"Args spaced.\" (multiple = 2)",
+                "    \"Ana\" happy \"String speaker attr.\"",
+                "    p \"Dissolve with.\" with Dissolve(0.5)",
+                "    centered \"Centered line.\"",
+                "    centered \"Centered with.\" with vpunch",
+                "    \"Narration with.\" with vpunch",
+                "    \"Narration id.\" id start_nar_1",
+                "    p \"Args str.\" (what_prefix=\"a, b\", interact=True)",
+                "    p \"Args kw spaced.\" ( interact = True , what_suffix = \"x\" )",
+                "    p \"Tail order.\" with vpunch nointeract",
+                "    p rindo \"Comment after.\" with vpunch # trailing comment",
+                "    p \"Twice.\"",
+                "    p \"Twice.\"",
+                "    p rindo \"Twice.\"",
+                "    menu:",
+                "        p \"Question?\"",
+                "        \"Yes\":",
+                "            p \"Inside.\"",
+                "    p \"Hello\" id start_71f1ff39",
+                "    p \"Hi\"",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        assert_eq!(entries.len(), 27);
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let ids: Vec<&str> = tl
+            .lines()
+            .filter_map(|l| l.strip_prefix("translate es "))
+            .map(|l| l.trim_end_matches(':'))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "start_00d8c267",
+                "start_108e6b4d",
+                "start_2418c2aa",
+                "start_fd0f8c34",
+                "start_1d992b75",
+                "start_custom_1",
+                "start_custom_2",
+                "start_30d82c0e",
+                "start_6dc01f3d",
+                "start_6780645f",
+                "start_b3e90b6e",
+                "start_cc7454e4",
+                "start_8655b48a",
+                "start_7d6bcf1d",
+                "start_nar_1",
+                "start_7ec34ae3",
+                "start_854bb57d",
+                "start_6ded7a0a",
+                "start_135aa64e",
+                "start_279b8480",
+                "start_279b8480_1",
+                "start_3daf8faf",
+                "start_8e396f82",
+                // A say line inside a choice body interacts as usual.
+                "start_28c39d25",
+                "start_71f1ff39",
+                "start_71f1ff39_1",
+            ],
+            "{tl}"
+        );
+        // The translation keeps every clause, as in Ren'Py's own template.
+        for line in [
+            "    # p rindo feliz \"Two attrs.\"",
+            "    p rindo feliz \"T\"",
+            "    # p rindo \"Id and with.\" id start_custom_2 with hpunch",
+            "    p rindo \"T\" id start_custom_2 with hpunch",
+            "    centered \"T\" with vpunch",
+            "    \"T\" id start_nar_1",
+            "    p \"T\" (interact=True , what_suffix=\"x\" )",
+            "    p \"T\" nointeract with vpunch",
+            "    p \"T\" (what_prefix=\"a, b\", interact=True)",
+            "    p \"T\" nointeract",
+        ] {
+            assert!(tl.lines().any(|l| l == line), "missing {line:?} in\n{tl}");
+        }
+    }
+
+    #[test]
+    fn say_code_leaves_out_what_it_does_not_model() {
+        // `p @ "x"` has no temporary attributes: Ren'Py writes `p "x"`.
+        let code = renpy_say_code(r#"p @ "x""#, false).unwrap();
+        assert_eq!((code.prefix.as_str(), code.suffix.as_str()), ("p", ""));
+        // Ren'Py reads `Dissolve (0.5)` as one `with` expression.
+        assert_eq!(renpy_say_code(r#"p "x" with Dissolve (0.5)"#, false), None);
+        // Unbalanced or unterminated tails keep the speaker-only fallback.
+        assert_eq!(renpy_say_code(r#"p "x" (a=")"#, false), None);
+        assert_eq!(renpy_say_code(r#"p "x" with f(1"#, false), None);
+        assert_eq!(renpy_say_code(r#"p "x" then"#, false), None);
+    }
+
+    #[test]
+    fn add_mode_ignores_stored_say_parts_that_extraction_cannot_produce() {
+        // The parts are written into the game's script; a database edited to
+        // hold a line break or a non-identifier id falls back to the speaker.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        fs::write(
+            &script,
+            "label start:
+    p \"Hi\"
+",
+        )
+        .unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        entries[0].translation = Some("Hola".into());
+        entries[0].metadata.insert(
+            SAY_SUFFIX_KEY.into(),
+            "with x
+    $ y = 1"
+                .into(),
+        );
+        entries[0].metadata.insert(
+            SAY_ID_KEY.into(),
+            "x:
+    $ y"
+            .into(),
+        );
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        assert!(tl.contains("translate es start_71f1ff39:"), "{tl}");
+        assert!(tl.lines().any(|l| l == "    p \"Hola\""), "{tl}");
+        assert!(!tl.contains("$ y"), "{tl}");
     }
 
     #[test]
