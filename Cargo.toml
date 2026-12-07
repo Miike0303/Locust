@@ -37,3 +37,7 @@ chrono = { version = "0.4", features = ["serde"] }
 walkdir = "2"
 dirs = "5"
 
+
+[workspace.lints.clippy]
+# Every #[ignore] must say why it is ignored; CI runs Clippy with -D warnings.
+ignore_without_reason = "warn"

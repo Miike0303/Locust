@@ -38,3 +38,6 @@ predicates = "3"
 # Tests fabricate database states `locust` itself refuses to write (legacy
 # schemas, tampered recording rows) to prove patch-time defenses hold.
 rusqlite.workspace = true
+
+[lints]
+workspace = true

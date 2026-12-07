@@ -1,19 +1,17 @@
+//! Opt-in injection checks against real games. Each test copies the game
+//! files it needs and the project database into temporary folders first.
+//! Run one with, for example:
+//! LOCUST_REAL_SUGARCUBE_COPY=<copy of the game> LOCUST_REAL_SUGARCUBE_DB=<its project database> cargo test -p locust-formats --test inject_direct test_inject_sugarcube_direct -- --ignored --nocapture
+use locust_core::database::Database;
 use locust_core::extraction::FormatPlugin;
 use std::path::{Path, PathBuf};
 
 #[test]
 #[ignore = "requires LOCUST_REAL_SUGARCUBE_COPY pointing to an explicit game copy and LOCUST_REAL_SUGARCUBE_DB pointing to its translated database"]
 fn test_inject_sugarcube_direct() {
-    let (Some(game_dir), Some(db_path)) = (
-        env_path("LOCUST_REAL_SUGARCUBE_COPY"),
-        env_path("LOCUST_REAL_SUGARCUBE_DB"),
-    ) else {
-        return;
-    };
-    if !game_dir.exists() || !db_path.exists() {
-        eprintln!("Skipping: game copy or translated database not found");
-        return;
-    }
+    let game_dir = env_dir("LOCUST_REAL_SUGARCUBE_COPY");
+    let scratch = tempfile::tempdir().unwrap();
+    let db = open_db_copy("LOCUST_REAL_SUGARCUBE_DB", scratch.path());
 
     // Make a copy of just the HTML file to avoid modifying original
     let fixture = tempfile::tempdir().unwrap();
@@ -24,7 +22,6 @@ fn test_inject_sugarcube_direct() {
     )
     .unwrap();
 
-    let db = locust_core::database::Database::open(&db_path).unwrap();
     let mut entries = db
         .get_entries(&locust_core::database::EntryFilter::default())
         .unwrap();
@@ -53,23 +50,15 @@ fn test_inject_sugarcube_direct() {
 #[test]
 #[ignore = "requires LOCUST_REAL_RPGMAKER_XP_COPY pointing to an explicit game copy and LOCUST_REAL_RPGMAKER_XP_DB pointing to its translated database"]
 fn test_inject_rpgmaker_xp_direct() {
-    let (Some(game_dir), Some(db_path)) = (
-        env_path("LOCUST_REAL_RPGMAKER_XP_COPY"),
-        env_path("LOCUST_REAL_RPGMAKER_XP_DB"),
-    ) else {
-        return;
-    };
-    if !game_dir.exists() || !db_path.exists() {
-        eprintln!("Skipping: game copy or translated database not found");
-        return;
-    }
+    let game_dir = env_dir("LOCUST_REAL_RPGMAKER_XP_COPY");
+    let scratch = tempfile::tempdir().unwrap();
+    let db = open_db_copy("LOCUST_REAL_RPGMAKER_XP_DB", scratch.path());
 
     // Copy only the Data directory
     let fixture = tempfile::tempdir().unwrap();
     let output_dir = fixture.path();
     copy_dir_recursive(&game_dir.join("Data"), &output_dir.join("Data")).unwrap();
 
-    let db = locust_core::database::Database::open(&db_path).unwrap();
     let mut entries = db
         .get_entries(&locust_core::database::EntryFilter::default())
         .unwrap();
@@ -114,10 +103,38 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os(name);
-    if path.is_none() {
-        eprintln!("Skipping: {name} is unset");
+fn env_dir(name: &str) -> PathBuf {
+    let path = PathBuf::from(std::env::var_os(name).unwrap_or_else(|| {
+        panic!("Set {name} to a copy of the game before running this ignored test")
+    }));
+    assert!(
+        path.is_dir(),
+        "{name} is not a directory: {}",
+        path.display()
+    );
+    path
+}
+
+/// Opens a copy of the project database named by `name`, made in `scratch`.
+/// Opening a database can write to it (write-ahead log, schema upgrades), so
+/// the user's own file is never opened.
+fn open_db_copy(name: &str, scratch: &Path) -> Database {
+    let original = PathBuf::from(std::env::var_os(name).unwrap_or_else(|| {
+        panic!("Set {name} to the game's project database before running this ignored test")
+    }));
+    assert!(
+        original.is_file(),
+        "{name} is not a file: {}",
+        original.display()
+    );
+    let copy = scratch.join("project.db");
+    std::fs::copy(&original, &copy).unwrap();
+    // Committed rows can still be in the write-ahead log.
+    let mut wal = original.into_os_string();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    if wal.is_file() {
+        std::fs::copy(&wal, scratch.join("project.db-wal")).unwrap();
     }
-    path.map(PathBuf::from)
+    Database::open(&copy).unwrap()
 }

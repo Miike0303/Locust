@@ -7301,10 +7301,10 @@ label start:
     #[test]
     #[ignore = "requires LOCUST_RENPY_TL_CORPUS pointing to real Ren'Py games"]
     fn renpy_add_ids_match_real_tl_corpus() {
-        let Some(root) = std::env::var_os("LOCUST_RENPY_TL_CORPUS") else {
-            eprintln!("Skipping Ren'Py TL corpus: LOCUST_RENPY_TL_CORPUS is unset.");
-            return;
-        };
+        // Ignored, so it runs only when asked for: fail rather than pass
+        // without checking anything when the corpus is not given.
+        let root = std::env::var_os("LOCUST_RENPY_TL_CORPUS")
+            .expect("Set LOCUST_RENPY_TL_CORPUS to a folder of Ren'Py games with tl/ folders");
         let mut files = 0usize;
         let mut dialogue_blocks = 0usize;
         let mut matches = 0usize;

@@ -33,3 +33,6 @@ tauri-build = { version = "2", features = [] }
 base64 = "=0.22.1"
 minisign-verify = "=0.2.5"
 tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,17 +1,12 @@
-/// Integration tests against real game directories.
-/// Run with: cargo test -p locust-formats --test real_games -- --ignored --nocapture
+//! Opt-in extraction checks against real games. Each test needs its own
+//! variable and fails without it, so run them one at a time, for example:
+//! LOCUST_REAL_RENPY=<copy of the game> cargo test -p locust-formats --test real_games test_renpy_rpa_detect_and_extract -- --ignored --nocapture
 use std::path::PathBuf;
 
 #[test]
-#[ignore = "requires LOCUST_REAL_RPGMAKER_XP pointing to a Legend of Queen Opala - Origin game directory"]
+#[ignore = "requires LOCUST_REAL_RPGMAKER_XP pointing to a copy of the game Legend of Queen Opala - Origin"]
 fn test_rpgmaker_xp_detect_and_extract() {
-    let Some(game_dir) = env_path("LOCUST_REAL_RPGMAKER_XP") else {
-        return;
-    };
-    if !game_dir.exists() {
-        eprintln!("Skipping: game dir not found");
-        return;
-    }
+    let game_dir = env_path("LOCUST_REAL_RPGMAKER_XP");
 
     let registry = locust_formats::default_registry();
 
@@ -32,20 +27,14 @@ fn test_rpgmaker_xp_detect_and_extract() {
     assert!(!entries.is_empty(), "Should have extracted strings");
 
     for e in entries.iter().take(10) {
-        println!("  [{}] {}", e.id, &e.source[..e.source.len().min(80)]);
+        println!("  [{}] {}", e.id, preview(&e.source, 80));
     }
 }
 
 #[test]
-#[ignore = "requires LOCUST_REAL_SUGARCUBE pointing to a The SUP game directory"]
+#[ignore = "requires LOCUST_REAL_SUGARCUBE pointing to a copy of the game The SUP"]
 fn test_sugarcube_html_detect_and_extract() {
-    let Some(game_dir) = env_path("LOCUST_REAL_SUGARCUBE") else {
-        return;
-    };
-    if !game_dir.exists() {
-        eprintln!("Skipping: game dir not found");
-        return;
-    }
+    let game_dir = env_path("LOCUST_REAL_SUGARCUBE");
 
     let registry = locust_formats::default_registry();
 
@@ -63,21 +52,15 @@ fn test_sugarcube_html_detect_and_extract() {
     assert!(!entries.is_empty(), "Should have extracted strings");
 
     for e in entries.iter().take(10) {
-        let preview = &e.source[..e.source.len().min(80)];
-        println!("  [{}] {}", &e.id[..e.id.len().min(50)], preview);
+        let text = preview(&e.source, 80);
+        println!("  [{}] {}", preview(&e.id, 50), text);
     }
 }
 
 #[test]
-#[ignore = "requires LOCUST_REAL_RENPY pointing to a FindingCloud9 game directory"]
+#[ignore = "requires LOCUST_REAL_RENPY pointing to a copy of the game FindingCloud9"]
 fn test_renpy_rpa_detect_and_extract() {
-    let Some(game_dir) = env_path("LOCUST_REAL_RENPY") else {
-        return;
-    };
-    if !game_dir.exists() {
-        eprintln!("Skipping: game dir not found");
-        return;
-    }
+    let game_dir = env_path("LOCUST_REAL_RENPY");
 
     let registry = locust_formats::default_registry();
 
@@ -98,15 +81,28 @@ fn test_renpy_rpa_detect_and_extract() {
     );
 
     for e in entries.iter().take(10) {
-        let preview = &e.source[..e.source.len().min(80)];
-        println!("  [{}] {}", &e.id[..e.id.len().min(50)], preview);
+        let text = preview(&e.source, 80);
+        println!("  [{}] {}", preview(&e.id, 50), text);
     }
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os(name);
-    if path.is_none() {
-        eprintln!("Skipping: {name} is unset");
-    }
-    path.map(PathBuf::from)
+/// The game directory named by the environment variable `name`. These tests
+/// run only when asked for, so a missing variable or folder fails instead of
+/// passing without testing anything.
+fn env_path(name: &str) -> PathBuf {
+    let path = PathBuf::from(std::env::var_os(name).unwrap_or_else(|| {
+        panic!("Set {name} to a copy of the game before running this ignored test")
+    }));
+    assert!(
+        path.is_dir(),
+        "{name} is not a directory: {}",
+        path.display()
+    );
+    path
+}
+
+/// The first `max` characters of `text`. Slicing by bytes would panic inside
+/// a multi-byte character such as a curly quote or an ellipsis.
+fn preview(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
 }

@@ -40,3 +40,6 @@ markup5ever = "0.14.1"
 tokio.workspace = true
 tempfile = "3"
 tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

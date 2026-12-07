@@ -35,3 +35,6 @@ tempfile = "3"
 httpmock = "0.7"
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
+
+[lints]
+workspace = true
