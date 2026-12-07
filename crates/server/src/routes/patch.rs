@@ -210,6 +210,20 @@ async fn download_patch_zip_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
     allow: F,
 ) -> Result<(), ApiError> {
     let max_bytes = locust_core::patch::zipsec::max_download_bytes();
+    download_patch_zip_capped(url, dest, cancel, allow_http, max_bytes, allow).await
+}
+
+/// The download itself, with the byte ceiling passed in. Tests use it to set a
+/// small cap without changing the process environment, which every other test
+/// thread reads through [`locust_core::patch::zipsec::max_download_bytes`].
+async fn download_patch_zip_capped<F: Fn(std::net::SocketAddr) -> bool>(
+    url: &str,
+    dest: &Path,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    allow_http: bool,
+    max_bytes: u64,
+    allow: F,
+) -> Result<(), ApiError> {
     let request = patch_response_with_policy(url, allow_http, &allow);
     let mut resp = if let Some(cancel) = cancel {
         tokio::select! {
@@ -1749,25 +1763,26 @@ mod download_guard_tests {
     async fn download_aborts_past_cap_on_chunked_response() {
         // The body never ends, so only a running byte count can stop it.
         // Buffering the whole response first would read forever and time out.
+        // The cap is passed in: setting LOCUST_PATCH_MAX_DOWNLOAD here would
+        // also cap downloads in tests running on other threads.
         let cap = 64 * 1024;
-        std::env::set_var(
-            locust_core::patch::zipsec::MAX_DOWNLOAD_ENV,
-            cap.to_string(),
-        );
+        // Plenty of room, so the cap and not the real volume decides the outcome.
+        let gib = 1024u64 * 1024 * 1024;
+        let _roomy = locust_core::patch::diskspace::ForcedSpace::set(100 * gib, 200 * gib);
         let url = serve_chunked(usize::MAX).await;
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("p.zip");
 
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback()),
+            download_patch_zip_capped(&url, &dest, None, true, cap, |addr| addr.ip().is_loopback()),
         )
         .await;
-        std::env::remove_var(locust_core::patch::zipsec::MAX_DOWNLOAD_ENV);
 
         let res = res.expect("download must abort at the cap, not read the endless body");
-        let e = res.expect_err("oversize chunked download must abort");
-        assert!(format!("{e:?}").contains("too large"), "{e:?}");
+        let (status, message) = res.expect_err("oversize chunked download must abort");
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(message.contains("too large"), "{message}");
         assert!(!dest.exists(), "partial download must be unlinked");
     }
 

@@ -252,14 +252,10 @@ pub const MAX_UNCOMPRESSED_ENV: &str = "LOCUST_PATCH_MAX_UNCOMPRESSED";
 
 /// Configured total uncompressed ceiling (env override or [`MAX_ZIP_TOTAL_BYTES`]).
 pub fn max_zip_total_bytes() -> u64 {
-    if let Ok(raw) = std::env::var(MAX_UNCOMPRESSED_ENV) {
-        if let Ok(n) = raw.trim().parse::<u64>() {
-            if n > 0 {
-                return n;
-            }
-        }
-    }
-    MAX_ZIP_TOTAL_BYTES
+    byte_limit_override(
+        std::env::var(MAX_UNCOMPRESSED_ENV).ok().as_deref(),
+        MAX_ZIP_TOTAL_BYTES,
+    )
 }
 
 /// Default ceiling for a patch zip fetched over http(s) (32 GiB).
@@ -275,14 +271,19 @@ pub const MAX_DOWNLOAD_ENV: &str = "LOCUST_PATCH_MAX_DOWNLOAD";
 ///
 /// Shared by the CLI and the server so the two transports cannot drift apart.
 pub fn max_download_bytes() -> u64 {
-    if let Ok(raw) = std::env::var(MAX_DOWNLOAD_ENV) {
-        if let Ok(n) = raw.trim().parse::<u64>() {
-            if n > 0 {
-                return n;
-            }
-        }
-    }
-    MAX_DOWNLOAD_BYTES
+    byte_limit_override(
+        std::env::var(MAX_DOWNLOAD_ENV).ok().as_deref(),
+        MAX_DOWNLOAD_BYTES,
+    )
+}
+
+/// Parse a byte-count override: a positive decimal, surrounding whitespace
+/// allowed. Anything else (unset, empty, zero, negative, suffixed, or larger
+/// than `u64`) keeps `default`.
+fn byte_limit_override(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
 }
 
 /// Charge an entry's **declared** uncompressed size against the running total.
@@ -330,6 +331,16 @@ pub fn check_entry_budget_with(
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn byte_limit_override_accepts_only_a_positive_decimal() {
+        assert_eq!(byte_limit_override(None, 7), 7);
+        assert_eq!(byte_limit_override(Some("65536"), 7), 65536);
+        assert_eq!(byte_limit_override(Some(" 42 \n"), 7), 42);
+        for ignored in ["", " ", "0", "-1", "1e6", "64KiB", "18446744073709551616"] {
+            assert_eq!(byte_limit_override(Some(ignored), 7), 7, "{ignored:?}");
+        }
+    }
 
     #[test]
     fn accepts_entry_larger_than_historical_64mib() {
