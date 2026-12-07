@@ -1940,16 +1940,16 @@ fn preserve_blank_line_layout(
 /// List markers (`・`, `■`, ...) that open a line of the source block, after
 /// its leading blanks and any name tag. Providers flatten such lists into one
 /// paragraph; these markers say where the game's own items began. A run of
-/// markers is not one: `・・・` is an ellipsis and `○○` a blanked-out number.
+/// markers is not one (see `in_marker_run`).
 fn source_line_markers(source_lines: &[&str]) -> Vec<char> {
     const MARKERS: &str = "・■□●○◆◇★☆※▶▷•";
     let mut found = Vec::new();
     for line in source_lines {
         let (_, body) = split_name_tag(line);
-        let mut chars = body.trim_start().chars();
-        if let Some(first) = chars.next() {
-            let single = !chars.next().is_some_and(|c| MARKERS.contains(c));
-            if single && MARKERS.contains(first) && !found.contains(&first) {
+        let body = body.trim_start();
+        if let Some(first) = body.chars().next() {
+            if MARKERS.contains(first) && !in_marker_run(body, 0, first) && !found.contains(&first)
+            {
                 found.push(first);
             }
         }
@@ -1957,23 +1957,47 @@ fn source_line_markers(source_lines: &[&str]) -> Vec<char> {
     found
 }
 
-/// Split before each lone marker (never at the start), trimming the pieces,
-/// so each list item wraps on its own lines. A marker next to another marker
-/// is part of a run, such as an ellipsis, and never starts an item.
+/// Whether the marker `c` at byte `i` of `text` belongs to a run of the same
+/// marker, which is not a list item: touching (`・・・` ellipsis, `○○` blanked
+/// number) or spaced (`・ ・ ・`). A marker across spaces counts only when it
+/// is not itself part of a touching run, so in `uno・・・ ・dos` the second
+/// `・` still opens an item.
+fn in_marker_run(text: &str, i: usize, c: char) -> bool {
+    let before = &text[..i];
+    let after = &text[i + c.len_utf8()..];
+    if before.ends_with(c) || after.starts_with(c) {
+        return true;
+    }
+    let spaced_before = before.trim_end();
+    if spaced_before.len() < before.len() {
+        let mut left = spaced_before.chars().rev();
+        if left.next() == Some(c) && left.next() != Some(c) {
+            return true;
+        }
+    }
+    let spaced_after = after.trim_start();
+    if spaced_after.len() < after.len() {
+        let mut right = spaced_after.chars();
+        if right.next() == Some(c) && right.next() != Some(c) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Split before each marker that is not part of a run (never at the start),
+/// trimming the pieces, so each list item wraps on its own lines.
 fn split_before_markers<'a>(text: &'a str, markers: &[char]) -> Vec<&'a str> {
     if markers.is_empty() {
         return vec![text];
     }
-    let in_run = |c: Option<char>| c.is_some_and(|c| markers.contains(&c));
     let mut items = Vec::new();
     let mut start = 0;
-    let mut previous = None;
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let next = chars.peek().map(|&(_, c)| c);
-        let lone = !in_run(previous) && !in_run(next);
-        previous = Some(c);
-        if i > start && lone && markers.contains(&c) {
+    for (i, c) in text.char_indices() {
+        if i <= start || !markers.contains(&c) {
+            continue;
+        }
+        if !in_marker_run(text, i, c) {
             let item = text[start..i].trim();
             if !item.is_empty() {
                 items.push(item);
@@ -4372,6 +4396,23 @@ mod tests {
             &["○○ days later, the upper-class district"],
             "○○ días después, el barrio alto",
             &["○○ días después, el barrio alto"],
+        );
+        // Real game (Karen): an ellipsis spelled with spaces is still a run.
+        assert_message_layout_roundtrip(
+            "Map001.json",
+            401,
+            &["・ ・ ・ ・ ・ ・ ・ ・ ・ Hm?"],
+            "・ ・ ・ ・ ・ ・ ・ ・ ・ ¿Hm?",
+            &["・ ・ ・ ・ ・ ・ ・ ・ ・ ¿Hm?"],
+        );
+        // An item that ends in an ellipsis or in another marker is still
+        // followed by a new item.
+        assert_message_layout_roundtrip(
+            "Map001.json",
+            401,
+            &["・Option one・・・", "・Easy ★", "・Normal ★★"],
+            "・Opción uno・・・ ・Fácil ★ ・Normal ★★",
+            &["・Opción uno・・・", "・Fácil ★", "・Normal ★★"],
         );
         // A single marker still opens an item, beside an ellipsis.
         assert_message_layout_roundtrip(
