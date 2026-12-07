@@ -983,6 +983,9 @@ impl RenPyPlugin {
         // `rpy monologue single|none` changes how Ren'Py splits a
         // triple-quoted say; only the default, `double`, is modeled.
         let mut monologue_double = true;
+        // `voice`, `voice sustain` and `nvl clear` lines waiting for the next
+        // say in the same block (their indent and code).
+        let mut pending_group: Option<(usize, Vec<String>)> = None;
         let mut define_triple_quote = None;
         // Lines that cannot be say statements: the continuation of a
         // multi-line `default` (data such as `"key": {`) and the bodies of
@@ -1097,6 +1100,23 @@ impl RenPyPlugin {
 
             // Comments and blank lines do not close or establish a menu scope.
             if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            // Ren'Py's translation blocks group consecutive translatable
+            // statements with the say after them; any other statement ends
+            // the group, which then holds no say and needs no translation.
+            let group = if continued {
+                None
+            } else {
+                pending_group.take()
+            };
+            if !continued && !in_python && !in_data && is_translatable_statement(trimmed) {
+                let mut codes = match group {
+                    Some((at, codes)) if at == indent => codes,
+                    _ => Vec::new(),
+                };
+                codes.push(code_before_comment(line.trim_start()).to_string());
+                pending_group = Some((indent, codes));
                 continue;
             }
             if no_say_block.is_some_and(|block| indent <= block) {
@@ -1263,6 +1283,7 @@ impl RenPyPlugin {
                             );
                         }
                         insert_say_code(&mut entry, trimmed, menu_caption);
+                        insert_group(&mut entry, group.as_ref(), indent);
                         entries.push(entry);
                         continue;
                     }
@@ -1300,6 +1321,7 @@ impl RenPyPlugin {
                                 );
                             }
                             insert_say_parts(&mut entry, &code);
+                            insert_group(&mut entry, group.as_ref(), indent);
                             entry
                                 .metadata
                                 .insert(MONOLOGUE_KEY.into(), serde_json::Value::Bool(true));
@@ -1326,6 +1348,7 @@ impl RenPyPlugin {
                         .insert("label".to_string(), serde_json::Value::String(lbl.clone()));
                 }
                 insert_say_code(&mut entry, trimmed, menu_caption);
+                insert_group(&mut entry, group.as_ref(), indent);
                 entries.push(entry);
             }
         }
@@ -2120,6 +2143,175 @@ fn insert_say_code(entry: &mut StringEntry, line: &str, menu_caption: bool) {
 /// Metadata flag of a row that holds a triple-quoted say: its source is the
 /// statement's paragraphs, separated by a blank line.
 const MONOLOGUE_KEY: &str = "renpy_monologue";
+/// The code of the `voice` / `nvl clear` statements that share a say's
+/// translation block, in order.
+const GROUP_KEY: &str = "renpy_group";
+
+/// `voice`, `voice sustain` and `nvl clear`: the statements Ren'Py registers
+/// as translatable, so they join the next say's translation block.
+fn is_translatable_statement(trimmed: &str) -> bool {
+    let code = code_before_comment(trimmed);
+    let mut words = code.split_whitespace();
+    match words.next() {
+        Some("nvl") => words.next() == Some("clear") && words.next().is_none(),
+        Some("voice") => say_keyword(code, "voice").is_some_and(|rest| !rest.trim().is_empty()),
+        _ => false,
+    }
+}
+
+/// A line's code as Ren'Py's lexer keeps it: a `#` outside a string starts
+/// a comment, and the spaces before it stay.
+fn code_before_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote = None;
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        match quote {
+            Some(delimiter) => {
+                if byte == b'\\' {
+                    pos += 1;
+                } else if byte == delimiter {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' | b'\'' | b'`' => quote = Some(byte),
+                b'#' => return &line[..pos],
+                _ => {}
+            },
+        }
+        pos += 1;
+    }
+    line
+}
+
+/// Whether the game's Ren'Py hashes only the say statements of a
+/// translation block. Ren'Py 8.5.2 does (its `create_translate` digest loop
+/// skips everything but `Say`); 8.5.0 and earlier hash every grouped
+/// statement too. The game's own `renpy/translation/__init__.py` decides;
+/// without it, the version in `renpy/vc_version.py`.
+fn renpy_digest_says_only(game_dir: &Path) -> bool {
+    let Some(renpy) = game_dir.parent().map(|root| root.join("renpy")) else {
+        return false;
+    };
+    if let Ok(source) = std::fs::read_to_string(renpy.join("translation").join("__init__.py")) {
+        if let Some(start) = source.find("def create_translate") {
+            let body = &source[start..];
+            let digest = body.find("hexdigest()").unwrap_or(body.len());
+            return body[..digest].contains("isinstance(i, renpy.ast.Say)");
+        }
+    }
+    let Ok(version) = std::fs::read_to_string(renpy.join("vc_version.py")) else {
+        return false;
+    };
+    version
+        .lines()
+        .find_map(|line| {
+            let value = line.strip_prefix("version = ")?.trim();
+            let value = value.strip_prefix('u').unwrap_or(value);
+            let numbers = value
+                .trim_matches(|c| c == '\'' || c == '"')
+                .split('.')
+                .take(3)
+                .map(|part| part.parse::<u32>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            Some(numbers.as_slice() >= [8, 5, 2].as_slice())
+        })
+        .unwrap_or(false)
+}
+
+fn insert_group(entry: &mut StringEntry, group: Option<&(usize, Vec<String>)>, indent: usize) {
+    if let Some((_, codes)) = group.filter(|(at, _)| *at == indent) {
+        entry.metadata.insert(
+            GROUP_KEY.into(),
+            serde_json::Value::Array(
+                codes
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+}
+
+/// A row's grouped statements, when Add can write each one back as it is:
+/// `nvl clear`, `voice sustain`, or `voice` with a string or a name (nothing
+/// that runs code). `None` when one is anything else.
+fn renpy_add_group(entry: &StringEntry) -> Option<Vec<&str>> {
+    let Some(group) = entry.metadata.get(GROUP_KEY) else {
+        return Some(Vec::new());
+    };
+    group
+        .as_array()?
+        .iter()
+        .map(|code| code.as_str().filter(|code| safe_group_code(code)))
+        .collect()
+}
+
+/// A grouped statement Add may write back as it is, in the shapes extraction
+/// stores: no indentation, ASCII spaces only, and `nvl clear`,
+/// `voice sustain`, or `voice` with a plain string or a dotted name that is
+/// not a keyword. Anything else could stop the tl file from parsing.
+fn safe_group_code(code: &str) -> bool {
+    const KEYWORDS: [&str; 35] = [
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+        "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+        "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+        "try", "while", "with", "yield",
+    ];
+    if code.starts_with(' ') || code.chars().any(|c| c.is_whitespace() && c != ' ') {
+        return false;
+    }
+    if code.contains(char::is_control) {
+        return false;
+    }
+    let statement = code.trim_end_matches(' ');
+    let words: Vec<&str> = statement
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .collect();
+    if matches!(words.as_slice(), ["nvl", "clear"] | ["voice", "sustain"]) {
+        return true;
+    }
+    let Some(rest) = statement.strip_prefix("voice ") else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(' ');
+    let literal = rest.starts_with(['"', '\''])
+        && extract_say_literal(rest).is_some_and(|(_, end)| rest[end..].is_empty());
+    // Ren'Py's lexer refuses its own keywords as a simple expression's first
+    // name (`lexer.py` KEYWORDS), Python every keyword anywhere.
+    const RENPY_KEYWORDS: [&str; 15] = [
+        "at",
+        "behind",
+        "call",
+        "expression",
+        "hide",
+        "image",
+        "init",
+        "jump",
+        "menu",
+        "onlayer",
+        "python",
+        "scene",
+        "show",
+        "transform",
+        "zorder",
+    ];
+    let name = !rest.is_empty()
+        && !rest
+            .split('.')
+            .next()
+            .is_some_and(|first| RENPY_KEYWORDS.contains(&first))
+        && rest.split('.').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !KEYWORDS.contains(&part)
+        });
+    literal || name
+}
 
 /// A say statement whose text is a triple-quoted string. Ren'Py's lexer
 /// (`triple_string`, monologue mode) makes it one say per paragraph.
@@ -4558,6 +4750,7 @@ impl FormatPlugin for RenPyPlugin {
                         .get("label")
                         .and_then(|v| v.as_str())
                         .is_some()
+                    && renpy_add_group(entry).is_some()
             })
             .collect();
         dialogue_entries.sort_by_cached_key(|(_, entry)| {
@@ -4574,14 +4767,28 @@ impl FormatPlugin for RenPyPlugin {
             .map(|id| (id.to_string(), 1))
             .collect();
         let mut dialogue_ids = HashMap::new();
+        let says_only = renpy_digest_says_only(&game_dir);
         for (index, entry) in dialogue_entries {
             let label = entry.metadata["label"].as_str().unwrap();
             let (prefix, suffix) = renpy_add_say_parts(entry);
             // A monologue is one say per paragraph, numbered in order.
+            let group = renpy_add_group(entry).unwrap_or_default();
             let ids: Vec<String> = renpy_add_paragraphs(entry)
                 .into_iter()
-                .map(|paragraph| {
-                    let code = renpy_add_say_line(prefix, &canonical_say_string(paragraph), suffix);
+                .enumerate()
+                .map(|(position, paragraph)| {
+                    let mut code = String::new();
+                    if position == 0 && !says_only {
+                        for statement in &group {
+                            code.push_str(statement);
+                            code.push_str("\r\n");
+                        }
+                    }
+                    code.push_str(&renpy_add_say_line(
+                        prefix,
+                        &canonical_say_string(paragraph),
+                        suffix,
+                    ));
                     match renpy_add_say_id(entry) {
                         Some(id) => id.to_string(),
                         None => renpy_numbered_translation_id(
@@ -4657,9 +4864,13 @@ impl FormatPlugin for RenPyPlugin {
                     paragraphs.iter().zip(translation_ids.iter()).enumerate()
                 {
                     // Use the same canonical code for the ID and original
-                    // comment. Other statements grouped into one translation
-                    // block (such as a `voice` line) are not retained, so those
-                    // blocks keep the say statement's code alone.
+                    // comment. Statements grouped into the first block (a
+                    // `voice` line) are repeated, or the voice would not play.
+                    let group: Vec<&str> = if position == 0 {
+                        renpy_add_group(entry).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     let orig_line =
                         renpy_add_say_line(prefix, &canonical_say_string(paragraph), suffix);
                     let said: &[String] = if translated.len() == paragraphs.len() {
@@ -4673,7 +4884,13 @@ impl FormatPlugin for RenPyPlugin {
                     lines.push(format!("# game/{}:{}", filename, line_num));
                     lines.push(format!("translate {} {}:", lang, translation_id));
                     lines.push(String::new());
+                    for statement in &group {
+                        lines.push(format!("    # {statement}"));
+                    }
                     lines.push(format!("    # {}", orig_line));
+                    for statement in &group {
+                        lines.push(format!("    {statement}"));
+                    }
                     for text in said {
                         // The translated statement keeps every clause, as
                         // Ren'Py's own template does: attributes still change
@@ -7899,6 +8116,196 @@ label after:
             fs::read_to_string(&script).unwrap(),
             "label start:\n    $ info = (\n        \"Parte uno\\n\"\n        \"Piece two\\n\")\n    return\n"
         );
+    }
+
+    #[test]
+    fn only_plain_group_statements_are_written_back() {
+        for code in [
+            "nvl clear",
+            "voice sustain",
+            "voice \"a.ogg\"",
+            "voice 'a.ogg'",
+            "voice clip ",
+            "voice audio.ch1_001",
+        ] {
+            assert!(safe_group_code(code), "{code}");
+        }
+        for code in [
+            "   nvl clear",
+            "nvl\u{3000}clear",
+            "voice\u{a0}clip",
+            "voice clip\u{3000}",
+            "voice if",
+            "voice call",
+            "voice show",
+            "voice jump.x",
+            "voice a.not",
+            "voice renpy.call(\"x\")",
+            "voice \"a\" + x",
+            "voice f\"{x}\"",
+            "voice \"unterminated",
+            "voice clip:",
+            "nvl clear # note",
+            "voice \"a\"\nvoice \"b\"",
+            "voice",
+        ] {
+            assert!(!safe_group_code(code), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn voice_and_nvl_clear_join_the_next_say_block() {
+        // `voice`, `voice sustain` and `nvl clear` are translatable
+        // statements: consecutive ones in a block join the next say's
+        // translation block, whose ID hashes every statement's code (the line
+        // as written, a comment cut off but not the spaces before it). Any
+        // other statement ends the group. The block repeats them, so the voice
+        // still plays. Expected IDs and blocks are Ren'Py 8.1's own
+        // `translate` output for this script (sandbox renpy-rt/proj-nvl2).
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(
+            game.join("script.rpy"),
+            [
+                "define nvl_narrator = Character(None, kind=nvl)",
+                "define e = Character(\"Eileen\")",
+                "define clip = \"a.ogg\"",
+                "label start:",
+                "    \"Before.\"",
+                "    nvl clear",
+                "",
+                "    nvl_narrator \"Eimi\"",
+                "    nvl clear",
+                "    \"After clear.\"",
+                "    voice \"a.ogg\"",
+                "    # a comment between",
+                "    \"Voiced.\"",
+                "    voice clip # trailing comment",
+                "    voice sustain",
+                "    e \"Two grouped.\"",
+                "    nvl clear",
+                "    $ x = 1",
+                "    \"After a flush.\"",
+                "    if True:",
+                "        voice \"a.ogg\"",
+                "    \"Not grouped.\"",
+                "    voice \"a.ogg\"",
+                "    voice \"ch1_001\"",
+                "    return",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(dir.path()).unwrap();
+        assert!(entries
+            .iter()
+            .all(|entry| entry.context.as_deref() != Some("voice")));
+        entries.retain(|entry| entry.tags.iter().any(|tag| tag == "dialogue"));
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        plugin.inject_add(dir.path(), "es", &entries).unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let ids: Vec<&str> = tl
+            .lines()
+            .filter_map(|line| line.strip_prefix("translate es "))
+            .map(|line| line.trim_end_matches(':'))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "start_0c233b8c",
+                "start_7f523811",
+                "start_d63a8539",
+                "start_a2b12e5a",
+                "start_4eac81ac",
+                "start_e3a82f4f",
+                "start_8893f721",
+            ]
+        );
+        assert!(
+            tl.contains(
+                "translate es start_4eac81ac:\n\n    # voice clip \n    # voice sustain\n    \
+                 # e \"Two grouped.\"\n    voice clip \n    voice sustain\n    e \"T\"\n"
+            ),
+            "{tl}"
+        );
+        assert!(
+            tl.contains(
+                "translate es start_7f523811:\n\n    # nvl clear\n    # nvl_narrator \"Eimi\"\n    \
+                 nvl clear\n    nvl_narrator \"T\"\n"
+            ),
+            "{tl}"
+        );
+
+        // A grouped statement Locust would not write back as it is (here a
+        // call) keeps the line out of translation blocks: in the strings
+        // table its text is still translated and the original voice plays.
+        let mut crafted = entries.clone();
+        let voiced = crafted
+            .iter_mut()
+            .find(|entry| entry.source == "Voiced.")
+            .unwrap();
+        voiced.metadata.insert(
+            "renpy_group".into(),
+            serde_json::json!(["voice renpy.call(\"x\")"]),
+        );
+        plugin.inject_add(dir.path(), "es", &crafted).unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        assert!(!tl.contains("renpy.call"), "{tl}");
+        assert!(!tl.contains("start_a2b12e5a"), "{tl}");
+
+        // Ren'Py 8.5.2 hashes the say alone (its digest loop skips other
+        // statements), and the block still repeats the voice. The game's own
+        // Ren'Py source decides, else its version.
+        let says_only = |renpy: &Path| {
+            let ids: Vec<String> = {
+                plugin.inject_add(dir.path(), "es", &entries).unwrap();
+                fs::read_to_string(game.join("tl/es/script.rpy"))
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("translate es "))
+                    .map(|line| line.trim_end_matches(':').to_string())
+                    .collect()
+            };
+            fs::remove_dir_all(renpy).unwrap();
+            ids
+        };
+        let renpy = dir.path().join("renpy");
+        fs::create_dir_all(renpy.join("translation")).unwrap();
+        fs::write(
+            renpy.join("translation/__init__.py"),
+            "    def create_translate(self, block):\n        md5 = hashlib.md5()\n        \
+             for i in digest_block:\n            if isinstance(i, renpy.ast.Say):\n                \
+             md5.update((code + \"\\r\\n\").encode(\"utf-8\"))\n        \
+             digest = md5.hexdigest()[:8]\n",
+        )
+        .unwrap();
+        let expected = [
+            "start_0c233b8c",
+            "start_cf356093",
+            "start_47d566b8",
+            "start_558d6907",
+            "start_0d1a5cdf",
+            "start_e3a82f4f",
+            "start_8893f721",
+        ];
+        assert_eq!(says_only(&renpy), expected);
+        fs::create_dir_all(&renpy).unwrap();
+        fs::write(renpy.join("vc_version.py"), "version = '8.5.2.26010301'\n").unwrap();
+        assert_eq!(says_only(&renpy), expected);
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        assert!(
+            tl.contains("translate es start_558d6907:\n\n    # voice \"a.ogg\"\n    # \"Voiced.\"\n    voice \"a.ogg\"\n    \"T\"\n"),
+            "{tl}"
+        );
+        // 8.5.0 and older hash the whole group.
+        fs::create_dir_all(&renpy).unwrap();
+        fs::write(renpy.join("vc_version.py"), "version = '8.5.0.25111603'\n").unwrap();
+        assert_eq!(says_only(&renpy)[1], "start_7f523811");
     }
 
     #[test]
