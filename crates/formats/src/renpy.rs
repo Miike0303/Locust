@@ -991,6 +991,11 @@ impl RenPyPlugin {
         // screen text are still extracted there.
         let mut default_bracket_depth: i32 = 0;
         let mut default_triple_quote = None;
+        // A `$` line that leaves a bracket open continues on the next lines,
+        // as one logical line (Ren'Py's lexer joins them): none of them is a
+        // say statement.
+        let mut dollar_bracket_depth: i32 = 0;
+        let mut dollar_triple_quote = None;
         let mut no_say_block: Option<usize> = None;
         // Track the current label — needed to generate Ren'Py translation identifiers
         // in the format `<label>_<hash>`.
@@ -1058,6 +1063,15 @@ impl RenPyPlugin {
                 default_bracket_depth =
                     define_bracket_delta(line, &mut default_triple_quote).max(0);
             }
+            let in_dollar_data = dollar_bracket_depth > 0 || dollar_triple_quote.is_some();
+            if in_dollar_data {
+                dollar_bracket_depth = (dollar_bracket_depth
+                    + define_bracket_delta(line, &mut dollar_triple_quote))
+                .max(0);
+            } else if trimmed.starts_with('$') && !continued {
+                dollar_bracket_depth = define_bracket_delta(line, &mut dollar_triple_quote).max(0);
+            }
+            let in_data = in_default_data || in_dollar_data;
 
             // Track python blocks (skip most content inside them)
             let python_header = is_python_block_header(trimmed);
@@ -1088,10 +1102,10 @@ impl RenPyPlugin {
             if no_say_block.is_some_and(|block| indent <= block) {
                 no_say_block = None;
             }
-            // In `default` data only dict keys are excluded: list elements can
-            // be prose a screen shows (`text entry` goes through the string
-            // table too).
-            let dict_key = in_default_data
+            // In `default` and multi-line `$` data only dict keys are
+            // excluded: other values can be prose a screen shows (`text entry`
+            // goes through the string table too).
+            let dict_key = in_data
                 && extract_quoted_string(trimmed)
                     .is_some_and(|(_, end)| trimmed[end..].trim_start().starts_with(':'));
             let say_allowed = !dict_key && no_say_block.is_none() && !continued;
@@ -1217,6 +1231,19 @@ impl RenPyPlugin {
             }
 
             if !say_allowed {
+                continue;
+            }
+
+            // A string inside data is a value, never a say: it goes to the
+            // strings table, which translates it wherever the game shows it
+            // through `!t` or `_()`.
+            if in_data {
+                if let Some((None, text)) = extract_say_statement(trimmed) {
+                    let id = format!("{}#{}", filename, line_num);
+                    let mut entry = StringEntry::new(id, text, file_path.to_path_buf());
+                    entry.tags = vec!["ui_label".to_string()];
+                    entries.push(entry);
+                }
                 continue;
             }
 
@@ -7796,6 +7823,81 @@ label start:
                 "named_menu_b8aab0a8",
             ],
             "{tl}"
+        );
+    }
+
+    #[test]
+    fn strings_inside_open_brackets_are_not_says() {
+        // A `$` line or a `default` value that leaves a bracket open goes on
+        // over the next lines as one logical line (Ren'Py's lexer joins
+        // them), so a string standing alone on one of those lines is part of
+        // the expression, never a say. Written as a say block it was dead
+        // (Sovereign `multi_notify.rpy`, PhotoHunt `$ wt_info = (`); it goes
+        // to the strings table, and Replace still rewrites it in place.
+        let rows = RenPyPlugin::extract_content(
+            Path::new("script.rpy"),
+            r#"label start:
+    $ renpy.notify(
+        ("A longer notification "
+        "in two parts."))
+    $ info = (
+        "Piece one\n"
+        "Piece two\n")
+    $ data = {
+        "key": "value",
+    }
+    e "Real say."
+    return
+default notes = (
+    "Note one.",
+    "Note two.",
+)
+label after:
+    "Narration."
+"#,
+        );
+        let rows: Vec<(&str, &str, Option<&str>)> = rows
+            .iter()
+            .map(|entry| {
+                (
+                    entry.source.as_str(),
+                    entry.tags[0].as_str(),
+                    entry.metadata.get("label").and_then(|v| v.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("in two parts.", "ui_label", None),
+                ("Piece one\\n", "ui_label", None),
+                ("Piece two\\n", "ui_label", None),
+                ("Real say.", "dialogue", Some("start")),
+                ("Note one.", "ui_label", None),
+                ("Note two.", "ui_label", None),
+                ("Narration.", "dialogue", Some("after")),
+            ]
+        );
+
+        // Replace writes such a string where it stands.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("script.rpy");
+        fs::write(
+            &script,
+            "label start:\n    $ info = (\n        \"Piece one\\n\"\n        \"Piece two\\n\")\n    return\n",
+        )
+        .unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        assert_eq!(entries.len(), 2);
+        entries[0].translation = Some("Parte uno\\n".into());
+        assert_eq!(
+            plugin.inject(dir.path(), &entries).unwrap().strings_written,
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            "label start:\n    $ info = (\n        \"Parte uno\\n\"\n        \"Piece two\\n\")\n    return\n"
         );
     }
 
