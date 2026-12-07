@@ -513,14 +513,8 @@ impl RenPyPlugin {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let current_sources: std::collections::HashSet<(usize, String)> =
-                Self::extract_file(fpath)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|entry| {
-                        entry_line_number(&entry.id, &filename).map(|line| (line, entry.source))
-                    })
-                    .collect();
+            let (current_sources, current_monologues) =
+                current_rows(Self::extract_content(fpath, &content), &filename);
 
             let mut modified = false;
             let mut new_lines: Vec<String> = Vec::new();
@@ -531,10 +525,36 @@ impl RenPyPlugin {
             // known; the entry id alone only carries the bare basename.
             let mut local_matched = 0usize;
 
+            // A monologue statement is rewritten whole, in as many lines.
+            let lines: Vec<&str> = content.lines().collect();
+            let mut monologue_lines: HashMap<usize, String> = HashMap::new();
+            for (line_num, source) in &current_monologues {
+                let Some((expected, translation)) =
+                    line_translations.get(&(filename.clone(), *line_num))
+                else {
+                    continue;
+                };
+                if expected != source {
+                    continue;
+                }
+                if let Some(bodies) = monologue_rewrite(&lines, *line_num, source, translation) {
+                    for (offset, body) in bodies.into_iter().enumerate() {
+                        monologue_lines.insert(line_num + offset, body);
+                    }
+                    modified = true;
+                    local_matched += 1;
+                }
+            }
+
             // Keep each original terminator (including CRLF and trailing blank
             // lines); literal replacement leaves the rest of the slice intact.
             for (line_idx, line) in content.split_inclusive('\n').enumerate() {
                 let line_num = line_idx + 1;
+                if let Some(body) = monologue_lines.remove(&line_num) {
+                    let terminator = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                    new_lines.push(format!("{body}{terminator}"));
+                    continue;
+                }
                 let key = (filename.clone(), line_num);
 
                 if let Some((source, translation)) = line_translations.get(&key) {
@@ -542,7 +562,9 @@ impl RenPyPlugin {
                     // require the same physical source at the same line. This
                     // admits screen text/textbutton/tooltips as well as
                     // dialogue, without admitting arbitrary code literals.
-                    if current_sources.contains(&(line_num, source.clone())) {
+                    let current = (line_num, source.clone());
+                    if current_sources.contains(&current) && !current_monologues.contains(&current)
+                    {
                         if let Some(new_line) = replace_extracted_literal(line, source, translation)
                         {
                             new_lines.push(new_line);
@@ -856,13 +878,8 @@ impl RenPyPlugin {
         // The current extraction pass is the write allow-list. It carries
         // the extractor's stateful exclusions, so a stale row cannot turn
         // an arbitrary code literal at the old line number into a target.
-        let current_sources: std::collections::HashSet<(usize, String)> =
-            Self::extract_content(file_path, &content)
-                .into_iter()
-                .filter_map(|entry| {
-                    entry_line_number(&entry.id, &filename).map(|line| (line, entry.source))
-                })
-                .collect();
+        let (current_sources, current_monologues) =
+            current_rows(Self::extract_content(file_path, &content), &filename);
 
         // Entries are only counted as written after an exact current-source
         // match and a replacement of the extractor-selected literal.
@@ -878,15 +895,40 @@ impl RenPyPlugin {
             }
         }
 
+        // A monologue's statement spans lines; it is rewritten whole, in as
+        // many lines as it had.
+        let lines: Vec<&str> = content.lines().collect();
+        let mut monologue_lines: HashMap<usize, String> = HashMap::new();
+        for (&line_num, entry) in &line_translations {
+            if !current_monologues.contains(&(line_num, entry.source.clone())) {
+                continue;
+            }
+            let Some(bodies) = entry.translation.as_deref().and_then(|translation| {
+                monologue_rewrite(&lines, line_num, &entry.source, translation)
+            }) else {
+                continue;
+            };
+            for (offset, body) in bodies.into_iter().enumerate() {
+                monologue_lines.insert(line_num + offset, body);
+            }
+            written += 1;
+        }
+
         let mut new_lines = Vec::new();
-        let mut modified = false;
+        let mut modified = !monologue_lines.is_empty();
         // Retain per-line terminators rather than normalizing the script
         // or dropping its final newline when a selected literal changes.
         for (line_idx, line) in content.split_inclusive('\n').enumerate() {
             let line_num = line_idx + 1;
+            if let Some(body) = monologue_lines.remove(&line_num) {
+                let terminator = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                new_lines.push(format!("{body}{terminator}"));
+                continue;
+            }
             let mut replaced_line = None;
             if let Some(entry) = line_translations.get(&line_num) {
-                if current_sources.contains(&(line_num, entry.source.clone())) {
+                let key = (line_num, entry.source.clone());
+                if current_sources.contains(&key) && !current_monologues.contains(&key) {
                     if let Some(translation) = entry.translation.as_deref() {
                         replaced_line = replace_extracted_literal(line, &entry.source, translation);
                     }
@@ -932,6 +974,9 @@ impl RenPyPlugin {
         // A string literal left open by an earlier line: Ren'Py strings may
         // span lines, and the lines inside one belong to that statement.
         let mut open_literal: Option<(u8, bool)> = None;
+        // `rpy monologue single|none` changes how Ren'Py splits a
+        // triple-quoted say; only the default, `double`, is modeled.
+        let mut monologue_double = true;
         let mut define_triple_quote = None;
         // Lines that cannot be say statements: the continuation of a
         // multi-line `default` (data such as `"key": {`) and the bodies of
@@ -946,7 +991,8 @@ impl RenPyPlugin {
         let mut current_label: Option<String> = None;
         let mut global_labels: Vec<(usize, String)> = Vec::new();
 
-        for (line_idx, line) in content.lines().enumerate() {
+        let all_lines: Vec<&str> = content.lines().collect();
+        for (line_idx, line) in all_lines.iter().copied().enumerate() {
             let line_num = line_idx + 1;
             let trimmed = line.trim();
             // Match the Python block tracker: count each leading space/tab as
@@ -974,6 +1020,12 @@ impl RenPyPlugin {
                 {
                     global_labels.pop();
                 }
+            }
+            if let Some(mode) = trimmed
+                .strip_prefix("rpy monologue ")
+                .filter(|_| !continued)
+            {
+                monologue_double = mode.split_whitespace().next() == Some("double");
             }
             if let Some((name, hidden)) = renpy_label_statement(trimmed).filter(|_| !continued) {
                 track_label(name, hidden, indent, &mut global_labels, &mut current_label);
@@ -1174,6 +1226,47 @@ impl RenPyPlugin {
                         insert_say_code(&mut entry, trimmed, menu_caption);
                         entries.push(entry);
                         continue;
+                    }
+                }
+            }
+
+            // A triple-quoted say: one row for the statement, its paragraphs
+            // separated by a blank line. Ren'Py makes it one say per paragraph.
+            // Outside a label (such as a module header string) there is no
+            // translation block to write it to.
+            if monologue_double
+                && !menu_caption
+                && current_label.is_some()
+                && (trimmed.contains("\"\"\"") || trimmed.contains("'''"))
+            {
+                if let Some(monologue) = monologue_say(all_lines[line_idx..].iter().copied()) {
+                    let code_line = monologue.code_line.trim();
+                    if let (Some((character, "x")), Some(code)) = (
+                        extract_say_statement(code_line),
+                        renpy_say_code(code_line, false),
+                    ) {
+                        if code.what == "x" && code.id.is_none() {
+                            let id = format!("{}#{}", filename, line_num);
+                            let mut entry = StringEntry::new(
+                                id,
+                                monologue.paragraphs.join("\n\n"),
+                                file_path.to_path_buf(),
+                            );
+                            entry.tags = vec!["dialogue".to_string()];
+                            entry.context = character.as_deref().map(str::to_string);
+                            if let Some(ref lbl) = current_label {
+                                entry.metadata.insert(
+                                    "label".to_string(),
+                                    serde_json::Value::String(lbl.clone()),
+                                );
+                            }
+                            insert_say_parts(&mut entry, &code);
+                            entry
+                                .metadata
+                                .insert(MONOLOGUE_KEY.into(), serde_json::Value::Bool(true));
+                            entries.push(entry);
+                            continue;
+                        }
                     }
                 }
             }
@@ -1907,15 +2000,263 @@ fn insert_say_code(entry: &mut StringEntry, line: &str, menu_caption: bool) {
     if code.what != entry.source {
         return;
     }
+    insert_say_parts(entry, &code);
+}
+
+/// Metadata flag of a row that holds a triple-quoted say: its source is the
+/// statement's paragraphs, separated by a blank line.
+const MONOLOGUE_KEY: &str = "renpy_monologue";
+
+/// A say statement whose text is a triple-quoted string. Ren'Py's lexer
+/// (`triple_string`, monologue mode) makes it one say per paragraph.
+struct MonologueSay {
+    /// Physical lines the statement spans, its first line included.
+    lines: usize,
+    /// Byte offset in the first line just past the opening delimiter.
+    open_end: usize,
+    delimiter: char,
+    /// The first line's code with a one-character string in place of the
+    /// triple-quoted one, for the say parsers.
+    code_line: String,
+    /// What follows the closing delimiter on the last line.
+    rest: String,
+    paragraphs: Vec<String>,
+}
+
+/// Parse a triple-quoted say statement starting at the first of `lines`.
+fn monologue_say<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<MonologueSay> {
+    let first = lines.next()?;
+    let trimmed_start = first.len() - first.trim_start().len();
+    let (open, delimiter) = ["\"\"\"", "'''"]
+        .iter()
+        .filter_map(|quote| Some((first.find(quote)?, quote.as_bytes()[0] as char)))
+        .min()?;
+    let prefix = &first[trimmed_start..open];
+    // A raw string keeps its text unprocessed, and a quote or comment before
+    // the delimiter means it is not the statement's text.
+    if prefix.ends_with('r') && !prefix.ends_with(char::is_whitespace)
+        || prefix.contains(['#', '`'])
+    {
+        return None;
+    }
+    // A quote before the delimiter must be a whole string speaker followed
+    // only by attributes (`"Ana" happy """...`); any other quote means the
+    // delimiter sits inside another string.
+    if prefix.contains(['"', '\'']) {
+        let (_, end) = extract_say_literal(prefix)?;
+        if !prefix[end..]
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '@' | ' '))
+        {
+            return None;
+        }
+    }
+    let open_end = open + 3;
+
+    // Find the closing delimiter, skipping escapes, across lines.
+    let mut body = String::new();
+    let mut rest = None;
+    let mut line_count = 0;
+    let mut segment = &first[open_end..];
+    loop {
+        line_count += 1;
+        let bytes = segment.as_bytes();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            if bytes[pos] == b'\\' {
+                pos += 2;
+            } else if bytes[pos] == delimiter as u8
+                && bytes.get(pos + 1) == Some(&(delimiter as u8))
+                && bytes.get(pos + 2) == Some(&(delimiter as u8))
+            {
+                body.push_str(&segment[..pos]);
+                rest = Some(segment[pos + 3..].to_string());
+                break;
+            } else {
+                pos += 1;
+            }
+        }
+        if rest.is_some() {
+            break;
+        }
+        body.push_str(segment);
+        body.push('\n');
+        segment = lines.next()?;
+    }
+    let rest = rest?;
+
+    // Ren'Py: drop spaces around newlines, split on blank lines, strip each
+    // paragraph and collapse its runs of spaces and newlines.
+    let body = body
+        .split('\n')
+        .map(|part| part.trim_matches(' '))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut paragraphs = Vec::new();
+    for paragraph in body.split("\n\n") {
+        let paragraph = paragraph.trim();
+        if paragraph.is_empty() {
+            continue;
+        }
+        // `{clear}` becomes `nvl clear`, which is not a say.
+        if paragraph == "{clear}" {
+            return None;
+        }
+        paragraphs.push(
+            paragraph
+                .split([' ', '\n'])
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    if paragraphs.is_empty() {
+        return None;
+    }
+    Some(MonologueSay {
+        lines: line_count,
+        open_end,
+        delimiter,
+        code_line: format!("{prefix}\"x\"{rest}"),
+        rest,
+        paragraphs,
+    })
+}
+
+/// Split a monologue translation into its blank-line paragraphs, each on one
+/// line as Ren'Py reads them.
+fn monologue_paragraphs(translation: &str) -> Vec<String> {
+    let mut paragraphs = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in translation.lines().map(str::trim) {
+        if line.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(current.join(" "));
+                current.clear();
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current.join(" "));
+    }
+    paragraphs
+}
+
+type LineSources = std::collections::HashSet<(usize, String)>;
+
+/// The current extraction's rows by line: every row, and the monologue rows.
+fn current_rows(rows: Vec<StringEntry>, filename: &str) -> (LineSources, LineSources) {
+    let mut sources = LineSources::new();
+    let mut monologues = LineSources::new();
+    for entry in rows {
+        let Some(line) = entry_line_number(&entry.id, filename) else {
+            continue;
+        };
+        if is_monologue(&entry) {
+            monologues.insert((line, entry.source.clone()));
+        }
+        sources.insert((line, entry.source));
+    }
+    (sources, monologues)
+}
+
+/// Replacement lines for the monologue statement at `line_num` (1-based),
+/// or None when it no longer reads as `source` or the translation has no
+/// text: an empty statement would leave its block without a body.
+fn monologue_rewrite(
+    lines: &[&str],
+    line_num: usize,
+    source: &str,
+    translation: &str,
+) -> Option<Vec<String>> {
+    let start = line_num.checked_sub(1)?;
+    let first = *lines.get(start)?;
+    let monologue = monologue_say(lines[start..].iter().copied())
+        .filter(|monologue| monologue.paragraphs.join("\n\n") == source)?;
+    if monologue_paragraphs(translation).is_empty() {
+        return None;
+    }
+    // Blank lines after the statement hold nothing, so a translation with
+    // more paragraphs may use them (a revision after a shorter one does).
+    let room = monologue.lines
+        + lines[start + monologue.lines..]
+            .iter()
+            .take_while(|line| line.trim().is_empty())
+            .count();
+    Some(replace_monologue(first, &monologue, room, translation))
+}
+
+fn is_monologue(entry: &StringEntry) -> bool {
+    entry
+        .metadata
+        .get(MONOLOGUE_KEY)
+        .and_then(|value| value.as_bool())
+        == Some(true)
+}
+
+/// The source paragraphs of a row: one for an ordinary say.
+fn renpy_add_paragraphs(entry: &StringEntry) -> Vec<&str> {
+    if is_monologue(entry) {
+        entry.source.split("\n\n").collect()
+    } else {
+        vec![entry.source.as_str()]
+    }
+}
+
+/// Replacement lines for a monologue statement, at least as many as it had
+/// and at most `room` (its lines plus the blank lines after it), so every
+/// later row keeps its line number. Extra translated paragraphs join the
+/// last one that fits.
+fn replace_monologue(
+    first: &str,
+    monologue: &MonologueSay,
+    room: usize,
+    translation: &str,
+) -> Vec<String> {
+    let mut paragraphs = monologue_paragraphs(translation);
+    let fit = room.div_ceil(2).max(1);
+    if paragraphs.len() > fit {
+        let tail = paragraphs.split_off(fit - 1).join(" ");
+        paragraphs.push(tail);
+    }
+    let indent = &first[..first.len() - first.trim_start().len()];
+    let delimiter = monologue.delimiter.to_string().repeat(3);
+    let count = paragraphs.len();
+    let mut out = Vec::with_capacity(monologue.lines);
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        let mut escaped = escape_renpy_literal(paragraph, true);
+        if monologue.delimiter == '\'' {
+            escaped = escape_single_quotes(&escaped);
+        }
+        if index == 0 {
+            out.push(format!("{}{escaped}", &first[..monologue.open_end]));
+        } else {
+            out.push(String::new());
+            out.push(format!("{indent}{escaped}"));
+        }
+        if index + 1 == count {
+            let last = out.last_mut().unwrap();
+            last.push_str(&delimiter);
+            last.push_str(&monologue.rest);
+        }
+    }
+    let lines = out.len().max(monologue.lines);
+    out.resize(lines, String::new());
+    out
+}
+
+fn insert_say_parts(entry: &mut StringEntry, code: &SayCode<'_>) {
     if code.prefix != entry.context.as_deref().unwrap_or("") {
         entry
             .metadata
-            .insert(SAY_PREFIX_KEY.into(), code.prefix.into());
+            .insert(SAY_PREFIX_KEY.into(), code.prefix.clone().into());
     }
     if !code.suffix.is_empty() {
         entry
             .metadata
-            .insert(SAY_SUFFIX_KEY.into(), code.suffix.into());
+            .insert(SAY_SUFFIX_KEY.into(), code.suffix.clone().into());
     }
     if let Some(id) = code.id {
         entry.metadata.insert(SAY_ID_KEY.into(), id.into());
@@ -3796,6 +4137,27 @@ impl FormatPlugin for RenPyPlugin {
                 if entry.source == new.source || entry.source != old.source {
                     continue;
                 }
+                // A monologue spans lines: prove the statement's code (its
+                // indentation, speaker and clauses) is unchanged, so only
+                // its text was rewritten.
+                if is_monologue(old) || is_monologue(new) {
+                    let statement = |lines: &[&str]| {
+                        let first = lines[line - 1];
+                        monologue_say(lines[line - 1..].iter().copied()).map(|monologue| {
+                            (first[..monologue.open_end].to_string(), monologue.code_line)
+                        })
+                    };
+                    if is_monologue(old) && is_monologue(new) {
+                        if let (Some(before), Some(after)) =
+                            (statement(&old_lines), statement(&new_lines))
+                        {
+                            if before == after {
+                                entry.source = new.source.clone();
+                            }
+                        }
+                    }
+                    continue;
+                }
                 // Prove this exact extractor-selected literal is the only
                 // change on the line; action/code literals are not candidates.
                 let old_line = old_lines[line - 1];
@@ -3968,64 +4330,10 @@ impl FormatPlugin for RenPyPlugin {
                     continue;
                 }
                 let content = std::fs::read_to_string(file_path)?;
-                let filename = file_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-
-                // The current extraction pass is the write allow-list. It carries
-                // the extractor's stateful exclusions, so a stale row cannot turn
-                // an arbitrary code literal at the old line number into a target.
-                let current_sources: std::collections::HashSet<(usize, String)> =
-                    Self::extract_file(file_path)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|entry| {
-                            entry_line_number(&entry.id, &filename).map(|line| (line, entry.source))
-                        })
-                        .collect();
-
-                // Entries are only counted as written after an exact current-source
-                // match and a replacement of the extractor-selected literal.
-                let mut line_translations: HashMap<usize, &StringEntry> = HashMap::new();
-                for entry in file_entries {
-                    if let (Some(line_num), Some(translation)) = (
-                        entry_line_number(&entry.id, &filename),
-                        entry.translation.as_deref(),
-                    ) {
-                        if translation != entry.source.as_str() {
-                            line_translations.insert(line_num, entry);
-                        }
-                    }
-                }
-
-                let mut new_lines = Vec::new();
-                let mut modified = false;
-                // Retain per-line terminators rather than normalizing the script
-                // or dropping its final newline when a selected literal changes.
-                for (line_idx, line) in content.split_inclusive('\n').enumerate() {
-                    let line_num = line_idx + 1;
-                    let mut replaced_line = None;
-                    if let Some(entry) = line_translations.get(&line_num) {
-                        if current_sources.contains(&(line_num, entry.source.clone())) {
-                            if let Some(translation) = entry.translation.as_deref() {
-                                replaced_line =
-                                    replace_extracted_literal(line, &entry.source, translation);
-                            }
-                        }
-                    }
-                    if let Some(new_line) = replaced_line {
-                        new_lines.push(new_line);
-                        strings_written += 1;
-                        modified = true;
-                    } else {
-                        new_lines.push(line.to_string());
-                    }
-                }
-
-                if modified {
-                    std::fs::write(file_path, new_lines.concat())?;
+                let prepared = Self::prepare_loose_file(file_path, file_entries, content);
+                if let Some(output) = prepared.output {
+                    std::fs::write(file_path, output)?;
+                    strings_written += prepared.written;
                     files_modified += 1;
                     files_written.push(file_path.clone());
 
@@ -4115,7 +4423,7 @@ impl FormatPlugin for RenPyPlugin {
         // Group dialogue entries by source .rpy filename.
         // Each source file gets a corresponding tl/<lang>/<filename>.rpy with
         // `translate <lang> <label>_<hash>:` blocks (Ren'Py's proper translation format).
-        let mut by_file: HashMap<String, Vec<(&StringEntry, String)>> = HashMap::new();
+        let mut by_file: HashMap<String, Vec<(&StringEntry, Vec<String>)>> = HashMap::new();
         let mut string_entries: Vec<&StringEntry> = Vec::new();
         let mut strings_written = 0;
         let mut strings_skipped = 0;
@@ -4155,15 +4463,21 @@ impl FormatPlugin for RenPyPlugin {
         for (index, entry) in dialogue_entries {
             let label = entry.metadata["label"].as_str().unwrap();
             let (prefix, suffix) = renpy_add_say_parts(entry);
-            let code = renpy_add_say_line(prefix, &canonical_say_string(&entry.source), suffix);
-            let id = match renpy_add_say_id(entry) {
-                Some(id) => id.to_string(),
-                None => renpy_numbered_translation_id(
-                    renpy_translation_id(label, &code),
-                    &mut allocated,
-                ),
-            };
-            dialogue_ids.insert(index, id);
+            // A monologue is one say per paragraph, numbered in order.
+            let ids: Vec<String> = renpy_add_paragraphs(entry)
+                .into_iter()
+                .map(|paragraph| {
+                    let code = renpy_add_say_line(prefix, &canonical_say_string(paragraph), suffix);
+                    match renpy_add_say_id(entry) {
+                        Some(id) => id.to_string(),
+                        None => renpy_numbered_translation_id(
+                            renpy_translation_id(label, &code),
+                            &mut allocated,
+                        ),
+                    }
+                })
+                .collect();
+            dialogue_ids.insert(index, ids);
         }
 
         for (index, entry) in entries.iter().enumerate() {
@@ -4177,7 +4491,7 @@ impl FormatPlugin for RenPyPlugin {
             let _ = translation;
 
             // Dialogue entries (with known label) go into per-file translate blocks.
-            if let Some(translation_id) = dialogue_ids.remove(&index) {
+            if let Some(translation_ids) = dialogue_ids.remove(&index) {
                 let filename = entry
                     .file_path
                     .file_name()
@@ -4187,7 +4501,7 @@ impl FormatPlugin for RenPyPlugin {
                 by_file
                     .entry(filename)
                     .or_default()
-                    .push((entry, translation_id));
+                    .push((entry, translation_ids));
             } else {
                 // UI labels, ui_label entries, and dialogue without known label
                 // go into a strings block
@@ -4210,31 +4524,57 @@ impl FormatPlugin for RenPyPlugin {
             lines.push("# Format: `translate <lang> <label>_<md5(code + CRLF)[:8]>:`".to_string());
             lines.push(String::new());
 
-            for (entry, translation_id) in file_entries {
+            for (entry, translation_ids) in file_entries {
                 let translation = entry.translation.as_ref().unwrap();
-
-                // Use the same canonical code for the ID and original comment.
-                // Other statements grouped into one translation block (such as
-                // a `voice` line) are not retained, so those blocks keep the
-                // say statement's code alone.
                 let (prefix, suffix) = renpy_add_say_parts(entry);
-                let orig_line =
-                    renpy_add_say_line(prefix, &canonical_say_string(&entry.source), suffix);
                 // Extract line number from entry ID (format: filename.rpy#N)
                 let line_num = renpy_add_line_number(entry);
+                let paragraphs = renpy_add_paragraphs(entry);
+                // A monologue's translated paragraphs fill its blocks in
+                // order. When their count differs, the first block says them
+                // all and the others say nothing.
+                let translated = if paragraphs.len() > 1 {
+                    monologue_paragraphs(translation)
+                } else {
+                    vec![translation.clone()]
+                };
 
-                // The translated statement keeps every clause, as Ren'Py's own
-                // template does: attributes still change the sprite, `with`
-                // still runs its transition.
-                let safe_trans = format!("\"{}\"", escape_say_translation(translation));
-                let trans_line = renpy_add_say_line(prefix, &safe_trans, suffix);
+                for (position, (paragraph, translation_id)) in
+                    paragraphs.iter().zip(translation_ids.iter()).enumerate()
+                {
+                    // Use the same canonical code for the ID and original
+                    // comment. Other statements grouped into one translation
+                    // block (such as a `voice` line) are not retained, so those
+                    // blocks keep the say statement's code alone.
+                    let orig_line =
+                        renpy_add_say_line(prefix, &canonical_say_string(paragraph), suffix);
+                    let said: &[String] = if translated.len() == paragraphs.len() {
+                        std::slice::from_ref(&translated[position])
+                    } else if position == 0 {
+                        &translated
+                    } else {
+                        &[]
+                    };
 
-                lines.push(format!("# game/{}:{}", filename, line_num));
-                lines.push(format!("translate {} {}:", lang, translation_id));
-                lines.push(String::new());
-                lines.push(format!("    # {}", orig_line));
-                lines.push(format!("    {}", trans_line));
-                lines.push(String::new());
+                    lines.push(format!("# game/{}:{}", filename, line_num));
+                    lines.push(format!("translate {} {}:", lang, translation_id));
+                    lines.push(String::new());
+                    lines.push(format!("    # {}", orig_line));
+                    for text in said {
+                        // The translated statement keeps every clause, as
+                        // Ren'Py's own template does: attributes still change
+                        // the sprite, `with` still runs its transition.
+                        let safe_trans = format!("\"{}\"", escape_say_translation(text));
+                        lines.push(format!(
+                            "    {}",
+                            renpy_add_say_line(prefix, &safe_trans, suffix)
+                        ));
+                    }
+                    if said.is_empty() {
+                        lines.push("    pass".to_string());
+                    }
+                    lines.push(String::new());
+                }
 
                 strings_written += 1;
             }
@@ -4578,6 +4918,60 @@ mod tests {
             std::fs::read_to_string(&current).unwrap(),
             "label start:\n    \"Primera frase\"\n    \"Cambio permitido\"\n    return\n"
         );
+    }
+
+    #[test]
+    fn direct_revision_rewrites_a_monologue_again() {
+        let game = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let current = game.path().join("script.rpy");
+        let original = backup.path().join("script.rpy");
+        let content = "label start:\n    e \"\"\"Uno.\n\n    Dos.\"\"\" with fade\n    return\n";
+        std::fs::write(&current, content).unwrap();
+        std::fs::write(&original, content).unwrap();
+        let originals = HashMap::from([(
+            current.clone(),
+            RevisionOriginal::capture(&original).unwrap(),
+        )]);
+        let plugin = RenPyPlugin::new();
+        let mut entries = RenPyPlugin::extract_file(&current).unwrap();
+        assert_eq!(entries.len(), 1);
+        entries[0].translation = Some("A.\n\nB.".into());
+        assert_eq!(
+            plugin
+                .inject(game.path(), &entries)
+                .unwrap()
+                .strings_written,
+            1
+        );
+
+        let mut revised = entries.clone();
+        revised[0].translation = Some("C.".into());
+        plugin
+            .prepare_revision_entries(&mut revised, &originals)
+            .unwrap();
+        assert_eq!(
+            plugin
+                .inject(game.path(), &revised)
+                .unwrap()
+                .strings_written,
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&current).unwrap(),
+            "label start:\n    e \"\"\"C.\"\"\" with fade\n\n\n    return\n"
+        );
+
+        let mut revert = entries.clone();
+        revert[0].translation = Some(revert[0].source.clone());
+        plugin
+            .prepare_revision_entries(&mut revert, &originals)
+            .unwrap();
+        assert_eq!(
+            plugin.inject(game.path(), &revert).unwrap().strings_written,
+            1
+        );
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), content);
     }
 
     #[test]
@@ -7319,6 +7713,231 @@ label start:
     }
 
     #[test]
+    fn triple_quoted_say_is_one_row_per_monologue() {
+        // Ren'Py splits a triple-quoted say into one say per blank-line
+        // paragraph, every one on the statement's first line. Expected IDs
+        // are what Ren'Py 8.1's own `translate` wrote for this script.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        let source = [
+            "define e = Character(\"E\")",
+            "\"\"\"Module header, outside any label.\"\"\"",
+            "label start:",
+            "    e \"\"\"Hmm, this really brings me back.",
+            "",
+            "    I met your father around 30 years ago, he was a",
+            "    promising young man.",
+            "    ",
+            "    He said \"go\".\"\"\"",
+            "    \"\"\"Narrator triple.",
+            "",
+            "    Second   paragraph  here.\"\"\" with dissolve",
+            "    e happy '''Single paragraph, it's one.'''",
+            "    e \"\"\"One line.\"\"\"",
+            "    e \"Hmm, this really brings me back.\"",
+            "    return",
+            "",
+        ]
+        .join("\n");
+        fs::write(&script, &source).unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        let dialogue: Vec<(&str, &str)> = entries
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "dialogue"))
+            .map(|entry| (entry.id.as_str(), entry.source.as_str()))
+            .collect();
+        assert_eq!(
+            dialogue,
+            [
+                (
+                    "script.rpy#4",
+                    "Hmm, this really brings me back.\n\nI met your father around 30 years \
+                     ago, he was a promising young man.\n\nHe said \"go\"."
+                ),
+                (
+                    "script.rpy#10",
+                    "Narrator triple.\n\nSecond paragraph here."
+                ),
+                ("script.rpy#13", "Single paragraph, it's one."),
+                ("script.rpy#14", "One line."),
+                ("script.rpy#15", "Hmm, this really brings me back."),
+            ]
+        );
+
+        for entry in &mut entries {
+            entry.translation = Some(match entry.id.as_str() {
+                "script.rpy#4" => "Uno.\n\nDos \"x\".\n\nTres.".into(),
+                // Three paragraphs for two: the first block says them all.
+                "script.rpy#10" => "S1\n\nS2\n\nS3".into(),
+                _ => "T".into(),
+            });
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let ids: Vec<&str> = tl
+            .lines()
+            .filter_map(|l| l.strip_prefix("translate es "))
+            .map(|l| l.trim_end_matches(':'))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "start_26fe05c9",
+                "start_6ac05bb8",
+                "start_15c0bc1f",
+                "start_11ba0afe",
+                "start_763567b7",
+                "start_8d018c00",
+                "start_b9c121e9",
+                "start_26fe05c9_1",
+            ],
+            "{tl}"
+        );
+        for block in [
+            "translate es start_6ac05bb8:\n\n    # e \"I met your father around 30 years ago, he \
+             was a promising young man.\"\n    e \"Dos \\\"x\\\".\"\n",
+            "translate es start_15c0bc1f:\n\n    # e \"He said \\\"go\\\".\"\n    e \"Tres.\"\n",
+            "translate es start_11ba0afe:\n\n    # \"Narrator triple.\" with dissolve\n    \
+             \"S1\" with dissolve\n    \"S2\" with dissolve\n    \"S3\" with dissolve\n",
+            "translate es start_763567b7:\n\n    # \"Second paragraph here.\" with dissolve\n    \
+             pass\n",
+        ] {
+            assert!(tl.contains(block), "{block}\n---\n{tl}");
+        }
+
+        // Replace rewrites the whole string and keeps the line count, so
+        // every later row keeps its line.
+        let replace = tempfile::tempdir().unwrap();
+        fs::create_dir(replace.path().join("game")).unwrap();
+        let script = replace.path().join("game/script.rpy");
+        fs::write(&script, &source).unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(replace.path()).unwrap();
+        for entry in &mut entries {
+            match entry.id.as_str() {
+                "script.rpy#4" => entry.translation = Some("Uno.\n\nDos \"x\".\n\nTres.".into()),
+                "script.rpy#10" => entry.translation = Some("Solo.".into()),
+                "script.rpy#13" => entry.translation = Some("Un 'solo' párrafo.".into()),
+                _ => {}
+            }
+        }
+        let report = plugin.inject(replace.path(), &entries).unwrap();
+        assert_eq!(report.strings_written, 3);
+        let replaced = fs::read_to_string(&script).unwrap();
+        assert_eq!(
+            replaced,
+            [
+                "define e = Character(\"E\")",
+                "\"\"\"Module header, outside any label.\"\"\"",
+                "label start:",
+                "    e \"\"\"Uno.",
+                "",
+                "    Dos \"x\".",
+                "",
+                "    Tres.\"\"\"",
+                "",
+                "    \"\"\"Solo.\"\"\" with dissolve",
+                "",
+                "",
+                "    e happy '''Un \\'solo\\' párrafo.'''",
+                "    e \"\"\"One line.\"\"\"",
+                "    e \"Hmm, this really brings me back.\"",
+                "    return",
+                "",
+            ]
+            .join("\n")
+        );
+        let reextracted: Vec<(String, String)> = RenPyPlugin::extract_file(&script)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "dialogue"))
+            .map(|entry| (entry.id, entry.source))
+            .collect();
+        assert_eq!(
+            reextracted,
+            [
+                ("script.rpy#4".into(), "Uno.\n\nDos \"x\".\n\nTres.".into()),
+                ("script.rpy#10".into(), "Solo.".into()),
+                ("script.rpy#13".into(), "Un \\'solo\\' párrafo.".into()),
+                ("script.rpy#14".into(), "One line.".into()),
+                (
+                    "script.rpy#15".into(),
+                    "Hmm, this really brings me back.".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn monologue_replace_keeps_scripts_valid() {
+        // CRLF script: a single-line statement gets two paragraphs (they
+        // join, as only one fits its line), and a blank translation leaves
+        // its statement as it was. A script packed in an RPA is rewritten
+        // the same way.
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        let source =
+            "label start:\r\n    e \"\"\"One line.\"\"\"\r\n    e \"\"\"Keep me.\r\n\r\n    \
+                      Second.\"\"\"\r\n    e \"Plain.\"\r\n";
+        fs::write(&script, source).unwrap();
+        let archive_bytes = build_rpa(&[(
+            "packed.rpy",
+            b"label packed:\n    e \"\"\"Packed.\n\n    Two.\"\"\"\n".to_vec(),
+        )]);
+        fs::write(game.join("scripts.rpa"), &archive_bytes).unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(root.path()).unwrap();
+        for entry in &mut entries {
+            entry.translation = Some(
+                match entry.source.as_str() {
+                    "One line." => "A\n\nB \"q\"",
+                    "Keep me.\n\nSecond." => "   ",
+                    "Packed.\n\nTwo." => "Uno.\n\nDos.",
+                    _ => continue,
+                }
+                .into(),
+            );
+        }
+        let report = plugin.inject(root.path(), &entries).unwrap();
+        assert_eq!(report.strings_written, 2, "{report:?}");
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            source.replace("\"\"\"One line.\"\"\"", "\"\"\"A B \"q\\\"\"\"\"")
+        );
+        assert_eq!(
+            fs::read_to_string(game.join("packed.rpy")).unwrap(),
+            "label packed:\n    e \"\"\"Uno.\n\n    Dos.\"\"\"\n"
+        );
+        assert_eq!(fs::read(game.join("scripts.rpa")).unwrap(), archive_bytes);
+
+        // A string speaker with attributes keeps its code; a triple quote
+        // inside an ordinary string is that string's text; `rpy monologue`
+        // reads only its first word.
+        let rows = RenPyPlugin::extract_content(
+            Path::new("script.rpy"),
+            "label start:\n    \"Ana\" happy \"\"\"Hi.\n\n    Bye.\"\"\"\n    e \"Look: ''' here\"\n\
+             rpy monologue single # comment\nlabel later:\n    e \"\"\"Not split.\n\n    Here.\"\"\"\n",
+        );
+        let rows: Vec<(&str, Option<&str>)> = rows
+            .iter()
+            .map(|entry| (entry.source.as_str(), entry.context.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Hi.\n\nBye.", Some("\"Ana\" happy")),
+                ("Look: ''' here", Some("e")),
+            ]
+        );
+    }
+
+    #[test]
     fn single_quoted_menu_choices_are_menu_strings() {
         // Sovereign writes `'About Father':`. Ren'Py translates a choice
         // through the strings table, keyed on its decoded text.
@@ -7513,7 +8132,6 @@ label start:
             "    'no' if flag",
             "    'no',",
             "    e 'no' 'no'",
-            "    '''no'''",
             // A backtick string's apostrophe opens nothing.
             "    e `It's a backtick string.`",
             // A bare single-quoted caption is a menu string, like a
@@ -7554,6 +8172,10 @@ label start:
                 ("Single narration.", None),
                 ("It\\'s fine.", Some("e")),
                 ("Tab\\tand newline\\n here.", Some("e")),
+                (
+                    "Triple line one I looked at him and said 'no' and left.",
+                    Some("e")
+                ),
             ]
         );
         for entry in &mut entries {
@@ -7576,6 +8198,7 @@ label start:
                 "start_6e894b90",
                 "start_29fc1fcb",
                 "start_dd3471b8",
+                "start_fcd27497",
             ],
             "{tl}"
         );
@@ -8011,6 +8634,7 @@ label start:
                 ("script.rpy#2", "Are they still talking?", Some("\"Ana\"")),
                 ("script.rpy#3", "Again.", Some("\"Ana\" happy")),
                 ("script.rpy#4", "Spaced.", Some("\"Ana\" happy sad")),
+                ("script.rpy#5", "Triple.", None),
                 ("script.rpy#6", "Only narration.", None),
             ]
         );
