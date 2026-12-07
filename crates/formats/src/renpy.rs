@@ -2076,7 +2076,8 @@ fn escape_inner_quotes(s: &str) -> String {
             }
             prev_was_backslash = false;
         } else {
-            prev_was_backslash = ch == '\\';
+            // `\\` is a complete escape: the quote after it is a bare one.
+            prev_was_backslash = ch == '\\' && !prev_was_backslash;
             result.push(ch);
         }
     }
@@ -2087,6 +2088,30 @@ fn escape_inner_quotes(s: &str) -> String {
 /// extraction retains (including escapes). Decode before encoding so an
 /// existing `\"`, `\\`, or `\n` is not escaped a second time.
 fn canonical_say_string(source: &str) -> String {
+    let text = decode_say_literal(source);
+
+    // Ren'Py's encode_say_string: quote the decoded text, escaping backslashes,
+    // newlines, quotes, and spaces after another space.
+    let mut encoded = String::with_capacity(text.len() + 2);
+    encoded.push('"');
+    let mut previous = None;
+    for ch in text.chars() {
+        match ch {
+            '\\' => encoded.push_str("\\\\"),
+            '\n' => encoded.push_str("\\n"),
+            '"' => encoded.push_str("\\\""),
+            ' ' if previous == Some(' ') => encoded.push_str("\\ "),
+            _ => encoded.push(ch),
+        }
+        previous = Some(ch);
+    }
+    encoded.push('"');
+    encoded
+}
+
+/// The text Ren'Py's lexer reads from a script literal as extraction keeps
+/// it (escapes included): spaces and newlines collapsed, then escapes decoded.
+fn decode_say_literal(source: &str) -> String {
     // Ren'Py's lexer collapses literal spaces/newlines before decoding escapes.
     let mut literal = String::with_capacity(source.len());
     let mut in_space = false;
@@ -2131,23 +2156,7 @@ fn canonical_say_string(source: &str) -> String {
         }
     }
 
-    // Ren'Py's encode_say_string: quote the decoded text, escaping backslashes,
-    // newlines, quotes, and spaces after another space.
-    let mut encoded = String::with_capacity(text.len() + 2);
-    encoded.push('"');
-    let mut previous = None;
-    for ch in text.chars() {
-        match ch {
-            '\\' => encoded.push_str("\\\\"),
-            '\n' => encoded.push_str("\\n"),
-            '"' => encoded.push_str("\\\""),
-            ' ' if previous == Some(' ') => encoded.push_str("\\ "),
-            _ => encoded.push(ch),
-        }
-        previous = Some(ch);
-    }
-    encoded.push('"');
-    encoded
+    text
 }
 
 fn renpy_translation_id(label: &str, code: &str) -> String {
@@ -2331,11 +2340,12 @@ fn is_file_reference(text: &str) -> bool {
 
 fn extract_menu_choice(line: &str) -> Option<&str> {
     let trimmed = line.trim();
-    if !trimmed.starts_with('"') {
+    // Ren'Py reads the choice text in either quote.
+    if !trimmed.starts_with(['"', '\'']) {
         return None;
     }
     // Only choice headers: bare captions are handled at the menu's child level.
-    let (text, end) = extract_quoted_string(trimmed)?;
+    let (text, end) = extract_say_literal(trimmed)?;
     if text.is_empty() {
         return None;
     }
@@ -4261,7 +4271,14 @@ impl FormatPlugin for RenPyPlugin {
                 // Ren'Py keys the table on the string it reads back from this
                 // line, and a second identical `old` stops the game at load.
                 // A .rpy row and a compiled row can write the same line.
-                if !seen_sources.insert(escaped_source.clone()) {
+                // Dedupe on the text Ren'Py reads: `'It\'s'` and `"It's"` are
+                // one key.
+                let key = if compiled {
+                    entry.source.clone()
+                } else {
+                    decode_say_literal(&entry.source)
+                };
+                if !seen_sources.insert(key) {
                     strings_skipped += 1;
                     continue;
                 }
@@ -7302,6 +7319,86 @@ label start:
     }
 
     #[test]
+    fn single_quoted_menu_choices_are_menu_strings() {
+        // Sovereign writes `'About Father':`. Ren'Py translates a choice
+        // through the strings table, keyed on its decoded text.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        let source = [
+            "label start:",
+            "    menu:",
+            "        'About Father':",
+            "            pass",
+            "        'It\\'s late' if flag:",
+            "            pass",
+            "        'Path a\\\\\"b':",
+            "            pass",
+            "    menu:",
+            "        \"It's late\":",
+            "            pass",
+            "    return",
+            "",
+        ]
+        .join("\n");
+        fs::write(&script, &source).unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        let menu: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "menu"))
+            .map(|entry| entry.source.as_str())
+            .collect();
+        assert_eq!(
+            menu,
+            ["About Father", "It\\'s late", "Path a\\\\\"b", "It's late"]
+        );
+        for entry in &mut entries {
+            entry.translation = Some(format!("[es] {}", entry.source));
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let strings = fs::read_to_string(game.join("tl/es/locust_strings.rpy")).unwrap();
+        assert!(
+            strings.contains("    old \"About Father\"\n    new \"[es] About Father\"\n"),
+            "{strings}"
+        );
+        assert!(
+            strings.contains("    old \"It\\'s late\"\n    new \"[es] It\\'s late\"\n"),
+            "{strings}"
+        );
+        // `'It\'s late'` and `"It's late"` are one key to Ren'Py: a second
+        // `old` for it would stop the game at load.
+        assert_eq!(strings.matches("    old \"It").count(), 1, "{strings}");
+        // An escaped backslash does not escape the quote after it.
+        assert!(
+            strings.contains("    old \"Path a\\\\\\\"b\"\n"),
+            "{strings}"
+        );
+
+        // Replace keeps the single quotes and escapes a quote that would end
+        // the literal.
+        let replace = tempfile::tempdir().unwrap();
+        fs::create_dir(replace.path().join("game")).unwrap();
+        let script = replace.path().join("game/script.rpy");
+        fs::write(&script, &source).unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(replace.path()).unwrap();
+        for entry in &mut entries {
+            if entry.source == "It\\'s late" {
+                entry.translation = Some("Es 'tarde'".into());
+            }
+        }
+        plugin.inject(replace.path(), &entries).unwrap();
+        let replaced = fs::read_to_string(&script).unwrap();
+        assert_eq!(
+            replaced,
+            source.replace("'It\\'s late' if", "'Es \\'tarde\\'' if")
+        );
+    }
+
+    #[test]
     fn single_quoted_speaker_strings_are_kept_as_written() {
         // Sovereign writes `'Fumiko' "..."`. Ren'Py hashes the speaker as
         // written; expected IDs are what Ren'Py 8.1's own `translate` wrote.
@@ -7440,7 +7537,7 @@ label start:
             .filter(|entry| entry.tags.iter().any(|tag| tag == "menu"))
             .map(|entry| entry.source.as_str())
             .collect();
-        assert_eq!(menu, ["What now?", "Go"]);
+        assert_eq!(menu, ["Single choice", "What now?", "Go"]);
         let dialogue: Vec<(&str, Option<&str>)> = entries
             .iter()
             .filter(|entry| entry.tags.iter().any(|tag| tag == "dialogue"))
