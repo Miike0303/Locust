@@ -698,10 +698,18 @@ fn collect_expression(
     // Dynamic variables, arbitrary quoted arguments and code stay opaque.
     let bytes = expr.as_bytes();
     let mut at = 0;
+    // Skip each string literal as a whole, decodable or not, so no quote
+    // inside it is read as code and no text is scanned twice. Python cannot
+    // compile an unclosed literal: nothing after its quote is code, so the
+    // scan ends there.
     while at < bytes.len() {
-        if let Some((_, end)) = literal(expr, at) {
-            at = end;
-            continue;
+        match literal_span(expr, at) {
+            Span::Closed(end) => {
+                at = end;
+                continue;
+            }
+            Span::Unclosed => break,
+            Span::NotLiteral => {}
         }
         let tail = &expr[at..];
         let prefix = [
@@ -730,6 +738,47 @@ fn collect_expression(
         at += expr[at..].chars().next().map_or(1, char::len_utf8);
     }
     Ok(())
+}
+
+enum Span {
+    NotLiteral,
+    Closed(usize),
+    Unclosed,
+}
+
+/// Where the string literal starting at `at` ends, without decoding it: a
+/// backslash always escapes the next character, raw or not, as in Python.
+fn literal_span(s: &str, at: usize) -> Span {
+    let b = s.as_bytes();
+    let mut i = at;
+    for _ in 0..2 {
+        match b.get(i) {
+            Some(b'r' | b'R' | b'u' | b'U') => i += 1,
+            _ => break,
+        }
+    }
+    let Some(&q) = b.get(i) else {
+        return Span::NotLiteral;
+    };
+    if !matches!(q, b'\'' | b'"') {
+        return Span::NotLiteral;
+    }
+    let width = if b.get(i..i + 3).is_some_and(|v| v == [q, q, q]) {
+        3
+    } else {
+        1
+    };
+    i += width;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+        } else if b[i] == q && (width == 1 || b.get(i..i + 3).is_some_and(|v| v == [q, q, q])) {
+            return Span::Closed(i + width);
+        } else {
+            i += 1;
+        }
+    }
+    Span::Unclosed
 }
 
 /// Decode a Python string literal without evaluation. This is only for screen
@@ -1252,6 +1301,83 @@ pub(crate) mod tests {
         collect_expression(&graph, 4, &mut out, &mut seen, &mut bytes).unwrap();
         assert_eq!(out, [(0, "Back".to_owned())]);
         assert_eq!(bytes, "_('Back')".len());
+    }
+
+    #[test]
+    fn an_unclosed_literal_ends_the_expression_scan() {
+        // Python cannot compile an unclosed string, so nothing after its quote
+        // is code: a call that only appears inside it is not extracted.
+        let graph = Graph {
+            values: vec![Value::Text("\"unclosed _('Hi') text")],
+        };
+        let mut out = Vec::new();
+        collect_expression(&graph, 0, &mut out, &mut HashSet::new(), &mut 0).unwrap();
+        assert!(out.is_empty(), "{out:?}");
+        // Each escaped quote used to start a fresh scan to the end of the
+        // text: O(L^2) for 100,000 quotes (54 s in a debug build). Now one scan
+        // stops the walk.
+        let hostile = "\\'".repeat(100_000);
+        let graph = Graph {
+            values: vec![Value::Text(&hostile)],
+        };
+        let started = std::time::Instant::now();
+        collect_expression(&graph, 0, &mut Vec::new(), &mut HashSet::new(), &mut 0).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn literal_span_ends_where_python_ends_the_literal() {
+        // Same end as the decoder for every literal it can decode.
+        for source in [
+            r#"u'¡Hola!\n'"#,
+            r#"r'\hola\é'"#,
+            r#"r"a\"b""#,
+            "'''first 'quoted' and \"double\"\nsecond'''",
+            "\"\"\"a \"\" b\"\"\"",
+            "'a\\\r\nb'",
+            "'a\\é b'",
+            "''",
+        ] {
+            let end = literal(source, 0).map(|(_, end)| end);
+            assert!(end.is_some(), "{source}");
+            assert!(
+                matches!(literal_span(source, 0), Span::Closed(e) if Some(e) == end),
+                "{source}"
+            );
+        }
+        // Literals it cannot decode still have an end.
+        for (source, end) in [(r#"'\xzz' + x"#, 6), (r#"'\N{DASH}'"#, 10)] {
+            assert_eq!(literal(source, 0), None);
+            assert!(
+                matches!(literal_span(source, 0), Span::Closed(e) if e == end),
+                "{source}"
+            );
+        }
+        for source in ["'open", "'''one ' two", r"'ends with \'", "''''"] {
+            assert!(
+                matches!(literal_span(source, 0), Span::Unclosed),
+                "{source}"
+            );
+        }
+        assert!(matches!(literal_span("name", 0), Span::NotLiteral));
+    }
+
+    #[test]
+    fn literals_that_cannot_be_decoded_are_skipped_whole() {
+        // A call quoted inside a string is text, not a call; a call after
+        // that string is still found.
+        let graph = Graph {
+            values: vec![Value::Text(r#"'\N{DASH} _("Inside")' + _("After")"#)],
+        };
+        let mut out = Vec::new();
+        collect_expression(&graph, 0, &mut out, &mut HashSet::new(), &mut 0).unwrap();
+        assert_eq!(out, [(0, "After".to_owned())]);
+        let graph = Graph {
+            values: vec![Value::Text(r#""\xzz" + _("Hello")"#)],
+        };
+        let mut out = Vec::new();
+        collect_expression(&graph, 0, &mut out, &mut HashSet::new(), &mut 0).unwrap();
+        assert_eq!(out, [(0, "Hello".to_owned())]);
     }
 
     #[test]
