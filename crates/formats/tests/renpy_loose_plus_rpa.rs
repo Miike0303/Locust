@@ -149,8 +149,11 @@ fn test_rpa_partial_open_preserves_absent_saved_translation() {
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let game = dir.path().join("game");
-    fs::create_dir(&game).unwrap();
+    // The game root sits in a subfolder: opening a project writes its
+    // database beside the root, which must stay inside the temporary folder.
+    let root = dir.path().join("root");
+    let game = root.join("game");
+    fs::create_dir_all(&game).unwrap();
     let archive = game.join("scripts.rpa");
     let valid = b"\"Valid sibling\"\n";
     fs::write(
@@ -161,7 +164,7 @@ fn test_rpa_partial_open_preserves_absent_saved_translation() {
     let db = Database::open_in_memory().unwrap();
     let mut registry = FormatRegistry::new();
     registry.register(Box::new(RenPyPlugin::new()));
-    let first = open_project(&db, &registry, dir.path(), Some("renpy")).unwrap();
+    let first = open_project(&db, &registry, &root, Some("renpy")).unwrap();
     assert_eq!(first.total_strings, 2);
     assert!(first.extraction_warnings.is_empty());
     let mut saved = db
@@ -177,7 +180,7 @@ fn test_rpa_partial_open_preserves_absent_saved_translation() {
 
     let partial_bytes = build_rpa(&[("valid.rpy", valid), ("lost.rpy", &[0xff])]);
     fs::write(&archive, &partial_bytes).unwrap();
-    let partial = open_project(&db, &registry, dir.path(), Some("renpy")).unwrap();
+    let partial = open_project(&db, &registry, &root, Some("renpy")).unwrap();
     assert_eq!(partial.total_strings, 2);
     assert_eq!(partial.removed, 0);
     assert_eq!(partial.extraction_warnings.len(), 1);
@@ -195,7 +198,7 @@ fn test_rpa_partial_open_preserves_absent_saved_translation() {
 
     // A later authoritative complete extraction may remove the now-absent row.
     fs::write(&archive, build_rpa(&[("valid.rpy", valid)])).unwrap();
-    let complete = open_project(&db, &registry, dir.path(), Some("renpy")).unwrap();
+    let complete = open_project(&db, &registry, &root, Some("renpy")).unwrap();
     assert_eq!(complete.total_strings, 1);
     assert_eq!(complete.removed, 1);
     assert!(complete.extraction_warnings.is_empty());

@@ -7,10 +7,12 @@ use locust_core::models::{StringEntry, StringStatus, STALE_TRANSLATION_METADATA_
 use locust_formats::unity::UnityPlugin;
 
 struct Fixture {
-    _temp: tempfile::TempDir,
     game: PathBuf,
     db_path: PathBuf,
     db: Database,
+    // Last: fields drop in declaration order, and on Windows the folder cannot
+    // be deleted while the database inside it is still open.
+    _temp: tempfile::TempDir,
 }
 
 impl Fixture {

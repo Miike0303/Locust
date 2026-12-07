@@ -151,7 +151,11 @@ fn ystb(texts: &[&str]) -> Vec<u8> {
 
 fn refresh_preserves_until_repaired(kind: ArchiveKind, read_failure: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let archive = dir.path().join(kind.archive());
+    // A game subfolder: opening a project writes its database beside the
+    // game, which must stay inside the temporary folder.
+    let game = dir.path().join("game");
+    fs::create_dir(&game).unwrap();
+    let archive = game.join(kind.archive());
     let mut members = vec![
         (
             kind.member("a"),
@@ -165,7 +169,7 @@ fn refresh_preserves_until_repaired(kind: ArchiveKind, read_failure: bool) {
     let plugin = kind.plugin();
     let format = plugin.id().to_owned();
     registry.register(plugin);
-    let first = open_project(&db, &registry, dir.path(), Some(&format)).unwrap();
+    let first = open_project(&db, &registry, &game, Some(&format)).unwrap();
     assert_eq!(first.total_strings, 3);
     assert!(first.extraction_warnings.is_empty());
 
@@ -195,7 +199,7 @@ fn refresh_preserves_until_repaired(kind: ArchiveKind, read_failure: bool) {
     if read_failure {
         kind.damage_read(&archive, &kind.member("a"));
     }
-    let partial = open_project(&db, &registry, dir.path(), Some(&format)).unwrap();
+    let partial = open_project(&db, &registry, &game, Some(&format)).unwrap();
     assert_eq!(partial.total_strings, 4);
     assert_eq!(partial.removed, 0);
     assert_eq!(partial.added, 1);
@@ -237,7 +241,7 @@ fn refresh_preserves_until_repaired(kind: ArchiveKind, read_failure: bool) {
 
     members[0].1 = kind.payload(&["A kept"]);
     kind.write(&archive, &members);
-    let complete = open_project(&db, &registry, dir.path(), Some(&format)).unwrap();
+    let complete = open_project(&db, &registry, &game, Some(&format)).unwrap();
     assert_eq!(complete.total_strings, 3);
     assert_eq!(complete.removed, 1);
     assert!(db.get_entry(&saved[1].id).unwrap().is_none());
