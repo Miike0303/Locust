@@ -484,7 +484,8 @@ impl<'a> Graph<'a> {
 /// Static literals in those fields: 786 Text, 108 labels, 268 textbuttons,
 /// 263 tooltips; TL old-strings prove 6/1/2/7 occurrences translatable.
 /// SLBlock/SLScreen/SLFor.children and If/SLIf.entries[*][1] are structure only.
-/// No PyCode/Python, Define/Default, Image/ATL, UserStatement raw source,
+/// Translation-call literals in PyCode (python, `$`, define, default) come
+/// last. No other code, Image/ATL, UserStatement raw source,
 /// conditions, actions, filenames, styles, or locators are walked. Say.who is
 /// an expression: none of the 17 quoted names occurred in TL old-strings.
 /// Translate nodes weren't in this sample; their old/block fields follow the
@@ -500,6 +501,9 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
     let mut out = Vec::new();
     let mut selected = HashSet::new();
     let mut selected_expressions = HashSet::new();
+    // Code sources have their own set: a source shared with a screen
+    // expression must not take that row out of its rank.
+    let mut selected_code = HashSet::new();
     let mut output_bytes = 0usize;
     let mut work = 0usize;
     while let Some((id, depth)) = pending.pop() {
@@ -535,7 +539,7 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                     if let Some(s) = graph.text(value) {
                         if selected.insert(value) {
                             charge_output(&mut output_bytes, s.len())?;
-                            out.push((false, value, s.to_owned()));
+                            out.push((0, value, s.to_owned()));
                         }
                     }
                     Ok(())
@@ -574,6 +578,19 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                         | "TranslateEarlyBlock",
                     ) => children.extend(field("block")),
                     ("renpy.ast", "Screen") => children.extend(field("screen")),
+                    ("renpy.ast", "Python" | "EarlyPython" | "Define" | "Default") => {
+                        if let Some(code) = field("code") {
+                            let mut found = Vec::new();
+                            collect_code(
+                                &graph,
+                                code,
+                                &mut found,
+                                &mut selected_code,
+                                &mut output_bytes,
+                            )?;
+                            out.extend(found.into_iter().map(|(id, text)| (2, id, text)));
+                        }
+                    }
                     ("renpy.ast", "If") | ("renpy.sl2.slast", "SLIf" | "SLShowIf") => {
                         if let Some(entries) = field("entries") {
                             charge_walk(&mut work, graph.seq(entries).len())?;
@@ -649,20 +666,21 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
     }
     // Node IDs follow pickle occurrence order, including memo-shared strings.
     // Sort before deduplication by the caller; never trim or re-escape what.
-    // Rows found only since Ren'Py 8.4 support come last (see
-    // collect_screen_text).
-    out.sort_by_key(|&(late, id, _)| (late, id));
+    // Rows earlier versions did not find come last, by the version that
+    // added them: Ren'Py 8.4 screen text (see collect_screen_text), then
+    // translation calls in python code.
+    out.sort_by_key(|&(rank, id, _)| (rank, id));
     Ok(out.into_iter().map(|(_, _, s)| s).collect())
 }
 
 /// Screen text of one expression. Row IDs are positions in the output, and
 /// earlier versions did not read Ren'Py 8.4 expressions (renpy.astsupport),
-/// so their rows are marked to come after every other row: the IDs of rows
+/// so their rows are ranked after the rows those versions found: the IDs of rows
 /// saved in existing projects stay put.
 fn collect_screen_text(
     graph: &Graph<'_>,
     id: Id,
-    out: &mut Vec<(bool, Id, String)>,
+    out: &mut Vec<(u8, Id, String)>,
     seen: &mut HashSet<Id>,
     bytes: &mut usize,
 ) -> Result<(), Error> {
@@ -670,7 +688,11 @@ fn collect_screen_text(
         if graph.class_is(*class, "renpy.astsupport", "PyExpr"));
     let mut found = Vec::new();
     collect_expression(graph, id, &mut found, seen, bytes)?;
-    out.extend(found.into_iter().map(|(id, text)| (late, id, text)));
+    out.extend(
+        found
+            .into_iter()
+            .map(|(id, text)| (u8::from(late), id, text)),
+    );
     Ok(())
 }
 
@@ -698,6 +720,46 @@ fn collect_expression(
     seen: &mut HashSet<Id>,
     bytes: &mut usize,
 ) -> Result<(), Error> {
+    collect_source(graph, id, out, seen, bytes, false)
+}
+
+/// Translation-call literals of a python block, `$` line, define or default
+/// (PyCode state: `(1, source, location, mode, py)`). A bare string in code
+/// is not shown, and `#` starts a comment, as in Ren'Py's own scanner.
+fn collect_code(
+    graph: &Graph<'_>,
+    code: Id,
+    out: &mut Vec<(Id, String)>,
+    seen: &mut HashSet<Id>,
+    bytes: &mut usize,
+) -> Result<(), Error> {
+    let Value::Object {
+        class,
+        state: Some(state),
+        ..
+    } = &graph.values[code]
+    else {
+        return Ok(());
+    };
+    if !(graph.class_is(*class, "renpy.ast", "PyCode")
+        || graph.class_is(*class, "renpy.astsupport", "PyCode"))
+    {
+        return Ok(());
+    }
+    match graph.seq(*state).get(1) {
+        Some(&source) => collect_source(graph, source, out, seen, bytes, true),
+        None => Ok(()),
+    }
+}
+
+fn collect_source(
+    graph: &Graph<'_>,
+    id: Id,
+    out: &mut Vec<(Id, String)>,
+    seen: &mut HashSet<Id>,
+    bytes: &mut usize,
+    code: bool,
+) -> Result<(), Error> {
     let Some((source_id, expr)) = graph.expression(id) else {
         return Ok(());
     };
@@ -708,7 +770,7 @@ fn collect_expression(
     }
     charge_output(bytes, expr.len())?;
     let expr = expr.trim();
-    if let Some((text, end)) = literal(expr, 0) {
+    if let Some((text, end)) = literal(expr, 0).filter(|_| !code) {
         if expr[end..].trim().is_empty() {
             if text.is_empty() {
                 return Ok(());
@@ -733,6 +795,10 @@ fn collect_expression(
             }
             Span::Unclosed => break,
             Span::NotLiteral => {}
+        }
+        if code && bytes[at] == b'#' {
+            at = expr[at..].find('\n').map_or(bytes.len(), |n| at + n);
+            continue;
         }
         let tail = &expr[at..];
         let prefix = [
@@ -1376,6 +1442,150 @@ pub(crate) mod tests {
                 "Second".to_owned(),
                 "Shared".to_owned()
             ])
+        );
+    }
+
+    #[test]
+    fn translation_calls_in_python_code_are_read_after_every_other_row() {
+        // Ren'Py's `translate` command puts _() and __() literals of python
+        // blocks, `$` lines, define and default into the string table (checked
+        // with Ren'Py 8: it skips the commented one). PyCode pickles its state
+        // as (1, source, location, mode, py). Earlier versions read no code,
+        // so these rows come after every other row and saved IDs stay put.
+        fn text(s: &str) -> Vec<u8> {
+            let mut p = vec![b'X'];
+            p.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            p.extend_from_slice(s.as_bytes());
+            p
+        }
+        fn say(what: &str) -> Vec<u8> {
+            let mut p = b"crenpy.ast\nSay\n)\x81}(".to_vec();
+            p.extend(text("what"));
+            p.extend(text(what));
+            p.extend_from_slice(b"ub");
+            p
+        }
+        fn code(node: &str, source: &[u8]) -> Vec<u8> {
+            let mut p = format!("crenpy.ast\n{node}\n").into_bytes();
+            p.extend_from_slice(b")\x81}(");
+            p.extend(text("code"));
+            p.extend_from_slice(b"crenpy.ast\nPyCode\n)\x81(K\x01");
+            p.extend_from_slice(source);
+            p.extend(text("game/script.rpy"));
+            p.extend(text("exec"));
+            p.extend_from_slice(b"tbub");
+            p
+        }
+        let mut p = vec![0x80, 2, b']', b'('];
+        p.extend(say("First"));
+        p.extend(code(
+            "Python",
+            &text(concat!(
+                "months = [_(\"March\"), _('April')]\n",
+                "# _(\"Commented\")\n",
+                "hint = __(\"Immediate hint\")\n",
+                "page = _(\"Page {}\").format(2)\n",
+                "\"A bare string\"\n",
+                "label = \"_('Quoted')\" # _(\"Also commented\")\n",
+                "url = \"#\" + _(\"After a hash in a string\")",
+            )),
+        ));
+        p.extend_from_slice(b"crenpy.sl2.slast\nSLDisplayable\n)\x81}(");
+        p.extend(text("name"));
+        p.extend(text("textbutton"));
+        p.extend(text("positional"));
+        p.extend_from_slice(b"](crenpy.astsupport\nPyExpr\n(");
+        p.extend(text("_('Button')"));
+        p.extend_from_slice(b"tReub");
+        p.extend(say("Second"));
+        // Ren'Py 8.4 sources are PyExpr objects.
+        let mut source = b"crenpy.astsupport\nPyExpr\n(".to_vec();
+        source.extend(text("_(\"A bio line.\")"));
+        source.extend_from_slice(b"tR");
+        p.extend(code("Default", &source));
+        p.extend(code(
+            "Define",
+            &text("{\"win\": [_(\"You are the winner!\"), \"gui/icon.png\"]}"),
+        ));
+        p.extend_from_slice(b"e.");
+        assert_eq!(
+            visible_text(&p),
+            Ok([
+                "First",
+                "Second",
+                "Button",
+                "March",
+                "April",
+                "Immediate hint",
+                "Page {}",
+                "After a hash in a string",
+                "A bio line.",
+                "You are the winner!",
+            ]
+            .map(str::to_owned)
+            .to_vec())
+        );
+    }
+
+    #[test]
+    fn code_sources_of_every_ren_py_shape_are_read_and_never_move_screen_rows() {
+        fn text(s: &str) -> Vec<u8> {
+            let mut p = vec![b'X'];
+            p.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            p.extend_from_slice(s.as_bytes());
+            p
+        }
+        fn code(node: &str, pycode_module: &str, source: &[u8]) -> Vec<u8> {
+            let mut p = format!("crenpy.ast\n{node}\n").into_bytes();
+            p.extend_from_slice(b")\x81}(");
+            p.extend(text("code"));
+            p.extend_from_slice(format!("c{pycode_module}\nPyCode\n").as_bytes());
+            p.extend_from_slice(b")\x81(K\x01");
+            p.extend_from_slice(source);
+            p.extend(text("game/script.rpy"));
+            p.extend(text("exec"));
+            p.extend_from_slice(b"tbub");
+            p
+        }
+        // EarlyPython, a PyCode from renpy.astsupport, a pre-8.4 PyExpr
+        // source, and a comment holding a quote.
+        let mut p = vec![0x80, 2, b']', b'('];
+        p.extend(code("EarlyPython", "renpy.ast", &text("x = _('Early')")));
+        p.extend(code(
+            "Python",
+            "renpy.astsupport",
+            &text("# don't _(\"Hidden\")\ny = _('Late')"),
+        ));
+        let mut source = b"crenpy.ast\nPyExpr\n(".to_vec();
+        source.extend(text("z = __('Old expr')"));
+        source.extend_from_slice(b"tR");
+        p.extend(code("Python", "renpy.ast", &source));
+        p.extend_from_slice(b"e.");
+        assert_eq!(
+            visible_text(&p),
+            Ok(["Early", "Late", "Old expr"].map(str::to_owned).to_vec())
+        );
+
+        // One memo-shared source is python code (walked first) and a screen
+        // expression: the screen row keeps the place it had before code was
+        // read, and the code row still comes last.
+        let mut p = vec![0x80, 2, b']', b'('];
+        let mut shared = text("_('Shared')");
+        shared.extend_from_slice(b"q\x05");
+        p.extend(code("Python", "renpy.ast", &shared));
+        p.extend_from_slice(b"crenpy.ast\nSay\n)\x81}(");
+        p.extend(text("what"));
+        p.extend(text("Second"));
+        p.extend_from_slice(b"ub");
+        p.extend_from_slice(b"crenpy.sl2.slast\nSLDisplayable\n)\x81}(");
+        p.extend(text("name"));
+        p.extend(text("textbutton"));
+        p.extend(text("positional"));
+        p.extend_from_slice(b"](crenpy.ast\nPyExpr\n(h\x05tReub");
+        p.extend_from_slice(b"e.");
+        assert_eq!(
+            visible_text(&p),
+            Ok(["Shared", "Second", "Shared"].map(str::to_owned).to_vec())
         );
     }
 
