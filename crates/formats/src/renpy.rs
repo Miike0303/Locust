@@ -2089,6 +2089,24 @@ fn extracted_literal_on_line<'a>(line: &'a str, expected: &str) -> Option<&'a st
         .or_else(|| matches_expected(extract_say_statement(trimmed).map(|(_, text)| text)))
 }
 
+/// A script-row translation as a say-statement literal. Ren'Py's script lexer
+/// reads `\n` as a line break but `\t` and `\r` as the letters `t` and `r`,
+/// and shows a raw newline as a space. So a typed newline becomes `\n`, a
+/// tab stays as typed and a CR is dropped (the lexer skipped it). Quotes and
+/// backslashes are handled as in [`escape_renpy_literal`], so a final or
+/// escaped backslash cannot end the literal early.
+fn escape_say_translation(s: &str) -> String {
+    let text: String = s
+        .replace("\r\n", "\n")
+        .chars()
+        .filter(|&c| c != '\r')
+        .collect();
+    text.split('\t')
+        .map(|part| escape_renpy_literal(part, false))
+        .collect::<Vec<_>>()
+        .join("\t")
+}
+
 /// Translations use the same raw escape spelling as extracted source literals.
 /// Preserve escape pairs; only encode controls and protect the actual delimiter.
 fn escape_renpy_literal(s: &str, triple_quoted: bool) -> String {
@@ -3665,7 +3683,7 @@ impl FormatPlugin for RenPyPlugin {
                 let line_num = renpy_add_line_number(entry);
 
                 // Reconstruct the translated "character text" or just "text" line.
-                let safe_trans = escape_inner_quotes(translation);
+                let safe_trans = escape_say_translation(translation);
                 let trans_line = match &entry.context {
                     Some(ch) => format!("{} \"{}\"", ch, safe_trans),
                     None => format!("\"{}\"", safe_trans),
@@ -3704,12 +3722,12 @@ impl FormatPlugin for RenPyPlugin {
                 let translation = entry.translation.as_ref().unwrap();
                 // Rows from .rpy files keep their script escapes; compiled
                 // rows hold decoded text and need Ren'Py's full quoting.
-                let quote = if entry.tags.iter().any(|tag| tag == "rpyc") {
-                    renpy_quote_unicode
+                let compiled = entry.tags.iter().any(|tag| tag == "rpyc");
+                let escaped_source = if compiled {
+                    renpy_quote_unicode(&entry.source)
                 } else {
-                    escape_inner_quotes
+                    escape_inner_quotes(&entry.source)
                 };
-                let escaped_source = quote(&entry.source);
                 // Ren'Py keys the table on the string it reads back from this
                 // line, and a second identical `old` stops the game at load.
                 // A .rpy row and a compiled row can write the same line.
@@ -3717,7 +3735,11 @@ impl FormatPlugin for RenPyPlugin {
                     strings_skipped += 1;
                     continue;
                 }
-                let escaped_translation = quote(translation);
+                let escaped_translation = if compiled {
+                    renpy_quote_unicode(translation)
+                } else {
+                    escape_renpy_literal(translation, false)
+                };
                 lines.push(format!("    old \"{}\"", escaped_source));
                 lines.push(format!("    new \"{}\"", escaped_translation));
                 lines.push(String::new());
@@ -6491,6 +6513,46 @@ label start:
                 "Narration.",
                 "Hello."
             ]
+        );
+    }
+
+    #[test]
+    fn add_mode_encodes_typed_newlines_in_script_row_translations() {
+        // The editor inserts a real newline on Enter, and imports may bring
+        // CRLF. Script rows keep their escapes, so translations are written
+        // as script text, and a final or escaped backslash can no longer end
+        // the literal early. Checked against Ren'Py 8:
+        // - say lines are read by the script lexer: `\n` is a line break but
+        //   `\t`/`\r` become the letters t/r, and a raw newline shows as a
+        //   space. So a newline becomes `\n`, a tab stays raw, a CR is dropped;
+        // - `translate strings` lines are read by Python eval, which cannot
+        //   parse a raw newline (the game does not start): every control
+        //   character becomes an escape.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        fs::write(
+            &script,
+            "label start:\n    e \"Hello there.\"\n    $ x = _(\"The end\")\n",
+        )
+        .unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        assert_eq!(entries.len(), 2);
+        entries[0].translation = Some("Hola\r\nqué tal.\tYa".into());
+        entries[1].translation = Some(format!("{}\nfin\t.", r#"Fin \\"aquí\"#));
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let blocks = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let say = format!("    e \"Hola{}qué tal.\tYa\"", r"\n");
+        assert!(blocks.lines().any(|l| l == say), "{blocks}");
+        let table = fs::read_to_string(game.join("tl/es/locust_strings.rpy")).unwrap();
+        assert!(
+            table
+                .lines()
+                .any(|l| l == r#"    new "Fin \\\"aquí\\\nfin\t.""#),
+            "{table}"
         );
     }
 
