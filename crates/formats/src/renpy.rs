@@ -526,7 +526,9 @@ impl RenPyPlugin {
             let mut local_matched = 0usize;
 
             // A monologue statement is rewritten whole, in as many lines.
-            let lines: Vec<&str> = content.lines().collect();
+            let (bom, body) = split_bom(&content);
+            new_lines.push(bom.to_string());
+            let lines: Vec<&str> = body.lines().collect();
             let mut monologue_lines: HashMap<usize, String> = HashMap::new();
             for (line_num, source) in &current_monologues {
                 let Some((expected, translation)) =
@@ -548,7 +550,7 @@ impl RenPyPlugin {
 
             // Keep each original terminator (including CRLF and trailing blank
             // lines); literal replacement leaves the rest of the slice intact.
-            for (line_idx, line) in content.split_inclusive('\n').enumerate() {
+            for (line_idx, line) in body.split_inclusive('\n').enumerate() {
                 let line_num = line_idx + 1;
                 if let Some(body) = monologue_lines.remove(&line_num) {
                     let terminator = &line[line.trim_end_matches(['\r', '\n']).len()..];
@@ -897,7 +899,8 @@ impl RenPyPlugin {
 
         // A monologue's statement spans lines; it is rewritten whole, in as
         // many lines as it had.
-        let lines: Vec<&str> = content.lines().collect();
+        let (bom, body) = split_bom(&content);
+        let lines: Vec<&str> = body.lines().collect();
         let mut monologue_lines: HashMap<usize, String> = HashMap::new();
         for (&line_num, entry) in &line_translations {
             if !current_monologues.contains(&(line_num, entry.source.clone())) {
@@ -914,11 +917,11 @@ impl RenPyPlugin {
             written += 1;
         }
 
-        let mut new_lines = Vec::new();
+        let mut new_lines = vec![bom.to_string()];
         let mut modified = !monologue_lines.is_empty();
         // Retain per-line terminators rather than normalizing the script
         // or dropping its final newline when a selected literal changes.
-        for (line_idx, line) in content.split_inclusive('\n').enumerate() {
+        for (line_idx, line) in body.split_inclusive('\n').enumerate() {
             let line_num = line_idx + 1;
             if let Some(body) = monologue_lines.remove(&line_num) {
                 let terminator = &line[line.trim_end_matches(['\r', '\n']).len()..];
@@ -956,6 +959,9 @@ impl RenPyPlugin {
     }
 
     fn extract_content(file_path: &Path, content: &str) -> Vec<StringEntry> {
+        // Ren'Py ignores a leading UTF-8 byte order mark; left in place it
+        // would hide a statement on line 1 (often the file's first label).
+        let (_, content) = split_bom(content);
         let filename = file_path
             .file_name()
             .unwrap_or_default()
@@ -1298,6 +1304,16 @@ impl RenPyPlugin {
         }
 
         entries
+    }
+}
+
+/// A script's leading UTF-8 byte order mark and the text after it. Ren'Py
+/// ignores the mark; readers that pair lines with extracted rows work on the
+/// text, and writers put the mark back unchanged.
+fn split_bom(content: &str) -> (&str, &str) {
+    match content.strip_prefix('\u{feff}') {
+        Some(body) => (&content[..content.len() - body.len()], body),
+        None => ("", content),
     }
 }
 
@@ -4173,8 +4189,8 @@ impl FormatPlugin for RenPyPlugin {
             }
             let old_rows = Self::extract_content(current_path, &original);
             let new_rows = Self::extract_content(current_path, &current);
-            let old_lines: Vec<_> = original.lines().collect();
-            let new_lines: Vec<_> = current.lines().collect();
+            let old_lines: Vec<_> = split_bom(&original).1.lines().collect();
+            let new_lines: Vec<_> = split_bom(&current).1.lines().collect();
             if old_lines.len() != new_lines.len() {
                 continue;
             }
@@ -7780,6 +7796,57 @@ label start:
                 "named_menu_b8aab0a8",
             ],
             "{tl}"
+        );
+    }
+
+    #[test]
+    fn byte_order_mark_does_not_hide_the_first_label() {
+        // Ren'Py reads a script that starts with a UTF-8 byte order mark as
+        // if it were not there, so `label start:` on line 1 names the blocks.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        let content = "\u{feff}label start:\n    e \"Hello.\"\n    return\n";
+        fs::write(&script, content).unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(dir.path()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].metadata.get("label").and_then(|v| v.as_str()),
+            Some("start")
+        );
+        entries[0].translation = Some("Hola.".into());
+        plugin.inject_add(dir.path(), "es", &entries).unwrap();
+        let block = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        // md5("e \"Hello.\"\r\n")[:8], as Ren'Py names the block.
+        assert!(block.contains("translate es start_4e73b00f:"), "{block}");
+
+        assert_eq!(
+            plugin.inject(dir.path(), &entries).unwrap().strings_written,
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            "\u{feff}label start:\n    e \"Hola.\"\n    return\n"
+        );
+
+        // A literal on line 1 itself is written, and the mark is kept.
+        let other = game.join("other.rpy");
+        fs::write(
+            &other,
+            "\u{feff}define gui.about = \"About text\"\nlabel other:\n    return\n",
+        )
+        .unwrap();
+        let mut rows = RenPyPlugin::extract_file(&other).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "other.rpy#1");
+        rows[0].translation = Some("Acerca de".into());
+        let report = plugin.inject(dir.path(), &rows).unwrap();
+        assert_eq!(report.strings_written, 1);
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            "\u{feff}define gui.about = \"Acerca de\"\nlabel other:\n    return\n"
         );
     }
 
