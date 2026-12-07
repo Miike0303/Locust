@@ -728,22 +728,23 @@ mod tests {
 
     #[cfg(feature = "wasm-plugins")]
     #[test]
-    #[ignore = "requires wasm32-wasi target: rustup target add wasm32-wasi"]
+    #[ignore = "needs the example plugin built first: cd docs/plugin-example && cargo build --target wasm32-unknown-unknown --release"]
     fn test_load_example_wasm_plugin() {
-        // This test requires building the example plugin first
+        // wasm32-unknown-unknown, not a WASI target: the loader links no WASI
+        // imports, so a wasm32-wasip1 build fails to instantiate.
         let plugin_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("docs")
             .join("plugin-example")
             .join("target")
-            .join("wasm32-wasi")
+            .join("wasm32-unknown-unknown")
             .join("release")
             .join("locust_example_plugin.wasm");
 
         if !plugin_path.exists() {
             panic!(
-                "Example plugin not built. Run: cd docs/plugin-example && cargo build --target wasm32-wasi --release"
+                "Example plugin not built. Run: rustup target add wasm32-unknown-unknown, then cd docs/plugin-example && cargo build --target wasm32-unknown-unknown --release"
             );
         }
 

@@ -1,4 +1,6 @@
-//! Example Locust WASM plugin that extracts lines from .txt files.
+//! Example Locust WASM plugin that would extract lines from .txt files. The
+//! loader gives modules no file access yet, so `locust_extract` returns an
+//! empty list; see `plugin.md`.
 
 use serde::{Deserialize, Serialize};
 use std::alloc::{alloc, dealloc, Layout};

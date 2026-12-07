@@ -1057,9 +1057,12 @@ fn parse_import_tmx(content: &str, project: &ImportLanguagePair) -> Result<Parse
                 // Slice-backed Reader events and their attributes borrow
                 // the original tag. Replace only language value bytes;
                 // reserializing tags could repair malformed XML separators.
-                let tag_start = reader.buffer_position() as usize
-                    - element.as_ref().len()
-                    - if empty { 2 } else { 1 };
+                // An explicit `&[u8]`: `element.as_ref()` stops compiling as
+                // soon as a dependency adds another `AsRef` impl for `[u8]`
+                // (the `wasm-plugins` feature does).
+                let raw_tag: &[u8] = &element;
+                let tag_start =
+                    reader.buffer_position() as usize - raw_tag.len() - if empty { 2 } else { 1 };
                 let mut found = false;
                 for attr in element.attributes() {
                     let attr = attr.map_err(|e| invalid(e.to_string()))?;
@@ -1072,8 +1075,8 @@ fn parse_import_tmx(content: &str, project: &ImportLanguagePair) -> Result<Parse
                         .map_err(|e| invalid(e.to_string()))?
                         .into_owned();
                     found = true;
-                    let start = tag_start + attr.value.as_ptr() as usize
-                        - element.as_ref().as_ptr() as usize;
+                    let start =
+                        tag_start + attr.value.as_ptr() as usize - raw_tag.as_ptr() as usize;
                     let range = start..start + attr.value.len();
                     if key == b"srclang" {
                         sources.push(lang.clone());
