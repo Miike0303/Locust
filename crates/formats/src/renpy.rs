@@ -1452,11 +1452,10 @@ fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
             let words: Vec<&str> = before_quote.split_whitespace().collect();
             if !words.is_empty() {
                 let character = words[0];
-                // Character must be a valid identifier and not a keyword
-                if character
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    && !is_renpy_keyword(character)
+                // Character must be a name (`e`) or an attribute (`mc.c`)
+                // and not start with a keyword.
+                if say_who_len(character) == character.len()
+                    && !character.split('.').next().is_some_and(is_renpy_keyword)
                 {
                     // All words between character and quote must be identifiers/numbers (expression tags)
                     let valid_middle = words[1..]
@@ -1476,6 +1475,28 @@ fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
     }
 
     None
+}
+
+/// Length of the speaker at the start of `line`: a name, or a name with
+/// attributes (`mc.c`), the forms of Ren'Py's speaker expression found in
+/// games. Zero when there is none.
+fn say_who_len(line: &str) -> usize {
+    let part = |rest: &str| {
+        rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len())
+    };
+    let mut end = part(line);
+    if end == 0 {
+        return 0;
+    }
+    while let Some(rest) = line[end..].strip_prefix('.') {
+        let len = part(rest);
+        if len == 0 || rest.starts_with(|c: char| c.is_ascii_digit()) {
+            break;
+        }
+        end += 1 + len;
+    }
+    end
 }
 
 /// Follow Ren'Py's two label states. The translation ID prefix is the last
@@ -1616,9 +1637,7 @@ fn renpy_say_code(line: &str, menu_caption: bool) -> Option<SayCode<'_>> {
             _ => (String::new(), line),
         }
     } else {
-        let who_end = line
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(line.len());
+        let who_end = say_who_len(line);
         if who_end == 0 {
             return None;
         }
@@ -7192,6 +7211,92 @@ label start:
     }
 
     #[test]
+    fn dotted_speakers_are_say_statements() {
+        // Ren'Py's speaker is an expression: Sovereign speaks through
+        // `mc.c "..."`. Expected IDs are what Ren'Py 8.1's own `translate`
+        // command wrote for the same lines.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        let source = [
+            "label start:",
+            "    mc.c \"Shit, what am I doing daydreaming?\"",
+            "    em.c happy \"Going out so soon?\"",
+            "    menu:",
+            "        mc.c \"Pick one.\"",
+            "        \"A\":",
+            "            pass",
+            // Dotted shapes that are not a speaker.
+            "    obj.method(\"Not a line.\")",
+            "    a.b = \"Not a line.\"",
+            "    a.b=\"Not a line.\"",
+            "    mc. \"Not a line.\"",
+            "    x.5 \"Not a line.\"",
+            "    show.x \"Not a line.\"",
+            "    return",
+            "",
+        ]
+        .join("\n");
+        fs::write(&script, &source).unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        let dialogue: Vec<(&str, Option<&str>)> = entries
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "dialogue"))
+            .map(|entry| (entry.source.as_str(), entry.context.as_deref()))
+            .collect();
+        assert_eq!(
+            dialogue,
+            [
+                ("Shit, what am I doing daydreaming?", Some("mc.c")),
+                ("Going out so soon?", Some("em.c")),
+                ("Pick one.", Some("mc.c")),
+            ]
+        );
+        assert!(
+            entries.iter().all(|entry| entry.source != "Not a line."),
+            "{entries:#?}"
+        );
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let ids: Vec<&str> = tl
+            .lines()
+            .filter_map(|l| l.strip_prefix("translate es "))
+            .map(|l| l.trim_end_matches(':'))
+            .collect();
+        assert_eq!(
+            ids,
+            ["start_0f2f4223", "start_9c0af52c", "start_df0a6036"],
+            "{tl}"
+        );
+        assert!(tl.contains("    em.c happy \"T\""), "{tl}");
+
+        // Replace rewrites only the text of a dotted speaker's line.
+        let replace = tempfile::tempdir().unwrap();
+        fs::create_dir(replace.path().join("game")).unwrap();
+        let script = replace.path().join("game/script.rpy");
+        fs::write(&script, &source).unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(replace.path()).unwrap();
+        for entry in &mut entries {
+            if entry.source == "Going out so soon?" {
+                entry.translation = Some("¿Ya te vas?".into());
+            }
+        }
+        plugin.inject(replace.path(), &entries).unwrap();
+        let replaced = fs::read_to_string(&script).unwrap();
+        assert_eq!(
+            replaced,
+            source.replace("\"Going out so soon?\"", "\"¿Ya te vas?\"")
+        );
+    }
+
+    #[test]
     fn characters_named_like_screen_properties_still_speak() {
         // Ren'Py reads `tag "..."` in a label as a say statement: only its
         // statement keywords are reserved. The Pilgrimage's protagonist is
@@ -8722,7 +8827,8 @@ label start:
                 if who.is_some_and(|who| {
                     // Python/action comments may also contain quoted literals;
                     // only narration or a character token is a say statement.
-                    !who.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                    !(who.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+                        || say_who_len(who) == who.len())
                         || (is_renpy_keyword(who) && who != "centered")
                         || who == "voice"
                 }) {
