@@ -1939,14 +1939,17 @@ fn preserve_blank_line_layout(
 
 /// List markers (`・`, `■`, ...) that open a line of the source block, after
 /// its leading blanks and any name tag. Providers flatten such lists into one
-/// paragraph; these markers say where the game's own items began.
+/// paragraph; these markers say where the game's own items began. A run of
+/// markers is not one: `・・・` is an ellipsis and `○○` a blanked-out number.
 fn source_line_markers(source_lines: &[&str]) -> Vec<char> {
     const MARKERS: &str = "・■□●○◆◇★☆※▶▷•";
     let mut found = Vec::new();
     for line in source_lines {
         let (_, body) = split_name_tag(line);
-        if let Some(first) = body.trim_start().chars().next() {
-            if MARKERS.contains(first) && !found.contains(&first) {
+        let mut chars = body.trim_start().chars();
+        if let Some(first) = chars.next() {
+            let single = !chars.next().is_some_and(|c| MARKERS.contains(c));
+            if single && MARKERS.contains(first) && !found.contains(&first) {
                 found.push(first);
             }
         }
@@ -1954,16 +1957,23 @@ fn source_line_markers(source_lines: &[&str]) -> Vec<char> {
     found
 }
 
-/// Split before each marker occurrence (never at the start), trimming the
-/// pieces, so each list item wraps on its own lines.
+/// Split before each lone marker (never at the start), trimming the pieces,
+/// so each list item wraps on its own lines. A marker next to another marker
+/// is part of a run, such as an ellipsis, and never starts an item.
 fn split_before_markers<'a>(text: &'a str, markers: &[char]) -> Vec<&'a str> {
     if markers.is_empty() {
         return vec![text];
     }
+    let in_run = |c: Option<char>| c.is_some_and(|c| markers.contains(&c));
     let mut items = Vec::new();
     let mut start = 0;
-    for (i, c) in text.char_indices() {
-        if i > start && markers.contains(&c) {
+    let mut previous = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, c)| c);
+        let lone = !in_run(previous) && !in_run(next);
+        previous = Some(c);
+        if i > start && lone && markers.contains(&c) {
             let item = text[start..i].trim();
             if !item.is_empty() {
                 items.push(item);
@@ -4341,6 +4351,35 @@ mod tests {
             &["こんにちは", "元気？"],
             "Hola ・ amigo ■ ¿qué tal?",
             &["Hola ・ amigo ■ ¿qué tal?"],
+        );
+    }
+
+    #[test]
+    fn marker_runs_are_ellipses_not_list_items() {
+        // Real game (Roseliam): `・・・・・・・` is an ellipsis. Treating each dot
+        // as a list item turned one line into seven, one dot per line.
+        assert_message_layout_roundtrip(
+            "Map001.json",
+            401,
+            &["\\n<主人公>・・・・・・・Hm?, Am I... seeing things,,,,?"],
+            "\\n<主人公>・・・・・・・¿Hm?, ¿estoy... viendo cosas,,,,?",
+            &["\\n<主人公>・・・・・・・¿Hm?, ¿estoy... viendo cosas,,,,?"],
+        );
+        // `○○` stands for a number the game leaves blank, not two items.
+        assert_message_layout_roundtrip(
+            "Map001.json",
+            401,
+            &["○○ days later, the upper-class district"],
+            "○○ días después, el barrio alto",
+            &["○○ días después, el barrio alto"],
+        );
+        // A single marker still opens an item, beside an ellipsis.
+        assert_message_layout_roundtrip(
+            "Map001.json",
+            401,
+            &["・Option one", "・Option two・・・"],
+            "・Opción uno ・Opción dos・・・",
+            &["・Opción uno", "・Opción dos・・・"],
         );
     }
 
