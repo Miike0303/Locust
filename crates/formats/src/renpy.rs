@@ -929,6 +929,9 @@ impl RenPyPlugin {
         // Track multi-line define blocks (dicts, lists, parenthesized values).
         // These contain internal identifiers/config values, not translatable text.
         let mut define_bracket_depth: i32 = 0;
+        // A string literal left open by an earlier line: Ren'Py strings may
+        // span lines, and the lines inside one belong to that statement.
+        let mut open_literal: Option<(u8, bool)> = None;
         let mut define_triple_quote = None;
         // Lines that cannot be say statements: the continuation of a
         // multi-line `default` (data such as `"key": {`) and the bodies of
@@ -951,13 +954,16 @@ impl RenPyPlugin {
             let indent = line.len() - line.trim_start().len();
             // A say line among a menu's choices is its caption (nointeract).
             let mut menu_caption = false;
+            let continued = open_literal.is_some();
+            carry_open_literal(line, &mut open_literal);
 
             // Track labels the way Ren'Py names translation blocks after them:
             // a hidden label keeps the previous one, and a local `.sub` is
             // `<last global label>_sub`.
             // A code line closes every deeper block, with its global label: a
             // sibling block starts again from its parent's.
-            if define_bracket_depth == 0
+            if !continued
+                && define_bracket_depth == 0
                 && define_triple_quote.is_none()
                 && !trimmed.is_empty()
                 && !trimmed.starts_with('#')
@@ -969,7 +975,7 @@ impl RenPyPlugin {
                     global_labels.pop();
                 }
             }
-            if let Some((name, hidden)) = renpy_label_statement(trimmed) {
+            if let Some((name, hidden)) = renpy_label_statement(trimmed).filter(|_| !continued) {
                 track_label(name, hidden, indent, &mut global_labels, &mut current_label);
             }
 
@@ -1024,7 +1030,7 @@ impl RenPyPlugin {
             let dict_key = in_default_data
                 && extract_quoted_string(trimmed)
                     .is_some_and(|(_, end)| trimmed[end..].trim_start().starts_with(':'));
-            let say_allowed = !dict_key && no_say_block.is_none();
+            let say_allowed = !dict_key && no_say_block.is_none() && !continued;
             // A trailing ` # comment` may follow the header's colon.
             let header = trimmed
                 .split_once(" #")
@@ -1040,7 +1046,7 @@ impl RenPyPlugin {
             }
 
             // Python strings must not be mistaken for choices or nested menus.
-            if !in_python {
+            if !in_python && !continued {
                 while menus.last().is_some_and(|(header, _)| indent <= *header) {
                     menus.pop();
                 }
@@ -1058,7 +1064,7 @@ impl RenPyPlugin {
                         // Bare captions are translated via strings blocks in
                         // the corpus, so retain their existing menu tag.
                         let text = extract_menu_choice(trimmed).or_else(|| {
-                            let (text, end) = extract_quoted_string(trimmed)?;
+                            let (text, end) = extract_say_literal(trimmed)?;
                             let after = trimmed[end..].trim();
                             (!text.is_empty() && (after.is_empty() || after.starts_with('#')))
                                 .then_some(text)
@@ -1238,6 +1244,39 @@ fn define_bracket_delta(line: &str, triple_quote: &mut Option<u8>) -> i32 {
     delta
 }
 
+/// Carry a string literal left open at the end of `line` to the next line, as
+/// Ren'Py's lexer joins a string that spans lines. Its strings are quoted
+/// with `"`, `'` or a backtick; `open` is the literal's delimiter and whether
+/// it is tripled. `#` outside a string ends the scan.
+fn carry_open_literal(line: &str, open: &mut Option<(u8, bool)>) {
+    let bytes = line.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if let Some((delimiter, triple)) = *open {
+            if bytes[pos] == b'\\' {
+                pos += 2;
+            } else if bytes[pos] == delimiter
+                && (!triple || bytes[pos..].starts_with(&[delimiter; 3]))
+            {
+                pos += if triple { 3 } else { 1 };
+                *open = None;
+            } else {
+                pos += 1;
+            }
+            continue;
+        }
+        match bytes[pos] {
+            b'#' => break,
+            delimiter @ (b'\'' | b'"' | b'`') => {
+                let triple = bytes[pos..].starts_with(&[delimiter; 3]);
+                *open = Some((delimiter, triple));
+                pos += if triple { 3 } else { 1 };
+            }
+            _ => pos += 1,
+        }
+    }
+}
+
 /// Recognize complete Python headers, including init priorities and named stores.
 /// Plain `init:` blocks still contain Ren'Py statements and are not Python blocks.
 fn is_python_block_header(line: &str) -> bool {
@@ -1309,12 +1348,47 @@ fn extract_quoted_string(s: &str) -> Option<(&str, usize)> {
     None
 }
 
+/// A say statement's text literal: Ren'Py's lexer reads `'...'` as well as
+/// `"..."`. Returns the text as written and its end, like
+/// [`extract_quoted_string`].
+fn extract_say_literal(s: &str) -> Option<(&str, usize)> {
+    let s = s.trim();
+    let quote = s.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let inner = &s[1..];
+    let mut escaped = false;
+    for (i, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some((&inner[..i], 1 + i + 1));
+        }
+    }
+    None
+}
+
 /// Screen words that are not Ren'Py statements and never take a string (a
 /// screen's `tag` takes a name), so `word "text"` can only be a say
 /// statement by a character of that name.
 const SCREEN_PROPERTY_WORDS: &[&str] = &["tag"];
 
 fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
+    let (speaker, text) = extract_say_parts(line)?;
+    let start = text.as_ptr() as usize - line.as_ptr() as usize;
+    if line[..start].ends_with('\'')
+        && renpy_say_code(line, false).is_none_or(|code| code.what != text)
+    {
+        return None;
+    }
+    Some((speaker, text))
+}
+
+fn extract_say_parts(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
     let trimmed = line.trim();
 
     // Skip non-say lines
@@ -1410,21 +1484,21 @@ fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
     }
 
     // Narrator: just "text"
-    if trimmed.starts_with('"') {
-        let (text, end) = extract_quoted_string(trimmed)?;
+    if trimmed.starts_with(['"', '\'']) {
+        let (text, end) = extract_say_literal(trimmed)?;
         // `"Name" "text"` or `"Name" attribute "text"`: the first string is
         // the speaker. It is kept as written, with its attributes single-spaced,
         // because that is Ren'Py's statement code and with it the translation
         // block ID: `"Name" attribute "text"`. A triple-quoted line is narration.
         let after = trimmed[end..].trim_start();
-        if !text.is_empty() && !trimmed.starts_with("\"\"\"") {
-            if let Some(quote_pos) = after.find('"') {
+        if !text.is_empty() && trimmed.starts_with('"') && !trimmed.starts_with("\"\"\"") {
+            if let Some(quote_pos) = after.find(['"', '\'']) {
                 let attributes = &after[..quote_pos];
                 let attributes_only = attributes
                     .split_whitespace()
                     .all(|w| w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
                 if attributes_only {
-                    if let Some((what, _)) = extract_quoted_string(&after[quote_pos..]) {
+                    if let Some((what, _)) = extract_say_literal(&after[quote_pos..]) {
                         if !what.is_empty() && !is_file_reference(what) {
                             let speaker = std::iter::once(&trimmed[..end])
                                 .chain(attributes.split_whitespace())
@@ -1445,7 +1519,7 @@ fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
     // Character say: `identifier "text"`, `identifier expression "text"`,
     // `identifier expression_num "text"`, or `identifier"text"` (no space)
     // Find the first quote to locate where dialogue text begins
-    if let Some(quote_pos) = trimmed.find('"') {
+    if let Some(quote_pos) = trimmed.find(['"', '\'']) {
         if quote_pos > 0 {
             let before_quote = trimmed[..quote_pos].trim_end();
             // Split the part before the quote into words
@@ -1463,7 +1537,7 @@ fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
                         .all(|w| w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
                     if valid_middle {
                         let rest = &trimmed[quote_pos..];
-                        if let Some((text, _)) = extract_quoted_string(rest) {
+                        if let Some((text, _)) = extract_say_literal(rest) {
                             if !text.is_empty() && !is_file_reference(text) {
                                 return Some((Some(Cow::Borrowed(character)), text));
                             }
@@ -1622,14 +1696,16 @@ struct SayCode<'a> {
 /// the caller keeps the code it can build from the speaker alone.
 fn renpy_say_code(line: &str, menu_caption: bool) -> Option<SayCode<'_>> {
     let line = line.trim();
-    if line.starts_with("\"\"\"") {
+    if line.starts_with("\"\"\"") || line.starts_with("\'\'\'") {
         return None;
     }
     // Ren'Py tries `"text" clauses` first and falls back to `who attrs "text"`.
-    let (prefix, rest) = if line.starts_with('"') {
+    let (prefix, rest) = if line.starts_with('\'') {
+        (String::new(), line)
+    } else if line.starts_with('"') {
         let (_, end) = extract_quoted_string(line)?;
         match say_attributes(&line[end..]) {
-            Some((attributes, rest)) if rest.starts_with('"') => {
+            Some((attributes, rest)) if rest.starts_with(['"', '\'']) => {
                 let mut prefix = vec![&line[..end]];
                 prefix.extend(attributes);
                 (prefix.join(" "), rest)
@@ -1646,7 +1722,7 @@ fn renpy_say_code(line: &str, menu_caption: bool) -> Option<SayCode<'_>> {
         prefix.extend(attributes);
         (prefix.join(" "), rest)
     };
-    let (what, end) = extract_quoted_string(rest)?;
+    let (what, end) = extract_say_literal(rest)?;
     let mut rest = &rest[end..];
     let (mut nointeract, mut id, mut arguments, mut with) = (menu_caption, None, None, None);
     loop {
@@ -1712,7 +1788,7 @@ fn say_attributes(mut rest: &str) -> Option<(Vec<&str>, &str)> {
     let mut attributes = Vec::new();
     loop {
         rest = rest.trim_start();
-        if rest.is_empty() || rest.starts_with('"') {
+        if rest.is_empty() || rest.starts_with(['"', '\'']) {
             if attributes.last() == Some(&"@") {
                 attributes.pop();
             }
@@ -2590,11 +2666,27 @@ fn replace_extracted_literal(line: &str, source: &str, translation: &str) -> Opt
     let end = start.checked_add(literal.len())?;
     let mut replaced = line.to_string();
     let triple_quoted = line[..start].ends_with("\"\"\"");
-    replaced.replace_range(
-        start..end,
-        &escape_renpy_literal(translation, triple_quoted),
-    );
+    let mut escaped = escape_renpy_literal(translation, triple_quoted);
+    if line[..start].ends_with('\'') {
+        escaped = escape_single_quotes(&escaped);
+    }
+    replaced.replace_range(start..end, &escaped);
     Some(replaced)
+}
+
+/// Escape each `'` that would end a single-quoted literal; an already
+/// escaped one stays as it is.
+fn escape_single_quotes(escaped: &str) -> String {
+    let mut out = String::with_capacity(escaped.len() + 4);
+    let mut backslashes = 0;
+    for ch in escaped.chars() {
+        if ch == '\'' && backslashes % 2 == 0 {
+            out.push('\\');
+        }
+        backslashes = if ch == '\\' { backslashes + 1 } else { 0 };
+        out.push(ch);
+    }
+    out
 }
 
 /// Check if a gui.xxx variable is non-translatable (colors, sizes, fonts, layout values).
@@ -7207,6 +7299,139 @@ label start:
                 "named_menu_b8aab0a8",
             ],
             "{tl}"
+        );
+    }
+
+    #[test]
+    fn single_quoted_say_lines_are_dialogue() {
+        // Ren'Py's say text may use single quotes: Sovereign writes
+        // `"chatear" 'Anonymous155 Donated $20. "..."'`. Expected IDs are
+        // what Ren'Py 8.1's own `translate` command wrote for the same lines.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        let source = [
+            "define e = Character(\"E\")",
+            "label start:",
+            "    e 'Shut up, my so called \"boss\" told me to.'",
+            "    \"chatear\" 'Anonymous155 Donated $20. \"Will this really be a 18+ stream?\"'",
+            "    'Single narration.'",
+            "    e 'It\\'s fine.'",
+            "    e happy 'Tab\\tand newline\\n here.'",
+            "    menu:",
+            "        'Single choice':",
+            "            pass",
+            // Lines inside a string that spans lines are not statements.
+            "    e \"\"\"Triple line one",
+            "    I looked at him and said 'no'",
+            "    and left.\"\"\"",
+            "    e \"Plain string over",
+            "    two lines, he said 'no'\"",
+            // Single-quoted shapes that are not whole say statements.
+            "    'no' if flag",
+            "    'no',",
+            "    e 'no' 'no'",
+            "    '''no'''",
+            // A backtick string's apostrophe opens nothing.
+            "    e `It's a backtick string.`",
+            // A bare single-quoted caption is a menu string, like a
+            // double-quoted one.
+            "    menu:",
+            "        'What now?'",
+            "        \"Go\":",
+            "            pass",
+            "    return",
+            "",
+        ]
+        .join("\n");
+        fs::write(&script, &source).unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        assert!(
+            entries.iter().all(|entry| entry.source != "no"),
+            "{entries:#?}"
+        );
+        let menu: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "menu"))
+            .map(|entry| entry.source.as_str())
+            .collect();
+        assert_eq!(menu, ["What now?", "Go"]);
+        let dialogue: Vec<(&str, Option<&str>)> = entries
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "dialogue"))
+            .map(|entry| (entry.source.as_str(), entry.context.as_deref()))
+            .collect();
+        assert_eq!(
+            dialogue,
+            [
+                ("Shut up, my so called \"boss\" told me to.", Some("e")),
+                (
+                    "Anonymous155 Donated $20. \"Will this really be a 18+ stream?\"",
+                    Some("\"chatear\""),
+                ),
+                ("Single narration.", None),
+                ("It\\'s fine.", Some("e")),
+                ("Tab\\tand newline\\n here.", Some("e")),
+            ]
+        );
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let ids: Vec<&str> = tl
+            .lines()
+            .filter_map(|l| l.strip_prefix("translate es "))
+            .map(|l| l.trim_end_matches(':'))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "start_4b730eb3",
+                "start_fde78d28",
+                "start_6e894b90",
+                "start_29fc1fcb",
+                "start_dd3471b8",
+            ],
+            "{tl}"
+        );
+
+        // Replace keeps the single quotes and escapes a quote that would end
+        // the literal.
+        let replace = tempfile::tempdir().unwrap();
+        fs::create_dir(replace.path().join("game")).unwrap();
+        let script = replace.path().join("game/script.rpy");
+        fs::write(&script, &source).unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(replace.path()).unwrap();
+        for entry in &mut entries {
+            if entry.source == "It\\'s fine." {
+                entry.translation = Some("Está bien, 'claro' \\'sí\\'.".into());
+            }
+            if entry.source == "Shut up, my so called \"boss\" told me to." {
+                entry.translation = Some("Calla, mi \"jefe\".".into());
+            }
+            if entry.source.starts_with("Anonymous155") {
+                entry.translation = Some("Anónimo donó 20 $. \"¿Será real?\"".into());
+            }
+        }
+        plugin.inject(replace.path(), &entries).unwrap();
+        let replaced = fs::read_to_string(&script).unwrap();
+        assert_eq!(
+            replaced,
+            source
+                .replace("'It\\'s fine.'", "'Está bien, \\'claro\\' \\'sí\\'.'")
+                .replace(
+                    "'Shut up, my so called \"boss\" told me to.'",
+                    "'Calla, mi \\\"jefe\\\".'"
+                )
+                .replace(
+                    "'Anonymous155 Donated $20. \"Will this really be a 18+ stream?\"'",
+                    "'Anónimo donó 20 $. \\\"¿Será real?\\\"'"
+                )
         );
     }
 
