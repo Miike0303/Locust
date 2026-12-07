@@ -1,4 +1,5 @@
 use locust_core::backup::RevisionOriginal;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as IoRead, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -1243,7 +1244,7 @@ fn extract_quoted_string(s: &str) -> Option<(&str, usize)> {
     None
 }
 
-fn extract_say_statement(line: &str) -> Option<(Option<&str>, &str)> {
+fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
     let trimmed = line.trim();
 
     // Skip non-say lines
@@ -1334,7 +1335,31 @@ fn extract_say_statement(line: &str) -> Option<(Option<&str>, &str)> {
 
     // Narrator: just "text"
     if trimmed.starts_with('"') {
-        let (text, _) = extract_quoted_string(trimmed)?;
+        let (text, end) = extract_quoted_string(trimmed)?;
+        // `"Name" "text"` or `"Name" attribute "text"`: the first string is
+        // the speaker. It is kept as written, with its attributes single-spaced,
+        // because that is Ren'Py's statement code and with it the translation
+        // block ID: `"Name" attribute "text"`. A triple-quoted line is narration.
+        let after = trimmed[end..].trim_start();
+        if !text.is_empty() && !trimmed.starts_with("\"\"\"") {
+            if let Some(quote_pos) = after.find('"') {
+                let attributes = &after[..quote_pos];
+                let attributes_only = attributes
+                    .split_whitespace()
+                    .all(|w| w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+                if attributes_only {
+                    if let Some((what, _)) = extract_quoted_string(&after[quote_pos..]) {
+                        if !what.is_empty() && !is_file_reference(what) {
+                            let speaker = std::iter::once(&trimmed[..end])
+                                .chain(attributes.split_whitespace())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            return Some((Some(Cow::Owned(speaker)), what));
+                        }
+                    }
+                }
+            }
+        }
         if !text.is_empty() && !is_file_reference(text) {
             return Some((None, text));
         }
@@ -1365,7 +1390,7 @@ fn extract_say_statement(line: &str) -> Option<(Option<&str>, &str)> {
                         let rest = &trimmed[quote_pos..];
                         if let Some((text, _)) = extract_quoted_string(rest) {
                             if !text.is_empty() && !is_file_reference(text) {
-                                return Some((Some(character), text));
+                                return Some((Some(Cow::Borrowed(character)), text));
                             }
                         }
                     }
@@ -6332,6 +6357,87 @@ label path_dialogue:
             .find(|e| e.source == "This is the narrator speaking.");
         assert!(narrator.is_some());
         assert!(narrator.unwrap().context.is_none());
+    }
+
+    #[test]
+    fn string_speaker_lines_extract_the_dialogue() {
+        // `"Name" "text"`: a string speaker, as games without Character
+        // definitions write it. The dialogue is the second string.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        fs::write(
+            &script,
+            r#"label start:
+    "Ana" "Are they still talking?"
+    "Ana" happy "Again."
+    "Ana"  happy  sad "Spaced."
+    """Triple."""
+    "Only narration." with dissolve
+"#,
+        )
+        .unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.source.as_str(), e.context.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("script.rpy#2", "Are they still talking?", Some("\"Ana\"")),
+                ("script.rpy#3", "Again.", Some("\"Ana\" happy")),
+                ("script.rpy#4", "Spaced.", Some("\"Ana\" happy sad")),
+                ("script.rpy#6", "Only narration.", None),
+            ]
+        );
+        // Direct injection rewrites the dialogue, never the speaker.
+        assert_eq!(
+            replace_extracted_literal(
+                r#"    "Ana" "Are they still talking?""#,
+                "Are they still talking?",
+                "Siguen hablando?"
+            )
+            .as_deref(),
+            Some(r#"    "Ana" "Siguen hablando?""#)
+        );
+        // Translation blocks use Ren'Py's statement code, speaker and
+        // attributes included: these are the IDs Ren'Py's own `translate`
+        // command gives these lines.
+        entries.truncate(3);
+        for entry in &mut entries {
+            entry.translation = Some(format!("ES {}", entry.source));
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let blocks = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        for (id, code, translated) in [
+            (
+                "e4cb8b8b",
+                r#""Ana" "Are they still talking?""#,
+                r#""Ana" "ES Are they still talking?""#,
+            ),
+            (
+                "0c86175e",
+                r#""Ana" happy "Again.""#,
+                r#""Ana" happy "ES Again.""#,
+            ),
+            (
+                "56f8be6f",
+                r#""Ana" happy sad "Spaced.""#,
+                r#""Ana" happy sad "ES Spaced.""#,
+            ),
+        ] {
+            assert!(
+                blocks.contains(&format!("translate es start_{id}:")),
+                "{blocks}"
+            );
+            assert_eq!(expected_say_hash(code), id);
+            assert!(blocks.contains(&format!("    # {code}\n")), "{blocks}");
+            assert!(blocks.contains(&format!("    {translated}\n")), "{blocks}");
+        }
     }
 
     #[test]
