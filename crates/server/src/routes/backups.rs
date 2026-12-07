@@ -224,7 +224,8 @@ mod tests {
             .iter()
             .any(|entry| entry.path == std::path::Path::new("save.dat")
                 && entry.reason.contains("no recorded")));
-        let (url, server) = start_test_server(state.clone()).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state.clone())).await;
         let response = client()
             .post(format!(
                 "{url}/api/backups/{}/restore?dry_run=true",
@@ -250,7 +251,7 @@ mod tests {
                 .unwrap(),
             status_before
         );
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -266,7 +267,8 @@ mod tests {
             );
             let backup = state.backup_manager.create_backup(&game).unwrap();
             std::fs::write(game.join("story.txt"), b"modified").unwrap();
-            let (url, server) = start_test_server(state).await;
+            let (url, server) =
+                crate::test_server::start_test_server(crate::create_router(state)).await;
             let response = client()
                 .post(format!("{url}/api/backups/{}/restore{suffix}", backup.id))
                 .send()
@@ -276,7 +278,7 @@ mod tests {
             let report: locust_core::backup::RestorePreview = response.json().await.unwrap();
             assert_eq!(report.replaced, vec![std::path::PathBuf::from("story.txt")]);
             assert_eq!(std::fs::read(game.join("story.txt")).unwrap(), b"original");
-            server.abort();
+            server.shutdown().await;
         }
     }
 
@@ -292,7 +294,8 @@ mod tests {
         );
         let backup = state.backup_manager.create_backup(&game).unwrap();
         std::fs::write(game.join("story.txt"), b"modified").unwrap();
-        let (url, server) = start_test_server(state).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state)).await;
         let endpoint = format!("{url}/api/backups/{}/restore", backup.id);
         let preview = client()
             .post(format!("{endpoint}?dry_run=true"))
@@ -312,7 +315,7 @@ mod tests {
             .unwrap()
             .contains("invalid restore destination"));
         assert_eq!(game_hashes(&game), before);
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -332,7 +335,8 @@ mod tests {
                 .join(".backup-references.sqlite3"),
         )
         .unwrap();
-        let (url, server) = start_test_server(state).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state)).await;
         for suffix in ["", "?confirm_unverified=false"] {
             let response = client()
                 .delete(format!("{url}/api/backups/{}{suffix}", backup.id))
@@ -357,7 +361,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(!backup.path.exists());
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -378,7 +382,8 @@ mod tests {
             b"invalid index",
         )
         .unwrap();
-        let (url, server) = start_test_server(state).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state)).await;
         for confirm in [false, true] {
             let response = client()
                 .delete(format!("{url}/api/backups/{}", backup.id))
@@ -396,7 +401,7 @@ mod tests {
             );
         }
         assert!(!backup.path.exists());
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -432,7 +437,8 @@ mod tests {
             b"invalid index",
         )
         .unwrap();
-        let (url, server) = start_test_server(state).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state)).await;
         let response = client()
             .delete(format!(
                 "{url}/api/backups/{}?confirm_unverified=true",
@@ -448,7 +454,7 @@ mod tests {
             .unwrap()
             .contains("referenced by 1 project(s)"));
         assert!(backup.path.exists());
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -491,7 +497,8 @@ mod tests {
                     ..Default::default()
                 });
             }
-            let (url, server) = start_test_server(state).await;
+            let (url, server) =
+                crate::test_server::start_test_server(crate::create_router(state)).await;
             let response = client()
                 .delete(format!(
                     "{url}/api/backups/{}?confirm_unverified=true",
@@ -504,7 +511,7 @@ mod tests {
             let body = response.text().await.unwrap();
             assert!(body.contains("referenced by 1 project(s)"), "{body}");
             assert!(entry.path.exists());
-            server.abort();
+            server.shutdown().await;
         }
         std::fs::remove_file(temp.path().join("a.db")).unwrap();
         let mut state = create_test_state_with_db(&temp.path().join("b.db"));

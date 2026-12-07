@@ -967,7 +967,8 @@ mod tests {
             .save_memory("project", "Hello", "Hola", "en-es")
             .await
             .unwrap();
-        let (url, handle) = start_test_server(state).await;
+        let (url, handle) =
+            crate::test_server::start_test_server(crate::create_router(state)).await;
         let response = client()
             .get(format!("{url}/api/memory/stats"))
             .send()
@@ -985,7 +986,7 @@ mod tests {
         let memory: serde_json::Value = response.json().await.unwrap();
         assert_eq!(memory["total"], 1);
         assert_eq!(memory["entries"][0]["translation"], "Hola");
-        handle.abort();
+        handle.shutdown().await;
         stats
     }
 
@@ -1217,13 +1218,14 @@ mod tests {
     async fn active_jobs_route_reports_running_jobs() {
         let state = create_test_state();
         park_job_with_patch_key(&state, "t-live", JobKind::Translate, None, None);
-        let (url, server) = start_test_server(state).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state)).await;
         let response = reqwest::get(format!("{url}/api/jobs/active"))
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let json: serde_json::Value = response.json().await.unwrap();
-        server.abort();
+        server.shutdown().await;
         assert_eq!(
             json,
             serde_json::json!({ "translation": "t-live", "patches": [] })
@@ -1233,7 +1235,8 @@ mod tests {
     #[tokio::test]
     async fn catalog_imports_accept_bodies_above_the_default_limit_up_to_their_own() {
         let state = create_test_state();
-        let (url, server) = start_test_server(state).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state)).await;
         let client = reqwest::Client::new();
         let post = |path: &str, bytes: usize| {
             let body = serde_json::json!({
@@ -1276,7 +1279,7 @@ mod tests {
             .send()
             .await;
         assert!(too_large(config), "/api/config");
-        server.abort();
+        server.shutdown().await;
     }
 
     #[test]

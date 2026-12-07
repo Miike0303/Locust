@@ -17,6 +17,18 @@ pub(crate) async fn setup_with_state() -> (String, tokio::task::JoinHandle<()>, 
     (url, handle, s)
 }
 
+/// Closes the state's project database when dropped, even if a running test
+/// server still holds the state. Declare it after the `TempDir` that holds the
+/// database: locals drop in reverse order, and on Windows a folder cannot be
+/// deleted while a file inside it is open.
+pub(crate) struct CloseDbOnDrop(pub Arc<AppState>);
+
+impl Drop for CloseDbOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.db.reopen(Path::new(":memory:"));
+    }
+}
+
 pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::new()
 }

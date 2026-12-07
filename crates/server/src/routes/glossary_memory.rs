@@ -1131,7 +1131,8 @@ mod tests {
                 .unwrap()
                 .database_path = Some(b.clone());
         }
-        let (url, server) = crate::start_test_server(state).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state)).await;
         for delete in [false, true] {
             let response = glossary_mutation(&url, delete, Some(&a)).await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1142,7 +1143,7 @@ mod tests {
             assert_eq!(glossary_snapshot(&a), before_a);
             assert_eq!(glossary_snapshot(&b), before_b);
         }
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -1151,7 +1152,8 @@ mod tests {
         let a = state.db.path();
         let before_a = glossary_snapshot(&a);
         let before_b = glossary_snapshot(&b);
-        let (url, server) = crate::start_test_server(state.clone()).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state.clone())).await;
         // Cover both the live A connection and the connection/publication gap of an open.
         let opening = try_project_operation(&state).unwrap();
         for swapped in [false, true] {
@@ -1169,7 +1171,7 @@ mod tests {
             }
         }
         drop(opening);
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -1177,7 +1179,8 @@ mod tests {
         let (_dir, state, b) = glossary_project_pair().await;
         let a = state.db.path();
         let before_b = glossary_snapshot(&b);
-        let (url, server) = crate::start_test_server(state.clone()).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state.clone())).await;
         for expected in [Some(a.as_path()), None] {
             assert_eq!(
                 glossary_mutation(&url, false, expected).await.status(),
@@ -1196,7 +1199,7 @@ mod tests {
             assert_eq!(glossary_snapshot(&b), before_b);
             assert!(try_project_operation(&state).is_ok());
         }
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -1206,7 +1209,8 @@ mod tests {
         let before_a = glossary_snapshot(&a);
         let before_b = glossary_snapshot(&b);
         state.db.reopen(&b).unwrap();
-        let (url, server) = crate::start_test_server(state).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state)).await;
         for expected in [a.as_path(), b.as_path()] {
             for delete in [false, true] {
                 let response = glossary_mutation(&url, delete, Some(expected)).await;
@@ -1219,7 +1223,7 @@ mod tests {
                 assert_eq!(glossary_snapshot(&b), before_b);
             }
         }
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]

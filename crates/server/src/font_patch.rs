@@ -177,7 +177,7 @@ fn core_error(error: locust_core::error::LocustError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{create_test_state, start_test_server, ProjectInfo};
+    use crate::{create_test_state, ProjectInfo};
     use locust_core::models::{StringEntry, StringStatus};
     use locust_core::patch::{
         apply, rollback, verify, ApplyOptions, RollbackOptions, VerificationOutcome,
@@ -186,10 +186,12 @@ mod tests {
     const FONT: &[u8] = include_bytes!("../../cli/tests/fixtures/synthetic-ascii.ttf");
 
     struct Fixture {
-        temp: tempfile::TempDir,
         game: PathBuf,
         source: PathBuf,
         state: Arc<AppState>,
+        // Last: fields drop in declaration order, and on Windows the folder
+        // cannot be deleted while a database inside it is still open.
+        temp: tempfile::TempDir,
     }
 
     impl Fixture {
@@ -277,7 +279,8 @@ mod tests {
                 .unwrap()
                 .database_path = Some(b.clone());
         }
-        let (base, server) = start_test_server(f.state.clone()).await;
+        let (base, server) =
+            crate::test_server::start_test_server(crate::create_router(f.state.clone())).await;
         // Reject if either the published project or live connection disagrees.
         for (published, expected) in [(&b, &a), (&a, &a), (&a, &b)] {
             f.state
@@ -298,13 +301,14 @@ mod tests {
             assert_eq!(std::fs::read(f.game.join("fonts/body.ttf")).unwrap(), FONT);
             assert!(try_project_operation(&f.state).is_ok());
         }
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
     async fn http_font_patch_matching_project_identity_and_memory_fallback_work() {
         let f = Fixture::new(Some("Hello test")).await;
-        let (base, server) = start_test_server(f.state.clone()).await;
+        let (base, server) =
+            crate::test_server::start_test_server(crate::create_router(f.state.clone())).await;
         let mut request = f.request("memory.zip");
         request["expected_database"] = serde_json::json!(":memory:");
         assert_eq!(post(&base, &request).await.status(), StatusCode::OK);
@@ -338,7 +342,7 @@ mod tests {
             VerificationOutcome::Clean
         );
         assert!(try_project_operation(&f.state).is_ok());
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -351,7 +355,8 @@ mod tests {
             serde_json::json!({"version": 1, "translated_source_sha256": "a".repeat(64), "current_source_sha256": current_source_sha256}),
         );
         f.state.db.save_entries(&entries).unwrap();
-        let (base, server) = start_test_server(f.state.clone()).await;
+        let (base, server) =
+            crate::test_server::start_test_server(crate::create_router(f.state.clone())).await;
         let response = post(&base, &f.request("stale.zip")).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response.text().await.unwrap().contains("stale translation"));
@@ -366,7 +371,7 @@ mod tests {
             post(&base, &f.request("reviewed.zip")).await.status(),
             StatusCode::OK
         );
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -374,7 +379,8 @@ mod tests {
     {
         let f = Fixture::new(Some("Hello test")).await;
         let original_source = std::fs::read(&f.source).unwrap();
-        let (base, server) = start_test_server(f.state.clone()).await;
+        let (base, server) =
+            crate::test_server::start_test_server(crate::create_router(f.state.clone())).await;
         let response = post(&base, &f.request("font.zip")).await;
         assert_eq!(
             response.status(),
@@ -413,13 +419,14 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             0
         );
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
     async fn http_font_patch_rejects_output_collision_escape_empty_and_missing_coverage() {
         let f = Fixture::new(Some("Hello")).await;
-        let (base, server) = start_test_server(f.state.clone()).await;
+        let (base, server) =
+            crate::test_server::start_test_server(crate::create_router(f.state.clone())).await;
         let output = f.temp.path().join("existing.zip");
         std::fs::write(&output, b"do not overwrite").unwrap();
         assert_eq!(
@@ -472,13 +479,14 @@ mod tests {
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(std::fs::read(f.game.join("fonts/body.ttf")).unwrap(), FONT);
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
     async fn http_font_patch_rejects_absent_project_zero_text_and_active_translation() {
         let f = Fixture::new(None).await;
-        let (base, server) = start_test_server(f.state.clone()).await;
+        let (base, server) =
+            crate::test_server::start_test_server(crate::create_router(f.state.clone())).await;
         let response = post(&base, &f.request("empty.zip")).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response
@@ -516,13 +524,14 @@ mod tests {
             0
         );
         task.abort();
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
     async fn http_font_patch_holds_project_guard_across_await() {
         let f = Fixture::new(Some("Hello")).await;
-        let (base, server) = start_test_server(f.state.clone()).await;
+        let (base, server) =
+            crate::test_server::start_test_server(crate::create_router(f.state.clone())).await;
         let project_write = f.state.current_project.write().await;
         let url = base.clone();
         let request = f.request("guard.zip");
@@ -555,7 +564,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             0
         );
-        server.abort();
+        server.shutdown().await;
     }
 
     fn base_translation_patch(f: &Fixture, engine: &str, language: &str) -> PathBuf {
@@ -587,7 +596,8 @@ mod tests {
     #[tokio::test]
     async fn http_font_patch_combines_text_patch_and_rejects_mismatched_base() {
         let f = Fixture::new(Some("Hello")).await;
-        let (base, server) = start_test_server(f.state.clone()).await;
+        let (base, server) =
+            crate::test_server::start_test_server(crate::create_router(f.state.clone())).await;
         let translation = base_translation_patch(&f, "html", "es");
         let base_bytes = std::fs::read(&translation).unwrap();
         let mut request = f.request("combined.zip");
@@ -643,6 +653,6 @@ mod tests {
             assert!(response.text().await.unwrap().contains("engine/language"));
             assert!(!f.temp.path().join("mismatch.zip").exists());
         }
-        server.abort();
+        server.shutdown().await;
     }
 }

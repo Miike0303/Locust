@@ -927,6 +927,7 @@ mod tests {
     async fn memory_http_after_project_open_and_dialog_reads_including_pending_estimate() {
         let (url, _server, state) = setup_with_state().await;
         let root = tempfile::tempdir().unwrap();
+        let _close_db = CloseDbOnDrop(state.clone());
         let game = root.path().join("project");
         std::fs::create_dir_all(game.join("game")).unwrap();
         std::fs::write(

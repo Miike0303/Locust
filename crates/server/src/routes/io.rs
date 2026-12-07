@@ -1255,7 +1255,8 @@ mod tests {
                 .unwrap()
                 .database_path = Some(b);
         }
-        let (url, server) = crate::start_test_server(state.clone()).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state.clone())).await;
         for format in ["po", "xliff", "tmx"] {
             let response = project_export(&url, format, Some(&a)).await;
             assert_eq!(response.status(), StatusCode::CONFLICT, "{format}");
@@ -1266,7 +1267,7 @@ mod tests {
             );
             assert!(try_project_operation(&state).is_ok());
         }
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -1274,7 +1275,8 @@ mod tests {
         let (_dir, state, a, b) = export_project_pair().await;
         // The published project still says A while the live connection is B.
         state.db.reopen(&b).unwrap();
-        let (url, server) = crate::start_test_server(state).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state)).await;
         for expected in [&a, &b] {
             for format in ["po", "xliff", "tmx"] {
                 let response = project_export(&url, format, Some(expected)).await;
@@ -1289,13 +1291,14 @@ mod tests {
                 );
             }
         }
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
     async fn export_matching_identity_and_legacy_keep_exact_bytes() {
         let (_dir, state, a, b) = export_project_pair().await;
-        let (url, server) = crate::start_test_server(state.clone()).await;
+        let (url, server) =
+            crate::test_server::start_test_server(crate::create_router(state.clone())).await;
         for database in [&a, &b] {
             {
                 let _opening = try_project_operation(&state).unwrap();
@@ -1324,7 +1327,7 @@ mod tests {
                 }
             }
         }
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]

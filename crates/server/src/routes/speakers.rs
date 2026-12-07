@@ -136,6 +136,7 @@ mod tests {
         let client = client();
         let endpoint = format!("{url}/api/speakers");
         let dir = tempfile::tempdir().unwrap();
+        let _close_db = CloseDbOnDrop(state.clone());
         let game = dir.path().join("game");
         std::fs::create_dir_all(game.join("game")).unwrap();
         std::fs::write(game.join("game/script.rpy"), "label start:\n    alice \"Hello\"\n    alice \"Again\"\n    bob \"Hello\"\n    \"Narration\"\n").unwrap();

@@ -923,6 +923,9 @@ async fn pivot_imports_use_semantic_pair_after_reopen_and_ignore_physical_source
     assert_eq!(saved.translation.as_deref(), Some("Imported"));
     assert_eq!(saved.injection_source().unwrap(), "日本語");
     server.abort();
+    // The aborted server task can still hold the state; close the pivot
+    // database so the temporary folder can be deleted on Windows.
+    state.db.reopen(std::path::Path::new(":memory:")).unwrap();
 }
 
 // Exercise the server functions called by Tauri as well as their HTTP wrappers.
@@ -1298,6 +1301,9 @@ async fn w4_08_fresh_pivot_uses_config_before_first_run_despite_copied_metadata(
         "日本語"
     );
     server.abort();
+    // The aborted server task can still hold the state; close the pivot
+    // database so the temporary folder can be deleted on Windows.
+    state.db.reopen(std::path::Path::new(":memory:")).unwrap();
 }
 
 #[tokio::test]

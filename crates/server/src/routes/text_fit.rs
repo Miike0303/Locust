@@ -220,7 +220,8 @@ mod tests {
     #[tokio::test]
     async fn http_and_shared_reject_connection_swapped_before_project_publication() {
         let (_dir, state, project_b, entry) = project_pair().await;
-        let (base, server) = crate::start_test_server(state.clone()).await;
+        let (base, server) =
+            crate::test_server::start_test_server(crate::create_router(state.clone())).await;
         // Force the real open ordering: replace the live connection, then publish
         // ProjectInfo later. Both databases deliberately contain the same row ID.
         let _operation = try_project_operation(&state).unwrap();
@@ -243,7 +244,7 @@ mod tests {
         assert_eq!(response.text().await.unwrap(), error);
         *state.current_project.write().await = Some(project_b);
         assert!(estimate_text_fit(&state, request).await.is_ok());
-        server.abort();
+        server.shutdown().await;
     }
 
     #[tokio::test]
