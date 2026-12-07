@@ -262,8 +262,10 @@ impl RenPyPlugin {
 
     /// Apply translations mined from compiled scripts (.rpyc) by generating a
     /// runtime text-filter file in game/. Ren'Py's say_menu_text_filter hook
-    /// swaps each displayed line before variable substitution, so nothing in
-    /// the compiled scripts needs to change. Deleting the generated file
+    /// swaps each dialogue line and menu choice before variable substitution;
+    /// screen text never passes through that hook, so the file also wraps the
+    /// default language's string-table lookup, which screens consult. Nothing
+    /// in the compiled scripts needs to change. Deleting the generated file
     /// restores the original language.
     fn inject_rpyc_filter(path: &Path, entries: &[&StringEntry]) -> Result<InjectionReport> {
         let game_dir = if path.is_dir() {
@@ -358,7 +360,27 @@ impl RenPyPlugin {
              \x20       if locust_previous_filter is not None:\n\
              \x20           text = locust_previous_filter(text)\n\
              \x20       return locust_translations.get(text, text)\n\
-             \x20   config.say_menu_text_filter = locust_text_filter\n"
+             \x20   config.say_menu_text_filter = locust_text_filter\n\
+             \x20   # Screen text (text, textbutton, label, tooltips) never reaches\n\
+             \x20   # say_menu_text_filter: Ren'Py looks it up in the default\n\
+             \x20   # language's string table. Wrap that lookup rather than add\n\
+             \x20   # entries, so a translation the game defines, at any init\n\
+             \x20   # priority, still wins and never collides with these pairs.\n\
+             \x20   # Text that already is one of these translations (a line the\n\
+             \x20   # filter above has translated) is not looked up a second time.\n\
+             \x20   # On an engine without this table, only screens stay untranslated.\n\
+             \x20   try:\n\
+             \x20       locust_string_table = renpy.game.script.translator.strings[None]\n\
+             \x20       locust_previous_translate = locust_string_table.translate\n\
+             \x20       locust_translated = set(locust_translations.values())\n\
+             \x20       def locust_translate_string(old):\n\
+             \x20           new = locust_previous_translate(old)\n\
+             \x20           if new == old and old not in locust_translated:\n\
+             \x20               return locust_translations.get(old, new)\n\
+             \x20           return new\n\
+             \x20       locust_string_table.translate = locust_translate_string\n\
+             \x20   except Exception:\n\
+             \x20       pass\n"
         );
         let filter_path = game_dir.join("zzz_locust_translate.rpy");
         std::fs::write(&filter_path, file)?;
@@ -5931,6 +5953,41 @@ mod tests {
         assert!(content.contains("locust_previous_filter = config.say_menu_text_filter"));
         assert!(content.contains("if locust_previous_filter is not None:"));
         assert!(content.contains("text = locust_previous_filter(text)"));
+    }
+
+    #[test]
+    fn test_inject_rpyc_filter_also_translates_screen_text() {
+        // Ren'Py applies say_menu_text_filter to dialogue and menu choices
+        // only. Screen text (text, textbutton, label, tooltips) is looked up
+        // in the default language's string table instead, so the same pairs
+        // must go there too; a translation the game already defines wins.
+        let dir_guard = tempfile::Builder::new()
+            .prefix("locust_rpycf_screen_")
+            .tempdir()
+            .unwrap();
+        let dir = dir_guard.path().to_path_buf();
+        fs::create_dir_all(dir.join("game")).unwrap();
+
+        let mut e = StringEntry::new("archive.rpa#screens.rpyc#s0", "Return", dir.join("x"));
+        e.tags = vec!["dialogue".to_string(), "rpyc".to_string()];
+        e.translation = Some("Volver".to_string());
+
+        let report = RenPyPlugin::new().inject(&dir, &[e]).unwrap();
+        assert_eq!(report.strings_written, 1);
+
+        let content =
+            fs::read_to_string(dir.join("game").join("zzz_locust_translate.rpy")).unwrap();
+        assert!(content.contains("renpy.game.script.translator.strings[None]\n"));
+        // The lookup is wrapped, not filled: the game's own answer comes first.
+        assert!(content.contains("new = locust_previous_translate(old)"));
+        assert!(content.contains("return locust_translations.get(old, new)"));
+        // Dialogue the say filter already translated is not translated again.
+        assert!(content.contains("if new == old and old not in locust_translated:"));
+        assert!(content.contains("locust_string_table.translate = locust_translate_string"));
+        assert!(!content.contains(".translations"));
+        let map_at = content.find("locust_translations = {").unwrap();
+        let wrap_at = content.find("locust_string_table.translate =").unwrap();
+        assert!(map_at < wrap_at);
     }
 
     #[test]
