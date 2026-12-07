@@ -4091,6 +4091,55 @@ mod tests {
     }
 
     #[test]
+    fn renpy_8_4_screen_text_keeps_saved_rpyc_ids() {
+        // Before Ren'Py 8.4 expressions were read, this script gave s0 Hello
+        // and s1 Bye. A screen text equal to a later line is deduplicated and
+        // the new one takes the next ID.
+        let button = |source: &str| {
+            let mut expr = ast_global("renpy.astsupport", "PyExpr");
+            expr.push(b'(');
+            expr.extend(ast_text(source));
+            expr.extend_from_slice(b"tR");
+            ast_object(
+                "renpy.sl2.slast",
+                "SLDisplayable",
+                vec![
+                    ("name", ast_text("textbutton")),
+                    ("positional", ast_seq(vec![expr], false)),
+                ],
+            )
+        };
+        let mut pickle = vec![0x80, 2];
+        pickle.extend(ast_seq(
+            vec![
+                ast_say("Hello"),
+                button("_('Bye')"),
+                button("_('Menu')"),
+                ast_say("Bye"),
+            ],
+            false,
+        ));
+        pickle.push(b'.');
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("script.rpyc");
+        fs::write(&file, wrap_pickle_as_rpyc(&pickle)).unwrap();
+        let mut warnings = Vec::new();
+        let rows: Vec<_> = RenPyPlugin::extract_rpyc(&file, &file, "script.rpyc", &mut warnings)
+            .into_iter()
+            .map(|e| (e.id, e.source))
+            .collect();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            rows,
+            [
+                ("script.rpyc#s0".to_owned(), "Hello".to_owned()),
+                ("script.rpyc#s1".to_owned(), "Bye".to_owned()),
+                ("script.rpyc#s2".to_owned(), "Menu".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
     fn loose_rpyc_detects_compiled_only_game() {
         let root = tempfile::tempdir().unwrap();
         let game = root.path().join("game");

@@ -429,8 +429,10 @@ impl<'a> Graph<'a> {
             .map(|s| (id, s))
             .or_else(|| match &self.values[id] {
                 Value::Object { class, args, .. }
+                    // Ren'Py 8.4 moved PyExpr to renpy.astsupport.
                     if self.class_is(*class, "renpy.ast", "PyExpr")
-                        || self.class_is(*class, "renpy.ast", "PyExprCache") =>
+                        || self.class_is(*class, "renpy.ast", "PyExprCache")
+                        || self.class_is(*class, "renpy.astsupport", "PyExpr") =>
                 {
                     self.seq(*args)
                         .first()
@@ -533,7 +535,7 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                     if let Some(s) = graph.text(value) {
                         if selected.insert(value) {
                             charge_output(&mut output_bytes, s.len())?;
-                            out.push((value, s.to_owned()));
+                            out.push((false, value, s.to_owned()));
                         }
                     }
                     Ok(())
@@ -597,7 +599,7 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                                 if let Some(&v) =
                                     field("positional").and_then(|p| graph.seq(p).first())
                                 {
-                                    collect_expression(
+                                    collect_screen_text(
                                         &graph,
                                         v,
                                         &mut out,
@@ -615,7 +617,7 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                                             .text(pair[0])
                                             .is_some_and(|k| matches!(k, "text" | "tooltip"))
                                     {
-                                        collect_expression(
+                                        collect_screen_text(
                                             &graph,
                                             pair[1],
                                             &mut out,
@@ -647,8 +649,29 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
     }
     // Node IDs follow pickle occurrence order, including memo-shared strings.
     // Sort before deduplication by the caller; never trim or re-escape what.
-    out.sort_by_key(|(id, _)| *id);
-    Ok(out.into_iter().map(|(_, s)| s).collect())
+    // Rows found only since Ren'Py 8.4 support come last (see
+    // collect_screen_text).
+    out.sort_by_key(|&(late, id, _)| (late, id));
+    Ok(out.into_iter().map(|(_, _, s)| s).collect())
+}
+
+/// Screen text of one expression. Row IDs are positions in the output, and
+/// earlier versions did not read Ren'Py 8.4 expressions (renpy.astsupport),
+/// so their rows are marked to come after every other row: the IDs of rows
+/// saved in existing projects stay put.
+fn collect_screen_text(
+    graph: &Graph<'_>,
+    id: Id,
+    out: &mut Vec<(bool, Id, String)>,
+    seen: &mut HashSet<Id>,
+    bytes: &mut usize,
+) -> Result<(), Error> {
+    let late = matches!(&graph.values[id], Value::Object { class, .. }
+        if graph.class_is(*class, "renpy.astsupport", "PyExpr"));
+    let mut found = Vec::new();
+    collect_expression(graph, id, &mut found, seen, bytes)?;
+    out.extend(found.into_iter().map(|(id, text)| (late, id, text)));
+    Ok(())
 }
 
 /// Walk work: nodes visited plus fields and list entries scanned.
@@ -1271,6 +1294,89 @@ pub(crate) mod tests {
         }
         p.extend_from_slice(b"e.");
         assert_eq!(visible_text(&p), Err("field walk limit"));
+    }
+
+    #[test]
+    fn screen_text_from_renpy_8_4_expressions_is_read() {
+        // Ren'Py 8.4 moved PyExpr to renpy.astsupport and builds it with
+        // REDUCE over (source, filename, line, py, hash, column). Shape taken
+        // from a Ren'Py 8.5.2 screens.rpyc.
+        let mut p = vec![0x80, 2, b']'];
+        p.extend_from_slice(b"crenpy.sl2.slast\nSLDisplayable\n)\x81}(");
+        p.extend_from_slice(b"X\x04\x00\x00\x00nameX\x0a\x00\x00\x00textbutton");
+        p.extend_from_slice(b"X\x0a\x00\x00\x00positional](");
+        p.extend_from_slice(b"crenpy.astsupport\nPyExpr\n(X\x0c\x00\x00\x00_(\"History\")");
+        p.extend_from_slice(b"X\x10\x00\x00\x00game/screens.rpyK\xdeK\x03J\x01\x02\x03\x04K\x18tR");
+        p.extend_from_slice(b"eub");
+        p.extend_from_slice(b"a.");
+        assert_eq!(visible_text(&p), Ok(vec!["History".to_owned()]));
+    }
+
+    #[test]
+    fn renpy_8_4_screen_text_is_numbered_after_existing_rows() {
+        // Row IDs are positions. Earlier versions found no Ren'Py 8.4 screen
+        // text, so it comes after the rows they found and their IDs stay put.
+        // Older PyExpr screen text keeps its place in the script.
+        fn text(s: &str) -> Vec<u8> {
+            let mut p = vec![b'X'];
+            p.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            p.extend_from_slice(s.as_bytes());
+            p
+        }
+        fn say(what: &str) -> Vec<u8> {
+            let mut p = b"crenpy.ast\nSay\n)\x81}(".to_vec();
+            p.extend(text("what"));
+            p.extend(text(what));
+            p.extend_from_slice(b"ub");
+            p
+        }
+        fn button(module: &str, source: &str) -> Vec<u8> {
+            let mut p = b"crenpy.sl2.slast\nSLDisplayable\n)\x81}(".to_vec();
+            p.extend(text("name"));
+            p.extend(text("textbutton"));
+            p.extend(text("positional"));
+            p.extend_from_slice(format!("](c{module}\nPyExpr\n(").as_bytes());
+            p.extend(text(source));
+            p.extend_from_slice(b"tReub");
+            p
+        }
+        for (module, expected) in [
+            ("renpy.astsupport", ["First", "Second", "Button"]),
+            ("renpy.ast", ["First", "Button", "Second"]),
+        ] {
+            let mut p = vec![0x80, 2, b']', b'('];
+            p.extend(say("First"));
+            p.extend(button(module, "_('Button')"));
+            p.extend(say("Second"));
+            p.extend_from_slice(b"e.");
+            assert_eq!(
+                visible_text(&p),
+                Ok(expected.map(str::to_owned).to_vec()),
+                "{module}"
+            );
+        }
+        // One memo-shared string is both a Say line and the source of an 8.4
+        // expression: the Say row keeps its place, the new row still comes last.
+        let mut p = vec![0x80, 2, b']', b'('];
+        p.extend_from_slice(b"crenpy.ast\nSay\n)\x81}(");
+        p.extend(text("what"));
+        p.extend(text("_('Shared')"));
+        p.extend_from_slice(b"q\x05ub");
+        p.extend_from_slice(b"crenpy.sl2.slast\nSLDisplayable\n)\x81}(");
+        p.extend(text("name"));
+        p.extend(text("textbutton"));
+        p.extend(text("positional"));
+        p.extend_from_slice(b"](crenpy.astsupport\nPyExpr\n(h\x05tReub");
+        p.extend(say("Second"));
+        p.extend_from_slice(b"e.");
+        assert_eq!(
+            visible_text(&p),
+            Ok(vec![
+                "_('Shared')".to_owned(),
+                "Second".to_owned(),
+                "Shared".to_owned()
+            ])
+        );
     }
 
     #[test]
