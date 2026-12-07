@@ -1563,6 +1563,27 @@ fn is_renpy_keyword(word: &str) -> bool {
     )
 }
 
+/// Decoded text as a Ren'Py string literal, the way Ren'Py's own `translate`
+/// command writes it (`renpy.translation.quote_unicode`).
+fn renpy_quote_unicode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0b' => out.push_str("\\v"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Escape unescaped double quotes inside a translation string.
 /// Turns `"word"` into `\"word\"` but leaves already-escaped `\"` alone.
 fn escape_inner_quotes(s: &str) -> String {
@@ -3681,12 +3702,22 @@ impl FormatPlugin for RenPyPlugin {
                 std::collections::HashSet::new();
             for entry in &string_entries {
                 let translation = entry.translation.as_ref().unwrap();
-                if !seen_sources.insert(entry.source.clone()) {
+                // Rows from .rpy files keep their script escapes; compiled
+                // rows hold decoded text and need Ren'Py's full quoting.
+                let quote = if entry.tags.iter().any(|tag| tag == "rpyc") {
+                    renpy_quote_unicode
+                } else {
+                    escape_inner_quotes
+                };
+                let escaped_source = quote(&entry.source);
+                // Ren'Py keys the table on the string it reads back from this
+                // line, and a second identical `old` stops the game at load.
+                // A .rpy row and a compiled row can write the same line.
+                if !seen_sources.insert(escaped_source.clone()) {
                     strings_skipped += 1;
                     continue;
                 }
-                let escaped_source = escape_inner_quotes(&entry.source);
-                let escaped_translation = escape_inner_quotes(translation);
+                let escaped_translation = quote(translation);
                 lines.push(format!("    old \"{}\"", escaped_source));
                 lines.push(format!("    new \"{}\"", escaped_translation));
                 lines.push(String::new());
@@ -6461,6 +6492,59 @@ label start:
                 "Hello."
             ]
         );
+    }
+
+    #[test]
+    fn compiled_rows_are_quoted_for_the_string_table_like_renpy_does() {
+        // Compiled rows hold decoded text: a real newline must be written as
+        // `\n`. Ren'Py 8 cannot parse a raw newline in this string ("Could
+        // not parse string") and the game does not start. These lines are
+        // what Ren'Py's own `translate` command writes (quote_unicode), and a
+        // Ren'Py 8 run translates them. Rows from .rpy files keep their
+        // script escapes and are written as-is.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("game")).unwrap();
+        let mut compiled = StringEntry::new(
+            "script.rpyc#s0",
+            "Mouse Wheel Up\nClick \"Rollback\"\tSide\\",
+            dir.path().join("game/script.rpyc"),
+        );
+        compiled.tags = vec!["dialogue".into(), "rpyc".into()];
+        compiled.translation = Some("Rueda arriba\nClic \"Retroceder\"".into());
+        let mut source = StringEntry::new(
+            "screens.rpy#12",
+            r#"Te ves \"alegre\"\nhoy"#,
+            dir.path().join("game/screens.rpy"),
+        );
+        source.tags = vec!["ui_label".into()];
+        source.translation = Some(r#"You look \"cheerful\"\ntoday"#.into());
+        // The same text from a compiled script writes the same `old` line,
+        // which Ren'Py refuses twice: only the first row is written.
+        let mut twin = StringEntry::new(
+            "screens.rpyc#s4",
+            "Te ves \"alegre\"\nhoy",
+            dir.path().join("game/archive.rpyc"),
+        );
+        twin.tags = vec!["dialogue".into(), "rpyc".into()];
+        twin.translation = Some("Other".into());
+        let report = RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &[compiled, source, twin])
+            .unwrap();
+        assert_eq!(report.strings_skipped, 1);
+        let table = fs::read_to_string(dir.path().join("game/tl/es/locust_strings.rpy")).unwrap();
+        for line in [
+            r#"    old "Mouse Wheel Up\nClick \"Rollback\"\tSide\\""#,
+            r#"    new "Rueda arriba\nClic \"Retroceder\"""#,
+            r#"    old "Te ves \"alegre\"\nhoy""#,
+            r#"    new "You look \"cheerful\"\ntoday""#,
+        ] {
+            assert_eq!(
+                table.lines().filter(|l| *l == line).count(),
+                1,
+                "{line}\n{table}"
+            );
+        }
+        assert!(!table.contains("Other"), "{table}");
     }
 
     #[test]
