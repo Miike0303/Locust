@@ -1309,6 +1309,11 @@ fn extract_quoted_string(s: &str) -> Option<(&str, usize)> {
     None
 }
 
+/// Screen words that are not Ren'Py statements and never take a string (a
+/// screen's `tag` takes a name), so `word "text"` can only be a say
+/// statement by a character of that name.
+const SCREEN_PROPERTY_WORDS: &[&str] = &["tag"];
+
 fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
     let trimmed = line.trim();
 
@@ -1360,27 +1365,26 @@ fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
         || trimmed.starts_with("yalign ")
         || trimmed.starts_with("xsize ")
         || trimmed.starts_with("ysize ")
-        || trimmed.starts_with("text_align ")
         || trimmed.starts_with("action ")
         || trimmed.starts_with("hovered ")
         || trimmed.starts_with("unhovered ")
         || trimmed.starts_with("background ")
         // Screen/style property keywords (common false positive sources)
+        || trimmed.starts_with("layout ")
+        || trimmed.starts_with("text_align ")
         || trimmed.starts_with("style_prefix ")
         || trimmed.starts_with("variant ")
         || trimmed.starts_with("scrollbars ")
-        || trimmed.starts_with("layout ")
         || trimmed.starts_with("size_group ")
-        || trimmed.starts_with("tag ")
+        || trimmed.starts_with("focus_mask ")
+        || trimmed.starts_with("group ")
         || trimmed.starts_with("key ")
         || trimmed.starts_with("id ")
         || trimmed.starts_with("foreground ")
         || trimmed.starts_with("side ")
         || trimmed.starts_with("child ")
         || trimmed.starts_with("has ")
-        || trimmed.starts_with("focus_mask ")
         || trimmed.starts_with("alt ")
-        || trimmed.starts_with("group ")
         || trimmed.starts_with("prefix ")
         || trimmed.starts_with("suffix ")
         || trimmed.starts_with("clicked ")
@@ -1394,6 +1398,13 @@ fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
         || trimmed.starts_with("text ")
         || trimmed.starts_with("textbutton ")
         || trimmed.starts_with("centered ")
+        // Screen words that Ren'Py does not reserve: in a label they name a
+        // character (The Pilgrimage's `tag`), so only a line that is not a
+        // whole say statement is screen code.
+        || (SCREEN_PROPERTY_WORDS
+            .iter()
+            .any(|word| say_keyword(trimmed, word).is_some())
+            && renpy_say_code(trimmed, false).is_none())
     {
         return None;
     }
@@ -7178,6 +7189,63 @@ label start:
             ],
             "{tl}"
         );
+    }
+
+    #[test]
+    fn characters_named_like_screen_properties_still_speak() {
+        // Ren'Py reads `tag "..."` in a label as a say statement: only its
+        // statement keywords are reserved. The Pilgrimage's protagonist is
+        // `tag`. Expected IDs are what Ren'Py 8.1's own `translate` wrote.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        fs::write(
+            &script,
+            [
+                "define tag = Character(\"Tag\")",
+                "label start:",
+                "    tag \"But...\"",
+                "    tag happy \"All of us.\"",
+                "    return",
+                "screen s():",
+                "    tag menu",
+                // Header forms the no-say tracking does not see: string-valued
+                // properties still never become dialogue.
+                "init -1 screen t():",
+                "    style_prefix \"radio\"",
+                "    variant \"small\"",
+                "    size_group \"navigation\"",
+                "init -1 layeredimage girl:",
+                "    group outfit prefix \"dress\"",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        let dialogue: Vec<(&str, Option<&str>)> = entries
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "dialogue"))
+            .map(|entry| (entry.source.as_str(), entry.context.as_deref()))
+            .collect();
+        assert_eq!(
+            dialogue,
+            [("But...", Some("tag")), ("All of us.", Some("tag"))]
+        );
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let ids: Vec<&str> = tl
+            .lines()
+            .filter_map(|l| l.strip_prefix("translate es "))
+            .map(|l| l.trim_end_matches(':'))
+            .collect();
+        assert_eq!(ids, ["start_29225632", "start_700a8452"], "{tl}");
     }
 
     #[test]
