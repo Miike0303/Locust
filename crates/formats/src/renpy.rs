@@ -941,6 +941,7 @@ impl RenPyPlugin {
         // Track the current label — needed to generate Ren'Py translation identifiers
         // in the format `<label>_<hash>`.
         let mut current_label: Option<String> = None;
+        let mut global_labels: Vec<(usize, String)> = Vec::new();
 
         for (line_idx, line) in content.lines().enumerate() {
             let line_num = line_idx + 1;
@@ -951,14 +952,25 @@ impl RenPyPlugin {
             // A say line among a menu's choices is its caption (nointeract).
             let mut menu_caption = false;
 
-            // Track label definitions: `label start:`, `label foo(arg):`
-            if trimmed.starts_with("label ") && trimmed.ends_with(':') {
-                let after_label = trimmed[6..trimmed.len() - 1].trim();
-                // Strip parameters: `label foo(x):` → `foo`
-                let name = after_label.split('(').next().unwrap_or(after_label).trim();
-                if !name.is_empty() {
-                    current_label = Some(name.to_string());
+            // Track labels the way Ren'Py names translation blocks after them:
+            // a hidden label keeps the previous one, and a local `.sub` is
+            // `<last global label>_sub`.
+            // A code line closes every deeper block, with its global label: a
+            // sibling block starts again from its parent's.
+            if define_bracket_depth == 0
+                && define_triple_quote.is_none()
+                && !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+            {
+                while global_labels
+                    .last()
+                    .is_some_and(|(block, _)| *block > indent)
+                {
+                    global_labels.pop();
                 }
+            }
+            if let Some((name, hidden)) = renpy_label_statement(trimmed) {
+                track_label(name, hidden, indent, &mut global_labels, &mut current_label);
             }
 
             // Skip continuation lines through the end of the define's brackets
@@ -1032,7 +1044,11 @@ impl RenPyPlugin {
                 while menus.last().is_some_and(|(header, _)| indent <= *header) {
                     menus.pop();
                 }
-                if trimmed == "menu:" || trimmed.starts_with("menu ") && trimmed.ends_with(':') {
+                if let Some(name) = renpy_menu_header(trimmed) {
+                    // `menu name:` is also a label for the lines after it.
+                    if let Some(name) = name {
+                        track_label(name, false, indent, &mut global_labels, &mut current_label);
+                    }
                     menus.push((indent, None));
                     continue;
                 }
@@ -1449,6 +1465,106 @@ fn extract_say_statement(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
     }
 
     None
+}
+
+/// Follow Ren'Py's two label states. The translation ID prefix is the last
+/// label in script order (a hidden one does not count). The global label
+/// that names a local `.sub` belongs to the block a label sits in: inner
+/// blocks inherit it, and a change inside one never reaches its parent.
+fn track_label(
+    name: &str,
+    hidden: bool,
+    indent: usize,
+    global_labels: &mut Vec<(usize, String)>,
+    current_label: &mut Option<String>,
+) {
+    while global_labels
+        .last()
+        .is_some_and(|(block, _)| *block > indent)
+    {
+        global_labels.pop();
+    }
+    let full = match name.strip_prefix('.') {
+        Some(local) => global_labels
+            .last()
+            .map(|(_, global)| format!("{global}.{local}")),
+        None => {
+            let global = name.split('.').next().unwrap_or(name).to_string();
+            match global_labels.last_mut() {
+                Some((block, value)) if *block == indent => *value = global,
+                _ => global_labels.push((indent, global)),
+            }
+            Some(name.to_string())
+        }
+    };
+    if let Some(full) = full.filter(|_| !hidden) {
+        *current_label = Some(full.replace('.', "_"));
+    }
+}
+
+/// Ren'Py's `label_name`: a word (`[A-Za-z_ -�]` then digits too),
+/// optionally `.`-qualified or local (`.sub`). Returns it and the rest.
+fn renpy_label_name(rest: &str) -> Option<(&str, &str)> {
+    let word =
+        |c: char| c.is_ascii_alphanumeric() || c == '_' || ('\u{a0}'..='\u{fffd}').contains(&c);
+    let end = rest
+        .find(|c: char| !(word(c) || c == '.'))
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    let valid = !name.is_empty()
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name
+            .split('.')
+            .filter(|part| !part.is_empty())
+            .all(|part| !part.starts_with(|c: char| c.is_ascii_digit()))
+        && name.matches('.').count() <= 1;
+    valid.then(|| (name, &rest[end..]))
+}
+
+/// A menu header as Ren'Py's parser reads it: `menu [name][(args)]:`, then
+/// nothing or a comment. Returns the menu's label name, if it has one.
+fn renpy_menu_header(trimmed: &str) -> Option<Option<&str>> {
+    let rest = trimmed.strip_prefix("menu")?;
+    if !rest.starts_with([' ', '\t', ':', '(']) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let (name, mut rest) = match renpy_label_name(rest) {
+        Some((name, rest)) => (Some(name), rest.trim_start()),
+        None => (None, rest),
+    };
+    if let Some(arguments) = rest.strip_prefix('(') {
+        let (_, after) = python_span(arguments, ")", false)?;
+        rest = after[1..].trim_start();
+    }
+    let rest = rest.strip_prefix(':')?.trim_start();
+    (rest.is_empty() || rest.starts_with('#')).then_some(name)
+}
+
+/// A label statement as Ren'Py's parser reads it: `label name[(params)]
+/// [hide]:`, then nothing or a comment. Returns the name (a local one starts
+/// with `.`) and whether it is hidden. A screen's `label "Text"` is not one.
+fn renpy_label_statement(trimmed: &str) -> Option<(&str, bool)> {
+    let rest = trimmed.strip_prefix("label")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (name, rest) = renpy_label_name(rest.trim_start())?;
+    let mut rest = rest.trim_start();
+    if let Some(parameters) = rest.strip_prefix('(') {
+        let (_, after) = python_span(parameters, ")", false)?;
+        rest = after[1..].trim_start();
+    }
+    let hidden = match say_keyword(rest, "hide") {
+        Some(after) => {
+            rest = after.trim_start();
+            true
+        }
+        None => false,
+    };
+    let rest = rest.strip_prefix(':')?.trim_start();
+    (rest.is_empty() || rest.starts_with('#')).then_some((name, hidden))
 }
 
 /// Metadata keys holding the parts of a say statement's code that the
@@ -6920,6 +7036,226 @@ label start:
         ] {
             assert!(tl.lines().any(|l| l == line), "missing {line:?} in\n{tl}");
         }
+    }
+
+    #[test]
+    fn add_mode_ids_use_the_label_renpy_tracks() {
+        // Ren'Py reads `label name[(params)] [hide]:` with an optional
+        // comment. A hidden label keeps the previous label for IDs, a local
+        // `.sub` is `<last global label>_sub`, and a screen's `label "T":` is
+        // not a label. Expected IDs are what Ren'Py 8.1's own `translate`
+        // command wrote for this script.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        fs::write(
+            &script,
+            [
+                "define p = Character(\"P\")",
+                "label start:",
+                "    p \"In start.\"",
+                "label commented: # a note",
+                "    p \"In commented.\"",
+                "label params(a=1, b=\"x\"):",
+                "    p \"In params.\"",
+                "label hidden hide:",
+                "    p \"In hidden.\"",
+                "label .local_one:",
+                "    p \"In local one.\"",
+                "label .local_two:",
+                "    p \"In local two.\"",
+                "label  spaced :  # spaces",
+                "    p \"In spaced.\"",
+                "label tab_comment:#tight",
+                "    p \"In tab comment.\"",
+                "    return",
+                "screen s():",
+                "    label \"T\":",
+                "        xalign 0.5",
+                "label after_screen:",
+                "    p \"Before.\"",
+                "    return",
+                "label ünïcode:",
+                "    p \"Unicode label.\"",
+                "    return",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        entries.retain(|entry| entry.tags.iter().any(|tag| tag == "dialogue"));
+        assert_eq!(entries.len(), 10);
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let ids: Vec<&str> = tl
+            .lines()
+            .filter_map(|l| l.strip_prefix("translate es "))
+            .map(|l| l.trim_end_matches(':'))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "start_dec3e1a1",
+                "commented_c93c15d4",
+                "params_b4ad45a4",
+                "params_85a305c7",
+                "hidden_local_one_a77ca24e",
+                "hidden_local_two_89605e23",
+                "spaced_722415e8",
+                "tab_comment_d980a16f",
+                "after_screen_fa9c3b89",
+                "ünïcode_4bdbfe7d",
+            ],
+            "{tl}"
+        );
+    }
+
+    #[test]
+    fn menu_headers_with_a_comment_or_a_name_are_menus() {
+        // `menu: # note` is a menu; its choices go to the string table, not
+        // dialogue blocks. `menu name:` is also a label for the lines after
+        // it. Expected IDs are what Ren'Py 8.1's own `translate` command wrote.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        fs::write(
+            &script,
+            [
+                "define p = Character(\"P\")",
+                "default x = 0",
+                "label start:",
+                "    p \"Before.\"",
+                "    menu: # a note",
+                "        \"Choice one.\" if x == 0:",
+                "            p \"In one.\"",
+                "        \"Choice two.\":",
+                "            p \"In two.\"",
+                "    menu named_menu: # another",
+                "        \"Choice three.\":",
+                "            p \"In three.\"",
+                "    p \"After.\"",
+                "    return",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        let choices: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "menu"))
+            .map(|entry| entry.source.as_str())
+            .collect();
+        assert_eq!(choices, ["Choice one.", "Choice two.", "Choice three."]);
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let ids: Vec<&str> = tl
+            .lines()
+            .filter_map(|l| l.strip_prefix("translate es "))
+            .map(|l| l.trim_end_matches(':'))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "start_fa9c3b89",
+                "start_abd547e9",
+                "start_deca8174",
+                "named_menu_0d6a202a",
+                "named_menu_b8aab0a8",
+            ],
+            "{tl}"
+        );
+    }
+
+    #[test]
+    fn local_labels_take_the_global_label_of_their_block() {
+        // IDs follow the last label in script order, but the global label a
+        // local `.sub` is named after belongs to its block: the named menu
+        // inside `if` does not reach the top level. Local menus are menus,
+        // and Ren'Py names accept any character from U+00A0 to U+FFFD.
+        // Expected IDs are what Ren'Py 8.1's own `translate` command wrote.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        fs::write(
+            &script,
+            [
+                "define p = Character(\"P\")",
+                "label start:",
+                "    p \"In start.\"",
+                "    if True:",
+                "        menu choose:",
+                "            \"A\":",
+                "                pass",
+                "    p \"Mid.\"",
+                "label .sub:",
+                "    p \"In sub.\"",
+                "    menu .msub:",
+                "        \"B\":",
+                "            p \"In msub.\"",
+                "label ナオ・ミ:",
+                "    p \"Katakana label.\"",
+                "    return",
+                // A sibling block starts from its parent's global label.
+                "label a:",
+                "    if x:",
+                "        menu m:",
+                "            \"C\":",
+                "                pass",
+                "    if y:",
+                "        label .s:",
+                "            p \"S.\"",
+                "    return",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        let choices: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "menu"))
+            .map(|entry| entry.source.as_str())
+            .collect();
+        assert_eq!(choices, ["A", "B", "C"]);
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let ids: Vec<&str> = tl
+            .lines()
+            .filter_map(|l| l.strip_prefix("translate es "))
+            .map(|l| l.trim_end_matches(':'))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "start_dec3e1a1",
+                "choose_e0a6035a",
+                "start_sub_98cb2764",
+                "start_msub_85c2c5e1",
+                "ナオ・ミ_6937880a",
+                "a_s_7fa14783",
+            ],
+            "{tl}"
+        );
     }
 
     #[test]
