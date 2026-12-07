@@ -1068,6 +1068,12 @@ impl RenPyPlugin {
             {
                 in_python = false;
             }
+            // After the python tracker, so the first line after a python
+            // block is read as the Ren'Py statement it is.
+            if let Some(name) = renpy_call_from_label(trimmed).filter(|_| !continued && !in_python)
+            {
+                track_call_from_label(name, &global_labels, &mut current_label);
+            }
 
             // Comments and blank lines do not close or establish a menu scope.
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1696,7 +1702,26 @@ fn track_label(
             Some(name.to_string())
         }
     };
-    if let Some(full) = full.filter(|_| !hidden) {
+    // A label starting with `_` only gives blocks an alternate name.
+    if let Some(full) = full.filter(|full| !hidden && !full.starts_with('_')) {
+        *current_label = Some(full.replace('.', "_"));
+    }
+}
+
+/// `call ... from name` declares a label that names the translation blocks
+/// after it. It does not change the global label for `.local` names.
+fn track_call_from_label(
+    name: &str,
+    global_labels: &[(usize, String)],
+    current_label: &mut Option<String>,
+) {
+    let full = match name.strip_prefix('.') {
+        Some(local) => global_labels
+            .last()
+            .map(|(_, global)| format!("{global}.{local}")),
+        None => Some(name.to_string()),
+    };
+    if let Some(full) = full.filter(|full| !full.starts_with('_')) {
         *current_label = Some(full.replace('.', "_"));
     }
 }
@@ -1764,6 +1789,52 @@ fn renpy_label_statement(trimmed: &str) -> Option<(&str, bool)> {
     };
     let rest = rest.strip_prefix(':')?.trim_start();
     (rest.is_empty() || rest.starts_with('#')).then_some((name, hidden))
+}
+
+/// The label a `call` statement declares with `from name` (Ren'Py's parser
+/// appends a `Label` node for it), as written: `name`, `.local` or
+/// `global.local`.
+fn renpy_call_from_label(trimmed: &str) -> Option<&str> {
+    let rest = say_keyword(trimmed, "call")?;
+    if say_keyword(rest.trim_start(), "screen").is_some() {
+        return None;
+    }
+    // The last top-level ` from ` outside strings, brackets and a comment.
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut from = None;
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        if let Some(delimiter) = quote {
+            if byte == b'\\' {
+                pos += 1;
+            } else if byte == delimiter {
+                quote = None;
+            }
+        } else {
+            match byte {
+                b'"' | b'\'' | b'`' => quote = Some(byte),
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b'#' => break,
+                b'f' if depth == 0
+                    && pos > 0
+                    && bytes[pos - 1].is_ascii_whitespace()
+                    && rest[pos..].starts_with("from")
+                    && rest[pos + 4..].starts_with(char::is_whitespace) =>
+                {
+                    from = Some(pos + 4);
+                }
+                _ => {}
+            }
+        }
+        pos += 1;
+    }
+    let (name, after) = renpy_label_name(rest[from?..].trim_start())?;
+    let after = after.trim_start();
+    (after.is_empty() || after.starts_with('#')).then_some(name)
 }
 
 /// Metadata keys holding the parts of a say statement's code that the
@@ -7710,6 +7781,120 @@ label start:
             ],
             "{tl}"
         );
+    }
+
+    #[test]
+    fn call_from_labels_name_translation_blocks() {
+        // `call x from y` declares label `y`, and Ren'Py names the blocks
+        // after it as after any label, even past the block holding the
+        // call. A label starting with `_` only gives an alternate name.
+        // Expected IDs are Ren'Py 8.1's own `translate` output for these
+        // two scripts.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(
+            game.join("a.rpy"),
+            [
+                "label start:",
+                "    e \"Before.\"",
+                "    if True:",
+                "        call other from call_other",
+                "        e \"Inside.\"",
+                "    e \"After.\"",
+                "    call other from .sub",
+                "    e \"After local.\"",
+                "    call other",
+                "    e \"After plain call.\"",
+                "    return",
+                "label other:",
+                "    e \"Other.\"",
+                "    return",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        fs::write(
+            game.join("b.rpy"),
+            [
+                "label start:",
+                "    call other from _call_other",
+                "    e \"After underscore.\"",
+                "    call other from named_one # a comment",
+                "    e \"After named.\"",
+                "    label _hidden_like:",
+                "        e \"After underscore label.\"",
+                "    call screen pick(\"x from y\")",
+                "    $ text = \"call a from b\"",
+                "    e \"After screen.\"",
+                "    return",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        // A call right after a python block counts. A file that opens with
+        // an underscore label has no block label: Ren'Py names those blocks
+        // with the bare digest (`1b8d9d6b`), which Locust does not write, so
+        // the line goes to the strings table.
+        fs::write(
+            game.join("c.rpy"),
+            [
+                "label _intro:",
+                "    e \"Intro line.\"",
+                "    jump start",
+                "label start2:",
+                "    python:",
+                "        a = 1",
+                "    call other from cf",
+                "    e \"After python.\"",
+                "    return",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(dir.path()).unwrap();
+        let intro = entries
+            .iter()
+            .find(|entry| entry.source == "Intro line.")
+            .unwrap();
+        assert!(!intro.metadata.contains_key("label"));
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        plugin.inject_add(dir.path(), "es", &entries).unwrap();
+        let ids = |file: &str| -> Vec<String> {
+            fs::read_to_string(game.join("tl/es").join(file))
+                .unwrap()
+                .lines()
+                .filter_map(|l| l.strip_prefix("translate es "))
+                .map(|l| l.trim_end_matches(':').to_string())
+                .collect()
+        };
+        assert_eq!(
+            ids("a.rpy"),
+            [
+                "start_5515b415",
+                "call_other_a21b36b7",
+                "call_other_ffd17ac2",
+                "start_sub_97a99517",
+                "start_sub_513a6865",
+                "other_01304f26",
+            ]
+        );
+        assert_eq!(
+            ids("b.rpy"),
+            [
+                "start_7031b4a6",
+                "named_one_96922fd5",
+                "named_one_9b05694d",
+                "named_one_475e677f",
+            ]
+        );
+        assert_eq!(ids("c.rpy"), ["cf_ebd47295"]);
     }
 
     #[test]
