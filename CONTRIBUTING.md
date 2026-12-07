@@ -71,6 +71,22 @@ cd apps/desktop && npx tsx --test src/lib/apiError.test.ts   # one frontend test
 - Tests that need a real game are ignored by default, read its path from an environment variable such as `LOCUST_REAL_RENPY_COPY`, and fail when it is unset. The injection tests write only into temporary copies; see [docs/IGNORED-TESTS.md](docs/IGNORED-TESTS.md).
 - Do not commit game files, extracted text from commercial games, or project databases (`*.locust.db`).
 
+## Archives and encryption
+
+What Locust reads today:
+
+- **Fixed scrambling**, whose key is a constant or can be recovered from the file itself: NScripter `nscript.dat` and `nscr_sec.dat`, YU-RIS YSTB scripts and YPF file names, GsWin DataPack5, and KiriKiri `FE FE` scripts.
+- **Not read:** anything that needs a key the files do not contain. Locust does not decrypt encrypted XP3 archives (CxDec, Hxv4): scripts that do not decode as text are skipped. It refuses encrypted Godot PCK files, encrypted Unreal pak records, NScripter's `nscript.___` (its key comes from the game's executable). It also refuses RPG Maker MV/MZ data wrapped by a protection plugin.
+
+How Locust should handle protected archives is under review. Until the maintainer decides, pull requests are on hold if they:
+
+- add decryption keys or key tables;
+- read keys out of a game's executable;
+- read archives that need such a key;
+- add any other new unpacking or deobfuscation.
+
+This hold overrides the "Priority areas" in the README that name NScripter NSA and `nscript.___`, KiriKiri cxdec/Hxv4, exotic YPF schemes and a full Unreal pak index.
+
 ## Conventions
 
 | Area | Rule |

@@ -40,6 +40,25 @@ Out of scope:
 - what a patch you chose to apply does inside the game folder (see Patch ZIPs above);
 - attacks that already require control of the user's account.
 
+## Where your text goes
+
+Translating sends the game text you translate to the provider you pick:
+
+- **Google** (the default in fast mode) uses Google's unofficial web endpoint (`translate.googleapis.com`) with no API key. There is no contract and no privacy commitment for it, and Google may limit or block it at any time.
+- **Cloud providers with your key** (DeepL, OpenAI, Claude, DeepSeek, Grok, Gemini) and the subscription sign-ins (`grok-sub`, `antigravity`) send it to that company under your account and its terms.
+- **Local providers** send it only to the server whose address you set: Ollama (default `http://localhost:11434`), LM Studio, and Argos (default `http://localhost:5000`). Locust does not include those servers. Argos needs a LibreTranslate-compatible server that you install and run yourself.
+- **A provider with its own `base_url`** in the settings sends the text to that address instead. This applies to OpenAI, Claude, DeepSeek, Grok, Gemini, the local providers and any custom OpenAI-compatible entry.
+
+## Checking a download
+
+Download Locust only from the project's GitHub Releases page.
+
+- Release builds for Windows and macOS are **not code-signed** yet. Windows SmartScreen or Smart App Control, and macOS Gatekeeper, may warn about them or block them.
+- No checksum file is published with releases, so there is no way yet to check the first file you download.
+- After installation, the desktop app checks every update against the project's Ed25519 updater key before installing it. The `.sig` files next to the update packages (`.msi`, `.app.tar.gz`, `.AppImage`) are those signatures.
+- The command-line binaries have no signature.
+- If your antivirus flags a Locust download, do not turn the antivirus off or allow the file. Open an ordinary issue with the file name, where you downloaded it and the detection name. If the file came from the Releases page, also report it to the antivirus vendor. If you believe a release was tampered with, report it privately as described above.
+
 ## Known limitations
 
 The dependency advisories and risks reviewed before the 0.3.0 release, with the reasoning for each, are in [docs/RELEASE-SECURITY-0.3.0.md](docs/RELEASE-SECURITY-0.3.0.md). That document was written for the release owner's review.
