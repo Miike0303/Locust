@@ -930,6 +930,14 @@ impl RenPyPlugin {
         // These contain internal identifiers/config values, not translatable text.
         let mut define_bracket_depth: i32 = 0;
         let mut define_triple_quote = None;
+        // Lines that cannot be say statements: the continuation of a
+        // multi-line `default` (data such as `"key": {`) and the bodies of
+        // screen, layeredimage, transform, style and image blocks (properties
+        // such as `fit "contain"`, image names). Explicit `_()` calls and
+        // screen text are still extracted there.
+        let mut default_bracket_depth: i32 = 0;
+        let mut default_triple_quote = None;
+        let mut no_say_block: Option<usize> = None;
         // Track the current label — needed to generate Ren'Py translation identifiers
         // in the format `<label>_<hash>`.
         let mut current_label: Option<String> = None;
@@ -963,6 +971,15 @@ impl RenPyPlugin {
                 define_bracket_depth = define_bracket_delta(line, &mut define_triple_quote).max(0);
                 // Preserve normal extraction on the first line of the define.
             }
+            let in_default_data = default_bracket_depth > 0 || default_triple_quote.is_some();
+            if in_default_data {
+                default_bracket_depth = (default_bracket_depth
+                    + define_bracket_delta(line, &mut default_triple_quote))
+                .max(0);
+            } else if trimmed.starts_with("default ") {
+                default_bracket_depth =
+                    define_bracket_delta(line, &mut default_triple_quote).max(0);
+            }
 
             // Track python blocks (skip most content inside them)
             let python_header = is_python_block_header(trimmed);
@@ -983,6 +1000,29 @@ impl RenPyPlugin {
             // Comments and blank lines do not close or establish a menu scope.
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
+            }
+            if no_say_block.is_some_and(|block| indent <= block) {
+                no_say_block = None;
+            }
+            // In `default` data only dict keys are excluded: list elements can
+            // be prose a screen shows (`text entry` goes through the string
+            // table too).
+            let dict_key = in_default_data
+                && extract_quoted_string(trimmed)
+                    .is_some_and(|(_, end)| trimmed[end..].trim_start().starts_with(':'));
+            let say_allowed = !dict_key && no_say_block.is_none();
+            // A trailing ` # comment` may follow the header's colon.
+            let header = trimmed
+                .split_once(" #")
+                .map_or(trimmed, |(code, _)| code)
+                .trim_end();
+            if no_say_block.is_none()
+                && header.ends_with(':')
+                && ["screen ", "layeredimage ", "transform ", "style ", "image "]
+                    .iter()
+                    .any(|keyword| trimmed.starts_with(keyword))
+            {
+                no_say_block = Some(indent);
             }
 
             // Python strings must not be mistaken for choices or nested menus.
@@ -1084,6 +1124,10 @@ impl RenPyPlugin {
                 let mut entry = StringEntry::new(id, text, file_path.to_path_buf());
                 entry.tags = vec!["ui_label".to_string()];
                 entries.push(entry);
+                continue;
+            }
+
+            if !say_allowed {
                 continue;
             }
 
@@ -6357,6 +6401,66 @@ label path_dialogue:
             .find(|e| e.source == "This is the narrator speaking.");
         assert!(narrator.is_some());
         assert!(narrator.unwrap().context.is_none());
+    }
+
+    #[test]
+    fn data_and_screen_blocks_hold_no_say_statements() {
+        // `fit "contain"` looks like `speaker "text"` and `"key": {` like
+        // narration, but neither can be a say statement where it stands:
+        // translating them would break the screen or the saved data.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("script.rpy");
+        fs::write(
+            &script,
+            r#"default academy_state = {
+    "mc": {
+        "unlocked": True,
+        "quest": _("Find the key"),
+    },
+}
+default lore_entries = [
+    "A lore entry a screen shows.",
+]
+screen phone():
+    add "avatar":
+        fit "contain"
+    text "Messages"
+layeredimage city:
+    attribute centre:
+        "city_centre"
+transform pulse: # loops
+    "glow"
+style phone_bar:
+    left_bar "phone_bar"
+image eileen blink:
+    "eileen_open"
+init:
+    image sky:
+        "sky_day"
+    label inner:
+        "Inner narration."
+label start:
+    "Narration."
+    e "Hello."
+"#,
+        )
+        .unwrap();
+        let rows: Vec<_> = RenPyPlugin::extract_file(&script)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.source)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "Find the key",
+                "A lore entry a screen shows.",
+                "Messages",
+                "Inner narration.",
+                "Narration.",
+                "Hello."
+            ]
+        );
     }
 
     #[test]
