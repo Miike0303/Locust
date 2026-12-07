@@ -1491,7 +1491,7 @@ fn extract_say_parts(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
         // because that is Ren'Py's statement code and with it the translation
         // block ID: `"Name" attribute "text"`. A triple-quoted line is narration.
         let after = trimmed[end..].trim_start();
-        if !text.is_empty() && trimmed.starts_with('"') && !trimmed.starts_with("\"\"\"") {
+        if !text.is_empty() && !trimmed.starts_with("\"\"\"") && !trimmed.starts_with("'''") {
             if let Some(quote_pos) = after.find(['"', '\'']) {
                 let attributes = &after[..quote_pos];
                 let attributes_only = attributes
@@ -1696,14 +1696,13 @@ struct SayCode<'a> {
 /// the caller keeps the code it can build from the speaker alone.
 fn renpy_say_code(line: &str, menu_caption: bool) -> Option<SayCode<'_>> {
     let line = line.trim();
-    if line.starts_with("\"\"\"") || line.starts_with("\'\'\'") {
+    if line.starts_with("\"\"\"") || line.starts_with("'''") {
         return None;
     }
-    // Ren'Py tries `"text" clauses` first and falls back to `who attrs "text"`.
-    let (prefix, rest) = if line.starts_with('\'') {
-        (String::new(), line)
-    } else if line.starts_with('"') {
-        let (_, end) = extract_quoted_string(line)?;
+    // Ren'Py tries `"text" clauses` first and falls back to `who attrs "text"`;
+    // a string speaker is kept as written, in either quote.
+    let (prefix, rest) = if line.starts_with(['"', '\'']) {
+        let (_, end) = extract_say_literal(line)?;
         match say_attributes(&line[end..]) {
             Some((attributes, rest)) if rest.starts_with(['"', '\'']) => {
                 let mut prefix = vec![&line[..end]];
@@ -7299,6 +7298,91 @@ label start:
                 "named_menu_b8aab0a8",
             ],
             "{tl}"
+        );
+    }
+
+    #[test]
+    fn single_quoted_speaker_strings_are_kept_as_written() {
+        // Sovereign writes `'Fumiko' "..."`. Ren'Py hashes the speaker as
+        // written; expected IDs are what Ren'Py 8.1's own `translate` wrote.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        let source = [
+            "label start:",
+            "    'Fumiko' \"Well, you're at a shrine.\"",
+            "    'Fumiko' happy \"Pray.\"",
+            "    'Fumiko' 'All single.'",
+            "    menu:",
+            "        'Fumiko' \"Choose.\"",
+            "        \"A\":",
+            "            pass",
+            "    return",
+            "",
+        ]
+        .join("\n");
+        fs::write(&script, &source).unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        let dialogue: Vec<(&str, Option<&str>)> = entries
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "dialogue"))
+            .map(|entry| (entry.source.as_str(), entry.context.as_deref()))
+            .collect();
+        assert_eq!(
+            dialogue,
+            [
+                ("Well, you're at a shrine.", Some("'Fumiko'")),
+                ("Pray.", Some("'Fumiko' happy")),
+                ("All single.", Some("'Fumiko'")),
+                ("Choose.", Some("'Fumiko'")),
+            ]
+        );
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        let ids: Vec<&str> = tl
+            .lines()
+            .filter_map(|l| l.strip_prefix("translate es "))
+            .map(|l| l.trim_end_matches(':'))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "start_c2256208",
+                "start_077c2cad",
+                "start_631ed06a",
+                "start_2929028e",
+            ],
+            "{tl}"
+        );
+        assert!(tl.contains("    'Fumiko' happy \"T\""), "{tl}");
+
+        // Replace rewrites only the text, never the speaker string.
+        let replace = tempfile::tempdir().unwrap();
+        fs::create_dir(replace.path().join("game")).unwrap();
+        let script = replace.path().join("game/script.rpy");
+        fs::write(&script, &source).unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(replace.path()).unwrap();
+        for entry in &mut entries {
+            match entry.source.as_str() {
+                "Pray." => entry.translation = Some("Reza.".into()),
+                "All single." => entry.translation = Some("Todo 'simple'.".into()),
+                _ => {}
+            }
+        }
+        plugin.inject(replace.path(), &entries).unwrap();
+        let replaced = fs::read_to_string(&script).unwrap();
+        assert_eq!(
+            replaced,
+            source
+                .replace("happy \"Pray.\"", "happy \"Reza.\"")
+                .replace("'All single.'", "'Todo \\'simple\\'.'")
         );
     }
 
