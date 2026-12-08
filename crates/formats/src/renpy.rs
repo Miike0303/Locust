@@ -1851,11 +1851,24 @@ fn leading_renpy_word(text: &str) -> Option<&str> {
 fn registered_statement_words(content: &str, words: &mut HashSet<String>) {
     const CALL: &str = "register_statement";
     let mut search = 0;
+    let mut line_start = 0;
     while let Some(found) = content[search..].find(CALL) {
         let at = search + found;
+        // Only the text since the previous match can move the line start,
+        // and the prefix is checked from its end, so the scan stays linear
+        // on a long line holding many matches.
+        if let Some(newline) = content[search..at].rfind('\n') {
+            line_start = search + newline + 1;
+        }
         search = at + CALL.len();
-        let line_start = content[..at].rfind('\n').map_or(0, |newline| newline + 1);
-        if !matches!(content[line_start..at].trim_start(), "" | "renpy.") {
+        // Only blanks, or blanks and `renpy.`, may come before the call.
+        let before = &content[line_start..at];
+        if !before
+            .strip_suffix("renpy.")
+            .unwrap_or(before)
+            .trim_end()
+            .is_empty()
+        {
             continue;
         }
         let Some(rest) = content[search..].trim_start().strip_prefix('(') else {
@@ -6210,6 +6223,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn registered_statement_scan_stays_linear_on_long_lines() {
+        // A line that repeats the call, and one that opens with a long run of
+        // blanks, must not be rescanned from its start for every match.
+        let calls = "renpy.register_statement('x') ".repeat(100_000);
+        let blanks = format!(
+            "{}{}",
+            " ".repeat(1_000_000),
+            "register_statement ".repeat(20_000)
+        );
+        let started = std::time::Instant::now();
+        let mut words = HashSet::new();
+        registered_statement_words(&calls, &mut words);
+        registered_statement_words(&blanks, &mut words);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(words, HashSet::from(["x".to_string()]));
+        // Only blanks, or blanks and `renpy.`, may come before the call.
+        let script = "init python:\n    renpy.register_statement(\"phone discussion\", parse=p)\n\
+                      \tregister_statement(name='call me')\r\n\
+                      x = renpy.register_statement('assigned')\n\
+                      renpy. register_statement('spaced')\n\
+                      renpy.renpy.register_statement('twice')\n";
+        let mut words = HashSet::new();
+        registered_statement_words(script, &mut words);
+        assert_eq!(
+            words,
+            HashSet::from(["phone".to_string(), "call".to_string()])
+        );
     }
 
     #[test]
