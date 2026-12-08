@@ -3022,6 +3022,29 @@ fn say_parts_in_script(
     })
 }
 
+/// The `tl/<lang>` file a row's translation block goes in: its script's file
+/// name. A row from a `.rpy` inside an archive keeps the archive as its
+/// file_path and the script's name in its id (`story.rpy#12`); Ren'Py loads
+/// blocks only from script files, and archives only at the top of the game
+/// folder, so a block written to `tl/<lang>/scripts.rpa` never loads. The
+/// name must be one plain path component (`D:x.rpy` would leave `tl/<lang>`
+/// on Windows) with no control character (a line break would end the comment
+/// that names the source line).
+fn renpy_add_tl_file_name(entry: &StringEntry) -> Option<String> {
+    let name = entry.file_path.file_name()?.to_string_lossy();
+    let name = if entry.file_path.extension().is_some_and(|ext| ext == "rpa") {
+        let script = entry.id.rsplit_once('#')?.0;
+        script.ends_with(".rpy").then(|| script.to_string())?
+    } else {
+        name.into_owned()
+    };
+    let mut parts = Path::new(&name).components();
+    (matches!(parts.next(), Some(Component::Normal(_)))
+        && parts.next().is_none()
+        && !name.contains(char::is_control))
+    .then_some(name)
+}
+
 /// A say's own `id`, which names its block instead of the label and digest.
 /// `python`, `strings` and `style` would turn `translate <lang> <id>:` into
 /// another statement.
@@ -4889,6 +4912,7 @@ impl FormatPlugin for RenPyPlugin {
         // Each source file gets a corresponding tl/<lang>/<filename>.rpy with
         // `translate <lang> <label>_<hash>:` blocks (Ren'Py's proper translation format).
         let mut by_file: HashMap<String, Vec<(&StringEntry, Vec<String>)>> = HashMap::new();
+        let mut tl_names: HashMap<String, String> = HashMap::new();
         let mut string_entries: Vec<&StringEntry> = Vec::new();
         let mut strings_written = 0;
         let mut strings_skipped = 0;
@@ -4912,15 +4936,7 @@ impl FormatPlugin for RenPyPlugin {
                     })
                     && (!entry.metadata.contains_key(SAY_ID_KEY)
                         || renpy_add_say_id(entry).is_some())
-                    && entry.file_path.file_name().is_some_and(|name| {
-                        // One plain component: `D:x.rpy` would leave `tl/<lang>`
-                        // on Windows, and a line break would end the comment
-                        // that names the source line.
-                        let mut parts = Path::new(name).components();
-                        matches!(parts.next(), Some(Component::Normal(_)))
-                            && parts.next().is_none()
-                            && !name.to_string_lossy().contains(char::is_control)
-                    })
+                    && renpy_add_tl_file_name(entry).is_some()
                     && renpy_add_group(entry).is_some()
             })
             .collect();
@@ -4984,12 +5000,17 @@ impl FormatPlugin for RenPyPlugin {
 
             // Dialogue entries (with known label) go into per-file translate blocks.
             if let Some(translation_ids) = dialogue_ids.remove(&index) {
-                let filename = entry
-                    .file_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
+                let filename = renpy_add_tl_file_name(entry).unwrap_or_default();
+                // Windows and macOS ignore case in file names: an archived
+                // `Story.rpy` and a loose `story.rpy` share one tl file, or the
+                // second write would replace the first. Elsewhere they stay
+                // two files, as earlier runs wrote them.
+                let key = if cfg!(any(windows, target_os = "macos")) {
+                    filename.to_lowercase()
+                } else {
+                    filename.clone()
+                };
+                let filename = tl_names.entry(key).or_insert(filename).clone();
                 by_file
                     .entry(filename)
                     .or_default()
@@ -5888,6 +5909,79 @@ mod tests {
         assert!(entries
             .iter()
             .all(|e| e.id.starts_with("scripts.rpa#story.rpyc#s")));
+    }
+
+    #[test]
+    fn archived_script_blocks_go_to_a_script_file_ren_py_loads() {
+        // A row from a `.rpy` inside an archive keeps the archive as its
+        // file_path. Ren'Py loads translation blocks only from `.rpy`/`.rpyc`
+        // files (and archives only at the top of the game folder), so the
+        // blocks are named after the archived script, not the archive.
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(
+            game.join("scripts.rpa"),
+            build_rpa(&[(
+                "sub/story.rpy",
+                b"label start:\n    e \"Hello.\"\n    e \"Bye.\"\n".to_vec(),
+            )]),
+        )
+        .unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(root.path()).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries
+            .iter()
+            .all(|entry| entry.file_path.ends_with("scripts.rpa")));
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        let report = plugin.inject_add(root.path(), "es", &entries).unwrap();
+        let tl_dir = game.join("tl/es");
+        assert!(!tl_dir.join("scripts.rpa").exists());
+        let tl = fs::read_to_string(tl_dir.join("story.rpy")).unwrap();
+        assert!(
+            tl.contains("# game/story.rpy:2\ntranslate es start_"),
+            "{tl}"
+        );
+        assert_eq!(tl.matches("    e \"T\"\n").count(), 2, "{tl}");
+        assert!(report
+            .files_written
+            .iter()
+            .all(|path| path.extension().is_some_and(|ext| ext == "rpy")));
+
+        // A loose script whose name differs only in case shares the tl file,
+        // so neither group's blocks replace the other's on Windows.
+        fs::write(game.join("Story.rpy"), "label other:\n    e \"Loose.\"\n").unwrap();
+        fs::remove_dir_all(&tl_dir).unwrap();
+        let mut entries = plugin.extract(root.path()).unwrap();
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        plugin.inject_add(root.path(), "es", &entries).unwrap();
+        let names: Vec<String> = fs::read_dir(&tl_dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "locust_strings.rpy")
+            .collect();
+        let expected_files = if cfg!(any(windows, target_os = "macos")) {
+            1
+        } else {
+            2
+        };
+        assert_eq!(names.len(), expected_files, "{names:?}");
+        let blocks: usize = names
+            .iter()
+            .map(|name| {
+                fs::read_to_string(tl_dir.join(name))
+                    .unwrap()
+                    .matches("    e \"T\"\n")
+                    .count()
+            })
+            .sum();
+        assert_eq!(blocks, 3, "{names:?}");
     }
 
     #[test]
