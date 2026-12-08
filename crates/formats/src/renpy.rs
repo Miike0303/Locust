@@ -191,6 +191,21 @@ impl RenPyPlugin {
         rpa_path: &Path,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<StringEntry>> {
+        let mut scripts = Vec::new();
+        let mut entries = self.extract_rpa_archive_with(rpa_path, warnings, &mut scripts)?;
+        route_registered_statements(&mut entries, &scripts);
+        Ok(entries)
+    }
+
+    /// Archive extraction that also keeps each archived `.rpy` script (the
+    /// archive, the member's file name and its text) in `scripts`, so the
+    /// caller can route its rows once every registered statement is known.
+    fn extract_rpa_archive_with(
+        &self,
+        rpa_path: &Path,
+        warnings: &mut Vec<String>,
+        scripts: &mut Vec<(PathBuf, String, String)>,
+    ) -> Result<Vec<StringEntry>> {
         let temp_dir = std::env::temp_dir().join(format!("locust_rpa_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir)?;
         // Dropped on every exit path below, including the `?` on extract_rpa.
@@ -227,6 +242,10 @@ impl RenPyPlugin {
 
             match Self::extract_file(file) {
                 Ok(mut entries) => {
+                    if let Ok(content) = std::fs::read_to_string(file) {
+                        let member = file.file_name().unwrap_or_default().to_string_lossy();
+                        scripts.push((rpa_path.to_path_buf(), member.into_owned(), content));
+                    }
                     // Rewrite file_path to reference the original RPA
                     for entry in &mut entries {
                         entry.file_path = rpa_path.to_path_buf();
@@ -1810,6 +1829,199 @@ fn renpy_label_name(rest: &str) -> Option<(&str, &str)> {
             .all(|part| !part.starts_with(|c: char| c.is_ascii_digit()))
         && name.matches('.').count() <= 1;
     valid.then(|| (name, &rest[end..]))
+}
+
+/// The word Ren'Py's lexer reads at the start of `text` (`l.word()`).
+fn leading_renpy_word(text: &str) -> Option<&str> {
+    let start =
+        |c: char| c.is_ascii_alphabetic() || c == '_' || ('\u{a0}'..='\u{fffd}').contains(&c);
+    if !text.starts_with(start) {
+        return None;
+    }
+    let end = text
+        .find(|c: char| !(start(c) || c.is_ascii_digit()))
+        .unwrap_or(text.len());
+    Some(&text[..end])
+}
+
+/// Adds the first word of every statement the script registers with
+/// `renpy.register_statement("name", ...)`. Ren'Py's parser takes a line
+/// starting with such a word for that statement (or fails on it), never for
+/// a say.
+fn registered_statement_words(content: &str, words: &mut HashSet<String>) {
+    const CALL: &str = "register_statement";
+    let mut search = 0;
+    while let Some(found) = content[search..].find(CALL) {
+        let at = search + found;
+        search = at + CALL.len();
+        let line_start = content[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        if !matches!(content[line_start..at].trim_start(), "" | "renpy.") {
+            continue;
+        }
+        let Some(rest) = content[search..].trim_start().strip_prefix('(') else {
+            continue;
+        };
+        let mut rest = rest.trim_start();
+        if let Some(value) = rest
+            .strip_prefix("name")
+            .and_then(|after| after.trim_start().strip_prefix('='))
+        {
+            rest = value.trim_start();
+        }
+        let rest = rest.strip_prefix(['r', 'u', 'R', 'U']).unwrap_or(rest);
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        let body = &rest[1..];
+        let Some(end) = body.find([quote, '\\', '\n']) else {
+            continue;
+        };
+        if body[end..].starts_with(quote) {
+            if let Some(word) = leading_renpy_word(body[..end].trim_start()) {
+                words.insert(word.to_string());
+            }
+        }
+    }
+}
+
+/// The string literal still open after `line`, given the one open before it
+/// (`"`, `'`, or a triple quote; a backslash escapes the next character and
+/// `#` outside a string ends the line).
+fn open_literal_after(line: &str, mut open: Option<&'static str>) -> Option<&'static str> {
+    let mut rest = line;
+    while !rest.is_empty() {
+        if let Some(quote) = open {
+            if let Some(after) = rest.strip_prefix('\\') {
+                let mut chars = after.chars();
+                chars.next();
+                rest = chars.as_str();
+            } else if let Some(after) = rest.strip_prefix(quote) {
+                open = None;
+                rest = after;
+            } else {
+                let mut chars = rest.chars();
+                chars.next();
+                rest = chars.as_str();
+            }
+            continue;
+        }
+        if rest.starts_with('#') {
+            break;
+        }
+        if let Some(quote) = ["\"\"\"", "'''", "\"", "'"]
+            .into_iter()
+            .find(|quote| rest.starts_with(quote))
+        {
+            open = Some(quote);
+            rest = &rest[quote.len()..];
+        } else {
+            let mut chars = rest.chars();
+            chars.next();
+            rest = chars.as_str();
+        }
+    }
+    open
+}
+
+/// Lines (1-based) that start a registered statement or are nested in its
+/// block. The game's own parser reads them, so none of them is a Ren'Py say.
+fn custom_statement_lines(content: &str, words: &HashSet<String>) -> HashSet<usize> {
+    let mut lines = HashSet::new();
+    let mut block: Option<usize> = None;
+    let mut python: Option<usize> = None;
+    let mut literal: Option<&'static str> = None;
+    for (index, line) in split_bom(content).1.lines().enumerate() {
+        // A line that starts inside a string literal continues a statement.
+        let continued = literal.is_some();
+        literal = open_literal_after(line, literal);
+        if continued {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if block.is_some_and(|open| indent > open) {
+            lines.insert(index + 1);
+            continue;
+        }
+        block = None;
+        if python.is_some_and(|open| indent > open) {
+            continue;
+        }
+        python = None;
+        if trimmed.trim_end().ends_with(':')
+            && matches!(leading_renpy_word(trimmed), Some("init" | "python"))
+            && trimmed
+                .split_whitespace()
+                .any(|word| word.trim_end_matches(':') == "python")
+        {
+            python = Some(indent);
+            continue;
+        }
+        if leading_renpy_word(trimmed).is_some_and(|word| words.contains(word)) {
+            lines.insert(index + 1);
+            block = Some(indent);
+        }
+    }
+    lines
+}
+
+/// Routes the rows of every script (its path as rows record it, its file
+/// name and its text) once the statements all of them register are known.
+fn route_registered_statements(entries: &mut [StringEntry], scripts: &[(PathBuf, String, String)]) {
+    let mut words = HashSet::new();
+    for (_, _, content) in scripts {
+        registered_statement_words(content, &mut words);
+    }
+    if words.is_empty() {
+        return;
+    }
+    // Archived members with the same file name share row ids (`name#line`),
+    // so their rows cannot be told apart: leave those as they were.
+    let mut shared: HashMap<(&Path, &str), usize> = HashMap::new();
+    for (path, filename, _) in scripts {
+        *shared
+            .entry((path.as_path(), filename.as_str()))
+            .or_default() += 1;
+    }
+    for (path, filename, content) in scripts {
+        if shared[&(path.as_path(), filename.as_str())] > 1 {
+            continue;
+        }
+        route_custom_statement_rows(
+            entries,
+            |entry| entry.file_path == *path,
+            content,
+            filename,
+            &words,
+        );
+    }
+}
+
+/// Moves the dialogue rows read from a registered statement's line or block
+/// to the strings table (they lose `label`), where the game's own parser
+/// looks them up; Add mode would otherwise write them as says. The rows stay,
+/// so saved translations and Replace keep working.
+fn route_custom_statement_rows(
+    entries: &mut [StringEntry],
+    in_script: impl Fn(&StringEntry) -> bool,
+    content: &str,
+    filename: &str,
+    words: &HashSet<String>,
+) {
+    let lines = custom_statement_lines(content, words);
+    if lines.is_empty() {
+        return;
+    }
+    for entry in entries.iter_mut() {
+        if in_script(entry)
+            && entry_line_number(&entry.id, filename).is_some_and(|line| lines.contains(&line))
+        {
+            entry.metadata.remove("label");
+        }
+    }
 }
 
 /// A menu header as Ren'Py's parser reads it: `menu [name][(args)]:`, then
@@ -4503,6 +4715,18 @@ impl FormatPlugin for RenPyPlugin {
             }
         }
 
+        // Every `.rpy` script, loose and archived: the statements they register
+        // decide which lines are not says.
+        let mut scripts: Vec<(PathBuf, String, String)> = files
+            .iter()
+            .filter(|file| file.extension().is_some_and(|ext| ext == "rpy"))
+            .filter_map(|file| {
+                let content = std::fs::read_to_string(file).ok()?;
+                let name = file.file_name()?.to_string_lossy().into_owned();
+                Some((file.clone(), name, content))
+            })
+            .collect();
+
         // Script archives (named ones first, all of them as a fallback)
         let before_rpa = all.len();
         for entry in std::fs::read_dir(&game_dir)?.filter_map(|e| e.ok()) {
@@ -4513,7 +4737,7 @@ impl FormatPlugin for RenPyPlugin {
                     name.contains("script") || name == "archive.rpa"
                 })
             {
-                match self.extract_rpa_archive(&fpath, &mut warnings) {
+                match self.extract_rpa_archive_with(&fpath, &mut warnings, &mut scripts) {
                     Ok(entries) => all.extend(entries),
                     Err(e) => {
                         tracing::warn!("Failed to extract RPA {}: {}", fpath.display(), e);
@@ -4534,7 +4758,7 @@ impl FormatPlugin for RenPyPlugin {
                     }) {
                         continue; // already tried above
                     }
-                    match self.extract_rpa_archive(&fpath, &mut warnings) {
+                    match self.extract_rpa_archive_with(&fpath, &mut warnings, &mut scripts) {
                         Ok(entries) => all.extend(entries),
                         Err(e) => {
                             tracing::warn!("Failed to extract RPA {}: {}", fpath.display(), e);
@@ -4545,6 +4769,8 @@ impl FormatPlugin for RenPyPlugin {
                 }
             }
         }
+
+        route_registered_statements(&mut all, &scripts);
 
         // Keep archive rows for collision reporting, but persist active loose
         // overrides last when their stable IDs overlap archived script rows.
@@ -5909,6 +6135,109 @@ mod tests {
         assert!(entries
             .iter()
             .all(|e| e.id.starts_with("scripts.rpa#story.rpyc#s")));
+    }
+
+    #[test]
+    fn registered_statements_are_not_written_as_says() {
+        // A game that registers `phone discussion` makes Ren'Py's parser take
+        // every line starting with `phone` for that statement: `phone "x"` in
+        // a tl file stops the game at load, and the lines inside the
+        // statement's block are read by the game's own parser, which offers
+        // them through the strings table.
+        let statements = "python early:\n    def parse_phone(l):\n        return None\n    renpy.register_statement(\n        \"phone discussion\",\n        block=True,\n        parse=parse_phone)\n";
+        // A string or docstring line that starts with the word is not one.
+        let script = "label start:\n    phone discussion \"ruby1\":\n        \"ruby\" \"Can you hear me?\"\n        menu:\n            \"Yes\":\n                \"d\" \"Sure!\"\n    e \"Did you check the\nphone? It rang.\"\n    e \"Hello.\"\ninit python:\n    def f():\n        \"\"\"\nphone docs\n        \"\"\"\n        return 1\nlabel next:\n    e \"Next.\"\n";
+        // Both loose; registered in an archive and used by a loose script;
+        // used in `archive.rpa`, which is read before the `scripts.rpa` that
+        // registers the statement.
+        for layout in 0..3 {
+            let root = tempfile::tempdir().unwrap();
+            let game = root.path().join("game");
+            fs::create_dir_all(&game).unwrap();
+            if layout == 2 {
+                fs::write(
+                    game.join("archive.rpa"),
+                    build_rpa(&[("script.rpy", script.as_bytes().to_vec())]),
+                )
+                .unwrap();
+            } else {
+                fs::write(game.join("script.rpy"), script).unwrap();
+            }
+            if layout == 0 {
+                fs::write(game.join("statements.rpy"), statements).unwrap();
+            } else {
+                fs::write(
+                    game.join("scripts.rpa"),
+                    build_rpa(&[("statements.rpy", statements.as_bytes().to_vec())]),
+                )
+                .unwrap();
+            }
+            let plugin = RenPyPlugin::new();
+            let mut entries = plugin.extract(root.path()).unwrap();
+            let label = |text: &str| {
+                let entry = entries.iter().find(|e| e.source == text);
+                let entry = entry.unwrap_or_else(|| panic!("{layout} {text}: {entries:?}"));
+                entry.metadata.contains_key("label")
+            };
+            for text in ["ruby1", "Can you hear me?", "Sure!"] {
+                assert!(!label(text), "{layout} {text}");
+            }
+            for text in ["Hello.", "Next."] {
+                assert!(label(text), "{layout} {text}");
+            }
+            for entry in &mut entries {
+                entry.translation = Some(format!("T {}", entry.source));
+            }
+            plugin.inject_add(root.path(), "es", &entries).unwrap();
+            let tl_dir = game.join("tl/es");
+            let tl = fs::read_to_string(tl_dir.join("script.rpy")).unwrap();
+            assert!(
+                !tl.lines()
+                    .any(|line| line.trim_start().starts_with("phone")),
+                "{layout}: {tl}"
+            );
+            for text in ["Hello.", "Next."] {
+                assert!(
+                    tl.contains(&format!("    e \"T {text}\"\n")),
+                    "{layout}: {tl}"
+                );
+            }
+            let strings = fs::read_to_string(tl_dir.join("locust_strings.rpy")).unwrap();
+            for text in ["ruby1", "Can you hear me?", "Sure!"] {
+                assert!(
+                    strings.contains(&format!("    old \"{text}\"\n    new \"T {text}\"\n")),
+                    "{text}: {strings}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_named_archived_scripts_keep_their_says() {
+        // `day1/events.rpy` and `day2/events.rpy` share row ids, so a
+        // registered statement on one's line 2 must not move the other's say.
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(
+            game.join("scripts.rpa"),
+            build_rpa(&[
+                (
+                    "statements.rpy",
+                    b"python early:\n    renpy.register_statement(\"phone discussion\", block=True)\n"
+                        .to_vec(),
+                ),
+                (
+                    "day1/events.rpy",
+                    b"label one:\n    phone discussion \"k\":\n        \"r\" \"In.\"\n".to_vec(),
+                ),
+                ("day2/events.rpy", b"label two:\n    e \"Hi.\"\n".to_vec()),
+            ]),
+        )
+        .unwrap();
+        let entries = RenPyPlugin::new().extract(root.path()).unwrap();
+        let hi = entries.iter().find(|entry| entry.source == "Hi.").unwrap();
+        assert!(hi.metadata.contains_key("label"), "{entries:?}");
     }
 
     #[test]
