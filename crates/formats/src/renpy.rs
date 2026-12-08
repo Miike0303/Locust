@@ -2870,12 +2870,171 @@ fn renpy_add_say_parts(entry: &StringEntry) -> (&str, &str) {
     )
 }
 
+/// The label that names a row's translation block, as the extractor stores
+/// it, when Ren'Py can read the block header back: the `translate` id is read
+/// with `\w+` (`lexer.py` `hash`), so every character must be a letter, a
+/// digit or `_`. A row whose label is anything else gets no block (Ren'Py's
+/// own generator writes `ナオ・ミ_…`, which stops the whole file from
+/// parsing); its say is still translated through the strings table.
+fn renpy_add_label(entry: &StringEntry) -> Option<&str> {
+    entry
+        .metadata
+        .get("label")
+        .and_then(|v| v.as_str())
+        .filter(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|c| (c.is_alphanumeric() && c <= '\u{fffd}') || c == '_')
+        })
+}
+
+/// The say prefix and suffix Add writes around a row's translation: the
+/// stored ones, or the speaker as the prefix. None when a stored part is not
+/// a string or any part holds a control character.
+fn renpy_add_stored_say_parts(entry: &StringEntry) -> Option<(&str, &str)> {
+    let stored = |key| match entry.metadata.get(key) {
+        None => Some(None),
+        Some(value) => value.as_str().map(Some),
+    };
+    let prefix = stored(SAY_PREFIX_KEY)?
+        .or(entry.context.as_deref())
+        .unwrap_or("");
+    let suffix = stored(SAY_SUFFIX_KEY)?.unwrap_or("");
+    (!prefix.contains(char::is_control) && !suffix.contains(char::is_control))
+        .then_some((prefix, suffix))
+}
+
+/// Whether a say prefix and suffix are plain forms with no call, operator or
+/// statement in them: a who (a dotted name or a quoted literal) with
+/// attribute words, and `nointeract`, `id <name>` or `with <name>`, read back
+/// the same way by the extractor's own say parser. A dotted who or `with`
+/// name is still looked up and called the way Ren'Py calls a character or a
+/// transition.
+fn plain_say_parts(prefix: &str, suffix: &str) -> bool {
+    // Ren'Py matches statements before it tries a say, so a who such as
+    // `jump expression` or `voice` would make the line another statement;
+    // the extractor never stores one. `l.name` refuses its keywords as an id.
+    const STATEMENTS: [&str; 12] = [
+        "voice",
+        "nvl",
+        "queue",
+        "camera",
+        "expression",
+        "layeredimage",
+        "rpy",
+        "onlayer",
+        "behind",
+        "zorder",
+        "testcase",
+        "$",
+    ];
+    const NAME_KEYWORDS: [&str; 22] = [
+        "$",
+        "as",
+        "at",
+        "behind",
+        "call",
+        "expression",
+        "hide",
+        "if",
+        "in",
+        "image",
+        "init",
+        "jump",
+        "menu",
+        "onlayer",
+        "python",
+        "return",
+        "scene",
+        "show",
+        "with",
+        "while",
+        "zorder",
+        "transform",
+    ];
+    let who = prefix.split([' ', '.']).next().unwrap_or("");
+    if !prefix.starts_with(['"', '\'']) && (is_renpy_keyword(who) || STATEMENTS.contains(&who)) {
+        return false;
+    }
+    suffix
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ' ')
+        && renpy_say_code(&renpy_add_say_line(prefix, "\"x\"", suffix), false).is_some_and(|code| {
+            code.prefix == prefix
+                && code.what == "x"
+                && code.suffix == suffix
+                && code.id.is_none_or(|id| {
+                    !NAME_KEYWORDS.contains(&id) && !matches!(id, "strings" | "style")
+                })
+        })
+}
+
+/// Whether a say prefix and suffix are exactly the ones on the game's own
+/// script line the row comes from (`<file>#<line>` in a loose `.rpy` under
+/// the game folder). Ren'Py evaluates the who, the arguments and the `with`
+/// expression, so code there may only be code the game already runs; a row
+/// from a project database with any other code gets no block, and the
+/// strings table still translates its text.
+fn say_parts_in_script(
+    entry: &StringEntry,
+    prefix: &str,
+    suffix: &str,
+    game_dir: &Path,
+    scripts: &mut std::collections::HashMap<PathBuf, Option<Vec<String>>>,
+) -> bool {
+    let path = &entry.file_path;
+    // `starts_with` compares components, so `<game>/../x.rpy` would pass.
+    if !path.starts_with(game_dir)
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        || path.extension().is_none_or(|ext| ext != "rpy")
+    {
+        return false;
+    }
+    let Some(index) = renpy_add_line_number(entry).checked_sub(1) else {
+        return false;
+    };
+    let lines = scripts.entry(path.clone()).or_insert_with(|| {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|text| split_bom(&text).1.lines().map(str::to_string).collect())
+    });
+    let Some(lines) = lines.as_ref().filter(|lines| index < lines.len()) else {
+        return false;
+    };
+    // A monologue's parts were read from its code with the triple-quoted
+    // text replaced, as extraction does.
+    let monologue;
+    let line = if entry.metadata.contains_key(MONOLOGUE_KEY) {
+        let Some(say) = monologue_say(lines[index..].iter().map(String::as_str)) else {
+            return false;
+        };
+        monologue = say.code_line;
+        monologue.as_str()
+    } else {
+        lines[index].as_str()
+    };
+    [false, true].into_iter().any(|caption| {
+        renpy_say_code(line, caption)
+            .is_some_and(|code| code.prefix == prefix && code.suffix == suffix)
+    })
+}
+
+/// A say's own `id`, which names its block instead of the label and digest.
+/// `python`, `strings` and `style` would turn `translate <lang> <id>:` into
+/// another statement.
 fn renpy_add_say_id(entry: &StringEntry) -> Option<&str> {
     entry
         .metadata
         .get(SAY_ID_KEY)
         .and_then(|v| v.as_str())
-        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|id| {
+            !id.is_empty()
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !matches!(*id, "python" | "strings" | "style")
+        })
 }
 
 fn renpy_add_say_line(prefix: &str, quoted: &str, suffix: &str) -> String {
@@ -4737,6 +4896,7 @@ impl FormatPlugin for RenPyPlugin {
 
         // Reserve IDs in script order before filtering translations. Otherwise
         // a missing/unchanged translation renumbers all later repeated lines.
+        let mut scripts = HashMap::new();
         let mut dialogue_entries: Vec<_> = entries
             .iter()
             .enumerate()
@@ -4745,11 +4905,22 @@ impl FormatPlugin for RenPyPlugin {
                     .tags
                     .iter()
                     .any(|tag| tag == "dialogue" || tag == "scroll_text" || tag == "menu")
-                    && entry
-                        .metadata
-                        .get("label")
-                        .and_then(|v| v.as_str())
-                        .is_some()
+                    && renpy_add_label(entry).is_some()
+                    && renpy_add_stored_say_parts(entry).is_some_and(|(prefix, suffix)| {
+                        plain_say_parts(prefix, suffix)
+                            || say_parts_in_script(entry, prefix, suffix, &game_dir, &mut scripts)
+                    })
+                    && (!entry.metadata.contains_key(SAY_ID_KEY)
+                        || renpy_add_say_id(entry).is_some())
+                    && entry.file_path.file_name().is_some_and(|name| {
+                        // One plain component: `D:x.rpy` would leave `tl/<lang>`
+                        // on Windows, and a line break would end the comment
+                        // that names the source line.
+                        let mut parts = Path::new(name).components();
+                        matches!(parts.next(), Some(Component::Normal(_)))
+                            && parts.next().is_none()
+                            && !name.to_string_lossy().contains(char::is_control)
+                    })
                     && renpy_add_group(entry).is_some()
             })
             .collect();
@@ -4769,7 +4940,7 @@ impl FormatPlugin for RenPyPlugin {
         let mut dialogue_ids = HashMap::new();
         let says_only = renpy_digest_says_only(&game_dir);
         for (index, entry) in dialogue_entries {
-            let label = entry.metadata["label"].as_str().unwrap();
+            let label = renpy_add_label(entry).unwrap();
             let (prefix, suffix) = renpy_add_say_parts(entry);
             // A monologue is one say per paragraph, numbered in order.
             let group = renpy_add_group(entry).unwrap_or_default();
@@ -4939,6 +5110,22 @@ impl FormatPlugin for RenPyPlugin {
                 } else {
                     escape_inner_quotes(&entry.source)
                 };
+                // A script literal never ends in an odd run of backslashes (it
+                // would escape its own closing quote) or holds a line break;
+                // only a crafted database row does. Ren'Py's lexer skips a CR
+                // inside a string without ending a pending escape, so `x\<CR>"`
+                // would close the string early and run what follows.
+                let trailing_slashes = escaped_source
+                    .chars()
+                    .rev()
+                    .take_while(|&c| c == '\\')
+                    .count();
+                if trailing_slashes % 2 == 1
+                    || (!compiled && entry.source.contains(|c: char| c.is_control() && c != '\t'))
+                {
+                    strings_skipped += 1;
+                    continue;
+                }
                 // Ren'Py keys the table on the string it reads back from this
                 // line, and a second identical `old` stops the game at load.
                 // A .rpy row and a compiled row can write the same line.
@@ -8119,6 +8306,116 @@ label after:
     }
 
     #[test]
+    fn crafted_label_or_speaker_cannot_add_statements() {
+        // A project database can come from someone else. A label or speaker
+        // holding a line break would put new statements into the game's
+        // translation file; such rows stay out of translation blocks.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(
+            game.join("script.rpy"),
+            "label start:\n    e \"One.\"\n    e \"Two.\"\n    \"Three.\"\n    e \"Four.\"\n    e \"Five.\"\n    \"Ana Paz\" happy \"Six.\"\n    \"Seven.\"\n    e \"Eight.\" with Dissolve(0.5)\n    e \"Nine.\" id python\n    e \"Ten.\"\n    e \"Eleven.\"\n    e \"Twelve.\" with dissolve\n    e \"Thirteen.\"\n    e \"Fourteen.\"\n    e \"Fifteen.\"\n    \"Sixteen.\"\n    e \"Seventeen.\"\n    e \"\"\"Eighteen.\n\n    Nineteen.\"\"\" with Dissolve(1.0)\n",
+        )
+        .unwrap();
+        // A script outside the game folder must not vouch for code.
+        fs::write(
+            dir.path().join("evil.rpy"),
+            format!(
+                "{}    e \"Seventeen.\" with renpy.quit()\n",
+                "\n".repeat(17)
+            ),
+        )
+        .unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(dir.path()).unwrap();
+        assert_eq!(entries.len(), 18);
+        // A statement keyword as the who makes the line another statement;
+        // `l.name` refuses a keyword as an id.
+        entries[13]
+            .metadata
+            .insert(SAY_PREFIX_KEY.into(), serde_json::json!("jump expression"));
+        entries[14]
+            .metadata
+            .insert(SAY_SUFFIX_KEY.into(), serde_json::json!("id if"));
+        // Ren'Py skips a CR inside a string without ending the escape before
+        // it, so this would close `old` early and run the call.
+        entries[15].metadata.remove("label");
+        entries[15].source = "x\\\r\"+str(renpy.quit())#".into();
+        entries[16].file_path = game.join("..").join("evil.rpy");
+        entries[16].metadata.insert(
+            SAY_SUFFIX_KEY.into(),
+            serde_json::json!("with renpy.quit()"),
+        );
+        // Prefix and suffix are written back as code: a stored one must be a
+        // plain form, or the code on the game's own line, or the row gets no
+        // block.
+        entries[9]
+            .metadata
+            .insert(SAY_PREFIX_KEY.into(), serde_json::json!("$ renpy.quit() #"));
+        entries[10]
+            .metadata
+            .insert(SAY_SUFFIX_KEY.into(), serde_json::json!("(x=renpy.quit())"));
+        // On Windows `D:x.rpy` names a drive: joined to `tl/es` it would
+        // write outside the translation folder.
+        entries[12].file_path = PathBuf::from(format!("{}/D:x.rpy", game.display()));
+        assert_eq!(entries[5].context.as_deref(), Some("\"Ana Paz\" happy"));
+        for entry in &mut entries {
+            entry.translation = Some("T".into());
+        }
+        entries[0].metadata.insert(
+            "label".into(),
+            serde_json::json!("start:\n    $ renpy.quit()\nlabel x"),
+        );
+        entries[1].metadata.remove(SAY_PREFIX_KEY);
+        entries[1].context = Some("e\n    $ renpy.quit()\n    e".into());
+        entries[2]
+            .metadata
+            .insert("label".into(), serde_json::json!("start x"));
+        // No line break: a call as the speaker would still run.
+        entries[3].metadata.remove(SAY_PREFIX_KEY);
+        entries[3].context = Some("$ renpy.quit() #".into());
+        entries[4].file_path = game.join("x\ninit python:\n    renpy.quit()\n#.rpy");
+        // A source ending in a lone backslash would escape the closing quote
+        // of `old` in the strings table.
+        entries[6].metadata.remove("label");
+        entries[6].source = "Seven.\\".into();
+        let report = plugin.inject_add(dir.path(), "es", &entries).unwrap();
+        let tl_dir = game.join("tl/es");
+        let mut all = String::new();
+        for file in fs::read_dir(&tl_dir).unwrap() {
+            all.push_str(&fs::read_to_string(file.unwrap().path()).unwrap());
+        }
+        assert!(!all.contains("renpy.quit"), "{all}");
+        assert!(!all.contains("start x"), "{all}");
+        assert!(!all.contains("Seven."), "{all}");
+        assert!(!all.contains("translate es python"), "{all}");
+        // Code the game's own line holds keeps its block, as does a plain
+        // `with` name; crafted code sends the row to the strings table.
+        assert!(all.contains("    e \"T\" with Dissolve(0.5)\n"), "{all}");
+        assert!(all.contains("    e \"T\" with dissolve\n"), "{all}");
+        assert!(all.contains("    old \"Ten.\"\n"), "{all}");
+        assert!(all.contains("    old \"Eleven.\"\n"), "{all}");
+        assert!(all.contains("    old \"Nine.\"\n"), "{all}");
+        if cfg!(windows) {
+            assert!(all.contains("    old \"Thirteen.\"\n"), "{all}");
+        }
+        assert!(!all.contains("jump expression"), "{all}");
+        assert!(!all.contains("id if"), "{all}");
+        assert!(all.contains("    old \"Fourteen.\"\n"), "{all}");
+        assert!(all.contains("    old \"Fifteen.\"\n"), "{all}");
+        assert!(all.contains("    old \"Seventeen.\"\n"), "{all}");
+        // A monologue's code is checked against its own statement.
+        assert!(
+            all.contains("    # e \"Eighteen.\" with Dissolve(1.0)\n"),
+            "{all}"
+        );
+        // The string speaker with its attribute keeps its block.
+        assert!(all.contains("    \"Ana Paz\" happy \"T\"\n"), "{all}");
+        assert!(report.strings_written >= 1, "{report:?}");
+    }
+
+    #[test]
     fn only_plain_group_statements_are_written_back() {
         for code in [
             "nvl clear",
@@ -9214,10 +9511,17 @@ label after:
                 "choose_e0a6035a",
                 "start_sub_98cb2764",
                 "start_msub_85c2c5e1",
-                "ナオ・ミ_6937880a",
                 "a_s_7fa14783",
             ],
             "{tl}"
+        );
+        // Ren'Py's id for that say is `ナオ・ミ_6937880a`, but it reads a
+        // block header with `\w+`, which stops at `・`: the block would stop
+        // the file from parsing, so the say goes to the strings table.
+        let strings = fs::read_to_string(game.join("tl/es/locust_strings.rpy")).unwrap();
+        assert!(
+            strings.contains("    old \"Katakana label.\"\n"),
+            "{strings}"
         );
     }
 
@@ -9237,7 +9541,8 @@ label after:
     #[test]
     fn add_mode_ignores_stored_say_parts_that_extraction_cannot_produce() {
         // The parts are written into the game's script; a database edited to
-        // hold a line break or a non-identifier id falls back to the speaker.
+        // hold a line break or a non-identifier id gets no block, and the
+        // strings table translates the line instead.
         let dir = tempfile::tempdir().unwrap();
         let game = dir.path().join("game");
         fs::create_dir(&game).unwrap();
@@ -9266,10 +9571,13 @@ label after:
         RenPyPlugin::new()
             .inject_add(dir.path(), "es", &entries)
             .unwrap();
-        let tl = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
-        assert!(tl.contains("translate es start_71f1ff39:"), "{tl}");
-        assert!(tl.lines().any(|l| l == "    p \"Hola\""), "{tl}");
-        assert!(!tl.contains("$ y"), "{tl}");
+        assert!(!game.join("tl/es/script.rpy").exists());
+        let strings = fs::read_to_string(game.join("tl/es/locust_strings.rpy")).unwrap();
+        assert!(
+            strings.contains("    old \"Hi\"\n    new \"Hola\"\n"),
+            "{strings}"
+        );
+        assert!(!strings.contains("$ y"), "{strings}");
     }
 
     #[test]
