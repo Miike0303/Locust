@@ -8,6 +8,8 @@ use locust_core::error::Result;
 use locust_core::extraction::{Extraction, FormatPlugin, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
 
+use crate::renpy_pickle::TextKind;
+
 pub struct RenPyPlugin;
 
 const MAX_RPA_MEMBER_SIZE: usize = 64 * 1024 * 1024;
@@ -177,10 +179,10 @@ impl RenPyPlugin {
         strings
             .into_iter()
             .enumerate()
-            .map(|(n, text)| {
+            .map(|(n, (kind, text))| {
                 let mut entry =
                     StringEntry::new(format!("{id_prefix}#s{n}"), text, original.to_path_buf());
-                entry.tags = vec!["dialogue".into(), "rpyc".into()];
+                entry.tags = vec![kind.tag().into(), "rpyc".into()];
                 entry
             })
             .collect()
@@ -3838,7 +3840,12 @@ fn rpyc_payload(bytes: &[u8]) -> std::result::Result<&[u8], String> {
 /// The same bounded, inert AST reader serves loose and archived scripts.
 /// Unsupported/malformed pickles retain conservative fallback text, but the
 /// diagnostic makes extraction incomplete even when fallback yields rows.
-fn harvest_rpyc_strings_with_diagnostics(bytes: &[u8]) -> (Vec<String>, Option<String>) {
+///
+/// Visible strings of a compiled script with the node each came from; the
+/// untyped fallback cannot tell, so its rows stay dialogue as before.
+fn harvest_rpyc_strings_with_diagnostics(
+    bytes: &[u8],
+) -> (Vec<(TextKind, String)>, Option<String>) {
     let payload = match rpyc_payload(bytes) {
         Ok(payload) => payload,
         Err(reason) => return (Vec::new(), Some(reason)),
@@ -3868,12 +3875,13 @@ fn harvest_rpyc_strings_with_diagnostics(bytes: &[u8]) -> (Vec<String>, Option<S
     };
 
     let mut seen = std::collections::HashSet::new();
-    let (strings, warning) = match crate::renpy_pickle::visible_text(&pickle) {
+    let (strings, warning) = match crate::renpy_pickle::visible_text_kinds(&pickle) {
         Ok(strings) => (strings, None),
         Err(reason) => (
             scan_pickle_strings(&pickle)
                 .into_iter()
                 .filter(|s| is_renpy_fallback_text(s))
+                .map(|s| (TextKind::Dialogue, s))
                 .collect(),
             Some(format!(
                 "typed rpyc reader failed ({reason}); using conservative string fallback"
@@ -3882,14 +3890,18 @@ fn harvest_rpyc_strings_with_diagnostics(bytes: &[u8]) -> (Vec<String>, Option<S
     };
     let strings = strings
         .into_iter()
-        .filter(|s| seen.insert(s.clone()))
+        .filter(|(_, s)| seen.insert(s.clone()))
         .collect();
     (strings, warning)
 }
 
 #[cfg(test)]
 fn harvest_rpyc_strings(bytes: &[u8]) -> Vec<String> {
-    harvest_rpyc_strings_with_diagnostics(bytes).0
+    harvest_rpyc_strings_with_diagnostics(bytes)
+        .0
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect()
 }
 
 /// On an unreadable AST, require prose evidence as well as the old guard.
@@ -6378,9 +6390,16 @@ mod tests {
             expected
         );
         assert_eq!(loose.len(), archived.len());
+        // Compiled rows carry their node's tag, like their `.rpy` twins (menu
+        // captions included): only spoken lines feed the dialogue window.
+        let (d, m, u) = ("dialogue", "menu", "ui_label");
+        assert_eq!(
+            loose.iter().map(|e| e.tags[0].as_str()).collect::<Vec<_>>(),
+            [d, d, d, d, m, m, d, u, u, u, u, d, u]
+        );
         for (loose, archived) in loose.iter().zip(&archived) {
             assert_eq!(loose.source, archived.source);
-            assert_eq!(loose.tags, ["dialogue", "rpyc"]);
+            assert_eq!(loose.tags[1], "rpyc");
             assert_eq!(loose.tags, archived.tags);
             assert_eq!(loose.metadata, archived.metadata);
             assert_eq!(loose.context, archived.context);
@@ -6429,7 +6448,8 @@ mod tests {
             {
                 assert_eq!(entry.source, expected);
                 assert_eq!(entry.id, format!("story.rpyc#s{i}"));
-                assert_eq!(entry.tags, ["dialogue", "rpyc"]);
+                // `Continue` is a bare caption: tagged menu, as in `.rpy`.
+                assert_eq!(entry.tags, [["dialogue", "rpyc"], ["menu", "rpyc"]][i]);
                 assert_eq!(entry.file_path, file);
             }
         }
@@ -6471,10 +6491,11 @@ mod tests {
         .unwrap();
         let result = plugin.extract_with_diagnostics(root.path()).unwrap();
         assert!(!result.complete && !result.warnings.is_empty());
+        // The untyped fallback cannot tell a node: its rows stay dialogue.
         assert!(result
             .entries
             .iter()
-            .any(|e| e.source == "Recovered dialogue!"));
+            .any(|e| e.source == "Recovered dialogue!" && e.tags == ["dialogue", "rpyc"]));
         assert!(result.entries.iter().any(|e| e.source == "Valid sibling!"));
     }
 
