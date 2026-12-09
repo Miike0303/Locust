@@ -242,7 +242,9 @@ impl MonoScriptIdentity {
 
     /// uGUI's input module reads its strings as Input Manager axis and button
     /// names on every frame: a translated name throws and the UI stops
-    /// responding, so none of its fields are text.
+    /// responding, so injection never writes its fields. Extraction still
+    /// offers them: dropping rows renumbers the heuristic rows saved after
+    /// them in the same file.
     fn reads_input_names(&self) -> bool {
         self.namespace == "UnityEngine.EventSystems" && self.class == "StandaloneInputModule"
     }
@@ -1001,10 +1003,6 @@ impl<'a> SerializedFile<'a> {
             });
         }
 
-        if script.is_some_and(MonoScriptIdentity::reads_input_names) {
-            return Ok(out);
-        }
-
         // A present tree is authoritative. Stripped UI classes require a
         // verified complete layout; an unsupported variant must not fall back
         // to guessing numeric words as string lengths.
@@ -1555,21 +1553,13 @@ fn read_layout_strings(
 }
 
 fn field_is_display(kind: Option<UiKind>, path: &str, text: &str) -> bool {
-    // Event arguments, animation/resource identifiers and input axis names
-    // are technical even when their values happen to be normal UI verbs or
-    // ordinary words (`Submit`, `Cancel`).
+    // Event arguments and animation/resource identifiers are technical even
+    // when their values happen to be normal UI verbs or ordinary words.
     if path.contains(".m_PersistentCalls.")
         || path.starts_with("m_AnimationTriggers.")
         || matches!(
             path.rsplit('.').next().unwrap_or(path),
-            "m_MethodName"
-                | "TargetObjectBundle"
-                | "TargetObjectInBundle"
-                | "RoomName"
-                | "m_HorizontalAxis"
-                | "m_VerticalAxis"
-                | "m_SubmitButton"
-                | "m_CancelButton"
+            "m_MethodName" | "TargetObjectBundle" | "TargetObjectInBundle" | "RoomName"
         )
     {
         return false;
@@ -1593,6 +1583,15 @@ fn field_is_display(kind: Option<UiKind>, path: &str, text: &str) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         && !looks_like_lorem_ipsum(t)
         && t != "Author Name"
+}
+
+/// Input Manager axis and button names that an input module of any class
+/// (custom subclasses, Rewired) reads every frame: never written.
+fn is_input_axis_field(path: &str) -> bool {
+    matches!(
+        path.rsplit('.').next().unwrap_or(path),
+        "m_HorizontalAxis" | "m_VerticalAxis" | "m_SubmitButton" | "m_CancelButton"
+    )
 }
 
 /// Read the blob node table, resolving local and Unity common string offsets.
@@ -2397,6 +2396,7 @@ pub fn rewrite_text_asset_script_inplace(
                                         && mono_name_worth_extracting(&field.text)
                                 } else {
                                     field_is_display(kind, &field.path, &field.text)
+                                        && !is_input_axis_field(&field.path)
                                 }
                         })
                     }) {
@@ -2407,8 +2407,8 @@ pub fn rewrite_text_asset_script_inplace(
                     }
                 }
                 if let Some(script) = script {
-                    // Projects extracted before the input module was excluded
-                    // still hold its axis names: never write them back.
+                    // Extraction offers the input module's axis names (their
+                    // rows keep later ids stable): never write them.
                     if script.reads_input_names() && need > name_end {
                         return Err(err(
                             file_label,
@@ -3959,9 +3959,12 @@ mod tests {
     /// button names on every frame (`GetAxisRaw`, `GetButtonDown`); a
     /// translated name throws before mouse events are processed, so the UI
     /// stops responding. Real copies: Sunkissed and OOT both offered
-    /// `Horizontal` / `Vertical` / `Submit` / `Cancel`.
+    /// `Horizontal` / `Vertical` / `Submit` / `Cancel`. The rows stay in the
+    /// extraction: a heuristic row's id counts the structural rows before it,
+    /// so dropping them would renumber saved rows (OOT: 14 of 24). Injection
+    /// refuses them instead.
     #[test]
-    fn input_module_axis_names_are_never_extracted() {
+    fn input_module_axis_rows_keep_their_place() {
         let axes = ["Horizontal", "Vertical", "Submit", "Cancel"];
         for be in [false, true] {
             let bytes = identified_mono_fixture_endian(
@@ -3976,58 +3979,69 @@ mod tests {
                 be,
             );
             let sf = SerializedFile::parse(bytes, "level0").unwrap();
-            assert!(sf.read_mono_strings(10).unwrap().is_empty());
+            let fields = sf.read_mono_strings(10).unwrap();
+            assert_eq!(
+                fields
+                    .iter()
+                    .map(|f| (f.field_index, f.text.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    (1, "Horizontal"),
+                    (2, "Vertical"),
+                    (3, "Submit"),
+                    (4, "Cancel")
+                ]
+            );
         }
-        // The same words in a game's own script are still offered.
-        let bytes = identified_mono_fixture(
-            ("PauseMenu", "", "Assembly-CSharp"),
-            "",
-            &["Submit", "Cancel"],
-            0,
-        );
-        let sf = SerializedFile::parse(bytes, "level0").unwrap();
-        assert_eq!(
-            sf.read_mono_strings(10)
-                .unwrap()
-                .iter()
-                .map(|f| f.text.as_str())
-                .collect::<Vec<_>>(),
-            ["Submit", "Cancel"]
-        );
     }
 
-    /// An older project still holds the axis rows; injection refuses them
-    /// without touching the file, and keeps writing a game's own labels.
+    /// Every extracted axis row is refused at injection without touching the
+    /// file, in both byte orders, while a game's own labels are still written.
     #[test]
-    fn input_module_axis_rows_from_older_projects_are_not_written() {
-        for (identity, accepted) in [
-            (
+    fn input_module_axis_rows_are_never_written() {
+        for be in [false, true] {
+            for (identity, accepted) in [
                 (
-                    "StandaloneInputModule",
-                    "UnityEngine.EventSystems",
-                    "UnityEngine.UI",
+                    (
+                        "StandaloneInputModule",
+                        "UnityEngine.EventSystems",
+                        "UnityEngine.UI",
+                    ),
+                    false,
                 ),
-                false,
-            ),
-            (("PauseMenu", "", "Assembly-CSharp"), true),
-        ] {
-            let bytes = identified_mono_fixture(identity, "", &["Submit", "Cancel"], 0);
-            let sf = SerializedFile::parse(bytes.clone(), "level0").unwrap();
-            // GameObject + enabled (16), script (12), empty m_Name (4).
-            let submit = sf.objects[0].data_abs as usize + 32;
-            assert_eq!(&bytes[submit + 4..submit + 10], b"Submit");
-            let mut after = bytes.clone();
-            let written =
-                rewrite_text_asset_script_inplace(&mut after, submit, 6, "Enviar", "level0");
-            assert_eq!(written.is_ok(), accepted, "{identity:?}");
-            assert_eq!(after == bytes, !accepted, "{identity:?}");
+                (("PauseMenu", "", "Assembly-CSharp"), true),
+            ] {
+                let bytes = identified_mono_fixture_endian(
+                    identity,
+                    "",
+                    &["Horizontal", "Vertical", "Submit", "Cancel"],
+                    0,
+                    be,
+                );
+                let sf = SerializedFile::parse(bytes.clone(), "level0").unwrap();
+                let fields = sf.read_mono_strings(10).unwrap();
+                assert_eq!(fields.len(), 4, "{identity:?}");
+                for f in &fields {
+                    let mut after = bytes.clone();
+                    let written = rewrite_text_asset_script_inplace(
+                        &mut after,
+                        f.len_offset,
+                        f.byte_len,
+                        "Abc",
+                        "level0",
+                    );
+                    assert_eq!(written.is_ok(), accepted, "{identity:?} {}", f.text);
+                    assert_eq!(after != bytes, accepted, "{identity:?} {}", f.text);
+                }
+            }
         }
     }
 
     /// With a type tree the field names are known: an input module of any
-    /// class (custom subclasses, Rewired) keeps its axis names out.
+    /// class (custom subclasses, Rewired) keeps its rows, and injection
+    /// refuses its axis names while writing its real text.
     #[test]
-    fn input_module_axis_fields_stay_out_with_a_type_tree() {
+    fn input_module_axis_fields_are_not_written_with_a_type_tree() {
         for be in [false, true] {
             let tree = [
                 (0, "MonoBehaviour", "Base", -1, 0),
@@ -4043,14 +4057,15 @@ mod tests {
                 (1, "string", "m_CancelButton", -1, 0),
                 (1, "string", "m_Hint", -1, 0),
             ];
-            let mut p = ui05_payload("12 a 1 a 12 a s:m_Name a", be, &[], &[]);
-            for s in [
+            let texts = [
                 "Horizontal",
                 "Vertical",
                 "Submit",
                 "Cancel",
                 "Press any key",
-            ] {
+            ];
+            let mut p = ui05_payload("12 a 1 a 12 a s:m_Name a", be, &[], &[]);
+            for s in texts {
                 ui05_string(&mut p, s, be);
             }
             let bytes = ui05_asset(
@@ -4060,15 +4075,25 @@ mod tests {
                 be,
                 Some(&tree),
             );
-            let sf = SerializedFile::parse(bytes, "level0").unwrap();
+            let sf = SerializedFile::parse(bytes.clone(), "level0").unwrap();
+            let fields = sf.read_mono_strings(10).unwrap();
             assert_eq!(
-                sf.read_mono_strings(10)
-                    .unwrap()
-                    .iter()
-                    .map(|f| f.text.as_str())
-                    .collect::<Vec<_>>(),
-                ["Press any key"]
+                fields.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(),
+                texts
             );
+            for f in &fields {
+                let mut after = bytes.clone();
+                let written = rewrite_text_asset_script_inplace(
+                    &mut after,
+                    f.len_offset,
+                    f.byte_len,
+                    "Abc",
+                    "level0",
+                );
+                let hint = f.text == "Press any key";
+                assert_eq!(written.is_ok(), hint, "{}", f.text);
+                assert_eq!(after != bytes, hint, "{}", f.text);
+            }
         }
     }
 
