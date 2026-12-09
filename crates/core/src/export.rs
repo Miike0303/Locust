@@ -423,6 +423,10 @@ fn escape_po(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// Decodes `\t`, which gettext tools write for a tab (GNU msgcat rewrites
+/// a raw tab in a Locust export that way). Other escapes stay text, so a game
+/// code typed with one backslash (`\v[1]`, `\fb`) never becomes a control
+/// character.
 fn unescape_po(s: &str) -> String {
     let mut result = String::new();
     let mut chars = s.chars();
@@ -431,6 +435,7 @@ fn unescape_po(s: &str) -> String {
             match chars.next() {
                 Some('n') => result.push('\n'),
                 Some('r') => result.push('\r'),
+                Some('t') => result.push('\t'),
                 Some('"') => result.push('"'),
                 Some('\\') => result.push('\\'),
                 Some(other) => {
@@ -1714,6 +1719,46 @@ mod tests {
             po.contains("msgctxt \"e1\""),
             "export must write msgctxt ids"
         );
+    }
+
+    #[test]
+    fn test_import_po_decodes_tabs_written_by_gettext_tools() {
+        // GNU msgcat 0.22.5 rewrote a Locust export's raw tabs as `\t`, in
+        // msgctxt, msgid, msgstr and the continuation lines of a wrapped
+        // string (this is its output). Import reads them back as tabs.
+        let msgcat = concat!(
+            "msgid \"\"\n",
+            "msgstr \"Content-Type: text/plain; charset=UTF-8\\n\"\n",
+            "\n",
+            "msgctxt \"story\\t1\"\n",
+            "msgid \"Tab\\there\"\n",
+            "msgstr \"\"\n",
+            "\"Tab\\taquí, and a long line\\tthat gettext wraps when it is wider than seventy-\"\n",
+            "\"nine columns\\tend\"\n",
+        );
+        let imported = import_po(msgcat).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].id.as_deref(), Some("story\t1"));
+        assert_eq!(imported[0].source, "Tab\there");
+        assert_eq!(
+            imported[0].translation,
+            "Tab\taquí, and a long line\tthat gettext wraps when it is wider than \
+             seventy-nine columns\tend"
+        );
+        // Other escapes stay text: a game code typed with one backslash does
+        // not become a control character, and a doubled backslash, as Locust
+        // exports it, stays one backslash.
+        let po = concat!(
+            "msgid \"\"\n",
+            "msgstr \"Content-Type: text/plain; charset=UTF-8\\n\"\n",
+            "\n",
+            "msgctxt \"e3\"\n",
+            "msgid \"\\\\V[1] \\\\t\"\n",
+            "msgstr \"\\v[1] \\fb \\a \\q \\\\t\"\n",
+        );
+        let imported = import_po(po).unwrap();
+        assert_eq!(imported[0].source, r"\V[1] \t");
+        assert_eq!(imported[0].translation, r"\v[1] \fb \a \q \t");
     }
 
     fn assert_po_comment_roundtrip(entries: &[StringEntry], po: &str) {

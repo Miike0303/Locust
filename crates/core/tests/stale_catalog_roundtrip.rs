@@ -338,3 +338,34 @@ fn non_stale_xliff_matches_previous_serializer_bytes() {
         expected.as_bytes()
     );
 }
+
+#[tokio::test]
+async fn po_saved_by_gettext_tools_still_matches_sources_with_tabs() {
+    // GNU msgcat 0.22.5 rewrites a Locust export's raw tabs as `\t` (this is
+    // its output). The row still matches its source and id, so the
+    // translation is imported instead of being skipped as outdated.
+    let db = Database::open_in_memory().unwrap();
+    db.save_entries(&[StringEntry::new(
+        "story\t1",
+        "Tab\there",
+        "story.json".into(),
+    )])
+    .unwrap();
+    let msgcat = concat!(
+        "msgid \"\"\n",
+        "msgstr \"Content-Type: text/plain; charset=UTF-8\\n\"\n",
+        "\n",
+        "msgctxt \"story\\t1\"\n",
+        "msgid \"Tab\\there\"\n",
+        "msgstr \"Tab\\taquí\"\n",
+    );
+    let (updates, skipped) = po_entries_for_batch(&import_po(msgcat).unwrap());
+    assert_eq!(skipped, 0);
+    let report = db.save_imported_translations_batch(updates).await.unwrap();
+    assert_eq!(
+        (report.imported, report.stale_sources, report.unknown_ids),
+        (1, 0, 0)
+    );
+    let row = db.get_entry("story\t1").unwrap().unwrap();
+    assert_eq!(row.translation.as_deref(), Some("Tab\taquí"));
+}
