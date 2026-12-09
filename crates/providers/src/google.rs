@@ -585,11 +585,17 @@ mod tests {
                     };
                     let blocked = body == "q=c&q=d"
                         && (mode == "blocked"
+                            || mode == "slow-blocked"
                             || mode == "cancel"
                             || (mode == "recover" && call == 1));
                     let malformed = mode == "malformed" && (body == "q=c&q=d" || body == "q=d");
                     if mode == "cancel-inflight" && body == "q=c&q=d" {
                         tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    // A loaded machine answers late: the block must still be
+                    // recorded before the next paced request may start.
+                    if mode == "slow-blocked" && blocked {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                     let (status, response) = if blocked {
                         (
@@ -954,8 +960,11 @@ mod tests {
                 load_pending_entries, RetryConfig, TranslationManager, TranslationOptions,
             },
         };
-        for rpm in [None, Some(6000)] {
-            let (base_url, log, serving) = partial_server("blocked").await;
+        // Paced slots leave a wide margin for a slow blocked answer: at 6000 RPM
+        // the third chunk left 10 ms after the second, before the 503 was
+        // recorded on a loaded machine.
+        for rpm in [None, Some(120)] {
+            let (base_url, log, serving) = partial_server("slow-blocked").await;
             let limiter = Arc::new(RateLimiter::google(rpm, None));
             let provider = Arc::new(GoogleTranslateProvider {
                 base_url,
@@ -1003,9 +1012,11 @@ mod tests {
             })
             .await
             .unwrap();
-            // The next attempt queues behind Google's cooldown, then cancellation
-            // must release its position without another POST or lost receipts.
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Wait past the next paced slot (1 s at 120 RPM, about 1.97 s in
+            // AIMD) so only Google's cooldown holds the queued retry back, then
+            // cancellation must release its position without another POST or
+            // lost receipts.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
             cancel.cancel();
             tokio::time::timeout(Duration::from_secs(1), job)
                 .await
