@@ -1768,6 +1768,149 @@ pub(crate) fn visible_len(s: &str) -> usize {
     n
 }
 
+/// One MPP_ChoiceEX condition in a Show Choices option. `if(cond)` shows the
+/// option only while `cond` holds and `en(cond)` greys it out otherwise. The
+/// plugin finds them anywhere in the text with `/\s?if\((.+?)\)/` and
+/// `/\s?en\((.+?)\)/`, hides them from the player and runs `cond` through
+/// `eval`: they are code inside translatable text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChoiceCondition<'a> {
+    /// Byte range of the whole match, with the one whitespace `\s?` takes.
+    start: usize,
+    end: usize,
+    keyword: &'a str,
+    condition: &'a str,
+}
+
+/// Line terminators, which JavaScript's `.` does not match.
+fn is_js_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// Every MPP_ChoiceEX condition in `text`, left to right, matched like the
+/// plugin's expressions: no word boundary before the keyword, at least one
+/// character inside, up to the first `)` on the same line. One pass over the
+/// text: a translation of any length cannot stall injection.
+fn choice_conditions(text: &str) -> Vec<ChoiceCondition<'_>> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(keyword_at) = next_choice_keyword(text, from) {
+        let open = keyword_at + 3;
+        let Some(first) = text[open..]
+            .chars()
+            .next()
+            .filter(|c| !is_js_line_break(*c))
+        else {
+            from = keyword_at + 1;
+            continue;
+        };
+        let inside = open + first.len_utf8();
+        let close = text[inside..]
+            .find(|c: char| c == ')' || is_js_line_break(c))
+            .map_or(text.len(), |at| inside + at);
+        if !text[close..].starts_with(')') {
+            // No `)` before the line ends: no later keyword on this line can
+            // find one either.
+            from = close;
+            continue;
+        }
+        let start = text[from..keyword_at]
+            .chars()
+            .next_back()
+            .filter(|c| c.is_whitespace())
+            .map_or(keyword_at, |c| keyword_at - c.len_utf8());
+        found.push(ChoiceCondition {
+            start,
+            end: close + 1,
+            keyword: &text[keyword_at..keyword_at + 2],
+            condition: &text[open..close],
+        });
+        from = close + 1;
+    }
+    found
+}
+
+/// Byte offset of the first `if(` or `en(` that starts at or after `from`.
+fn next_choice_keyword(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = from + 2;
+    while at < bytes.len() {
+        let paren = at + bytes[at..].iter().position(|&b| b == b'(')?;
+        if matches!(&bytes[paren - 2..paren], b"if" | b"en") {
+            return Some(paren - 2);
+        }
+        at = paren + 1;
+    }
+    None
+}
+
+/// Whether `text` holds exactly `wanted`'s conditions, in the same order.
+fn has_choice_conditions(wanted: &[ChoiceCondition<'_>], text: &str) -> bool {
+    let found = choice_conditions(text);
+    found.len() == wanted.len()
+        && found
+            .iter()
+            .zip(wanted)
+            .all(|(f, w)| f.keyword == w.keyword && f.condition == w.condition)
+}
+
+/// The text to write for a Show Choices option so its MPP_ChoiceEX conditions
+/// keep working, or `None` when that cannot be done safely: the row is then
+/// skipped and the game keeps its own option.
+///
+/// Machine translation renames the keywords (`if(` becomes `si(`, `en(`
+/// becomes `es(`), which leaves every hidden option visible. When the
+/// source's conditions lead the option, as they do in every game seen, and
+/// the translation still starts with each of them in order, under any short
+/// keyword, the source's prefix replaces them. A translation may never add a
+/// condition: the plugin would run it as code.
+fn choice_translation_keeping_conditions<'t>(
+    source: &str,
+    translation: &'t str,
+) -> Option<std::borrow::Cow<'t, str>> {
+    let wanted = choice_conditions(source);
+    if has_choice_conditions(&wanted, translation) {
+        return Some(std::borrow::Cow::Borrowed(translation));
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    let prefix_end = wanted
+        .iter()
+        .try_fold(0, |at, w| (w.start == at).then_some(w.end))?;
+    let mut rest = translation;
+    for w in &wanted {
+        // The renamed keyword: up to six letters, maybe a space, then the
+        // source's own `(cond)`.
+        let call = rest.trim_start();
+        let keyword = call
+            .find(|c: char| !c.is_alphabetic())
+            .unwrap_or(call.len());
+        if call[..keyword].chars().count() > 6 {
+            return None;
+        }
+        rest = call[keyword..]
+            .trim_start()
+            .strip_prefix('(')?
+            .strip_prefix(w.condition)?
+            .strip_prefix(')')?;
+    }
+    let source_text = &source[prefix_end..];
+    let gap = &source_text[..source_text.len() - source_text.trim_start().len()];
+    let body = rest.trim_start();
+    if body.is_empty() && !source_text.trim().is_empty() {
+        return None;
+    }
+    let repaired = format!("{}{gap}{body}", &source[..prefix_end]);
+    has_choice_conditions(&wanted, &repaired).then_some(std::borrow::Cow::Owned(repaired))
+}
+
+/// Show Choices rows (`…#cmd_N#choice_M`) carry MPP_ChoiceEX conditions.
+fn is_show_choices_row(id: &str) -> bool {
+    id.rsplit_once("#choice_")
+        .is_some_and(|(_, index)| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Word-wrap to lines whose visible length fits `width`. A word longer than
 /// the width gets its own line rather than being split.
 /// Fields that carry the game's own hand-wrapped line breaks — Iavra pack
@@ -2596,10 +2739,15 @@ impl RpgMakerMvPlugin {
                             // Keep original line breaks, just like a fresh injection.
                             continue;
                         }
-                        // Replace mode reaches Iavra packs and multi-line database
-                        // `description` fields too, so restore line width here.
-                        // Message blocks then wrap each paragraph at their width floor.
-                        let translation = rewrap_to_source_width(&entry.source, translation);
+                        let Some(translation) = Self::prepared_translation(entry, translation)
+                        else {
+                            strings_skipped += 1;
+                            *skip_reasons.entry("unsafe_controls".into()).or_default() += 1;
+                            // On revision the file is rebuilt from the original, which
+                            // puts the game's own text back in place of an older output.
+                            file_changed |= original.is_some();
+                            continue;
+                        };
                         Self::apply_translation(&mut json, filename, &entry.id, &translation);
                         strings_written += 1;
                         file_changed = true;
@@ -2631,6 +2779,23 @@ impl RpgMakerMvPlugin {
             warnings,
             files_written,
         })
+    }
+
+    /// The text injection writes for a translated row, or `None` to skip it.
+    /// Replace mode reaches Iavra packs and multi-line database `description`
+    /// fields too, so every row gets its source's line width back (message
+    /// blocks then wrap each paragraph at their width floor). Show Choices
+    /// options keep their MPP_ChoiceEX conditions; one whose translation would
+    /// break or add a condition is skipped.
+    fn prepared_translation(entry: &StringEntry, translation: &str) -> Option<String> {
+        if !is_show_choices_row(&entry.id) {
+            return Some(rewrap_to_source_width(&entry.source, translation));
+        }
+        let kept = choice_translation_keeping_conditions(&entry.source, translation)?;
+        let wrapped = rewrap_to_source_width(&entry.source, &kept);
+        // Re-wrapping joins lines, which can complete a condition the check
+        // above saw as broken: check the text that is actually written.
+        has_choice_conditions(&choice_conditions(&entry.source), &wrapped).then_some(wrapped)
     }
 
     fn prepare_data_file(
@@ -2724,10 +2889,14 @@ impl RpgMakerMvPlugin {
                     // Keep original line breaks, just like a fresh injection.
                     continue;
                 }
-                // Replace mode reaches Iavra packs and multi-line database
-                // `description` fields too, so restore line width here.
-                // Message blocks then wrap each paragraph at their width floor.
-                let translation = rewrap_to_source_width(&entry.source, translation);
+                let Some(translation) = Self::prepared_translation(entry, translation) else {
+                    strings_skipped += 1;
+                    *skip_reasons.entry("unsafe_controls".into()).or_default() += 1;
+                    // On revision the file is rebuilt from the original, which
+                    // puts the game's own text back in place of an older output.
+                    file_changed |= original.is_some();
+                    continue;
+                };
                 Self::apply_translation(&mut json, filename, &entry.id, &translation);
                 strings_written += 1;
                 file_changed = true;
@@ -5359,5 +5528,240 @@ mod tests {
         assert!(!raw.trim_start().starts_with('{'));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn choice_fixture(filename: &str, choices: &[&str]) -> (serde_json::Value, String) {
+        let list = serde_json::json!([
+            {"code": 102, "indent": 0, "parameters": [choices, -1, 0, 2, 0]},
+            {"code": 0, "indent": 0, "parameters": []}
+        ]);
+        let (json, prefix) = match filename {
+            "Map001.json" => (
+                serde_json::json!({"displayName": "Room", "events": [null,
+                    {"name": "Event", "pages": [{"list": list}]}]}),
+                "0#event_1#page_0",
+            ),
+            "CommonEvents.json" => (
+                serde_json::json!([null, {"name": "Common", "trigger": 0, "list": list}]),
+                "1",
+            ),
+            "Troops.json" => (
+                serde_json::json!([null, {"name": "Troop", "members": [],
+                    "pages": [{"list": list}]}]),
+                "1#page_0",
+            ),
+            _ => panic!("unexpected choice fixture: {filename}"),
+        };
+        (json, format!("{filename}#{prefix}#cmd_0"))
+    }
+
+    fn injected_choices(filename: &str, json: &serde_json::Value) -> Vec<String> {
+        let command = match filename {
+            "Map001.json" => &json["events"][1]["pages"][0]["list"][0],
+            "CommonEvents.json" => &json[1]["list"][0],
+            _ => &json[1]["pages"][0]["list"][0],
+        };
+        command["parameters"][0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|choice| choice.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// MPP_ChoiceEX reads `if(cond)` / `en(cond)` in Show Choices text and runs
+    /// `cond` as code. Machine translation turned them into `si(` / `es(` in a
+    /// real Spanish output (139 of 158 options of one game), which shows every
+    /// hidden option. Injection must put the conditions back or keep the source.
+    #[test]
+    fn test_inject_keeps_mpp_choice_conditions_working() {
+        let choices = [
+            "if(s[110])Give a Blank Card♥",
+            "en(v[29]!==1)Traditional outfit",
+            "if(s[1])en(v[5]>0) Ask her",
+            "Talk if(s[2])",
+            "Leave",
+            "if(v[3]>1)Wait",
+            "Keep going",
+        ];
+        let translations = [
+            // Keyword translated: the source prefix comes back.
+            "si(s[110])Dale una tarjeta en blanco♥",
+            // Keyword translated to the target language code.
+            "es(v[29]!==1)Traje tradicional",
+            // Two conditions, both renamed; the space after them is the source's.
+            "si(s[1])es(v[5]>0)Pregúntale",
+            // A condition that does not lead the option is kept when intact.
+            "Hablar if(s[2])",
+            // No condition anywhere: written as is.
+            "Salir",
+            // Condition dropped entirely: it cannot be restored, the source stays.
+            "Esperar",
+            // A translation must not add code the plugin would run.
+            "if(require('child_process'))Seguir",
+        ];
+        let expected = [
+            "if(s[110])Dale una tarjeta en blanco♥",
+            "en(v[29]!==1)Traje tradicional",
+            "if(s[1])en(v[5]>0) Pregúntale",
+            "Hablar if(s[2])",
+            "Salir",
+            "if(v[3]>1)Wait",
+            "Keep going",
+        ];
+        for filename in ["Map001.json", "CommonEvents.json", "Troops.json"] {
+            let game = tempfile::tempdir().unwrap();
+            let file = game.path().join(filename);
+            let (original, prefix) = choice_fixture(filename, &choices);
+            fs::write(&file, serde_json::to_vec(&original).unwrap()).unwrap();
+            let plugin = RpgMakerMvPlugin::new();
+            let mut entries = plugin.extract(&file).unwrap();
+            for (index, translation) in translations.iter().enumerate() {
+                let id = format!("{prefix}#choice_{index}");
+                let row = entries
+                    .iter_mut()
+                    .find(|e| e.id == id)
+                    .unwrap_or_else(|| panic!("{id}"));
+                assert_eq!(row.source, choices[index]);
+                row.translation = Some(translation.to_string());
+            }
+            let report = plugin.inject(&file, &entries).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(injected_choices(filename, &json), expected, "{filename}");
+            assert_eq!(report.strings_written, 5, "{filename}");
+            assert_eq!(
+                report.skip_reasons.get("unsafe_controls"),
+                Some(&2),
+                "{filename}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_choice_conditions_match_mpp_choice_ex() {
+        let found = |text: &'static str| {
+            choice_conditions(text)
+                .into_iter()
+                .map(|c| (&text[c.start..c.end], c.keyword, c.condition))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            found("if(s[1])en(v[5]>0) Ask"),
+            [("if(s[1])", "if", "s[1]"), ("en(v[5]>0)", "en", "v[5]>0")]
+        );
+        // `\s?` takes one whitespace before the keyword; there is no word boundary.
+        assert_eq!(found("Talk if(s[2])"), [(" if(s[2])", "if", "s[2]")]);
+        assert_eq!(found("Tarif(1)"), [("if(1)", "if", "1")]);
+        // `.+?\)`: at least one character, up to the first `)` on the line.
+        assert_eq!(found("if()x)y"), [("if()x)", "if", ")x")]);
+        assert_eq!(found("en((a)b)"), [("en((a)", "en", "(a")]);
+        assert!(found("if()").is_empty());
+        assert!(found("if(a\nb)").is_empty());
+        assert!(found("If(s[1]) EN(x)").is_empty());
+        assert!(found("Leave").is_empty());
+    }
+
+    #[test]
+    fn test_choice_condition_repair_refuses_what_it_cannot_place() {
+        let keep = |source: &str, translation: &str| {
+            choice_translation_keeping_conditions(source, translation).map(|t| t.into_owned())
+        };
+        // Only a short word leading the option is taken as the keyword.
+        assert_eq!(keep("if(s[1])Give", "Darlesi(s[1])Ir"), None);
+        assert_eq!(keep("if(s[1])Give", "1si(s[1])Ir"), None);
+        // A condition moved into the text is not guessed at, so no word is lost.
+        assert_eq!(keep("if(s[1])Go now", "Ir si(s[1]) ya"), None);
+        assert_eq!(keep("if(s[1])Go now", "Ir ahora(s[1])"), None);
+        // Conditions out of order, or a changed condition: refuse.
+        assert_eq!(keep("if(s[1])en(s[2])Go", "es(s[2])si(s[1])Ir"), None);
+        assert_eq!(keep("if(s[1])Go", "si(s[2])Ir"), None);
+        // A repaired option still may not gain a condition.
+        assert_eq!(keep("if(s[1])Go", "si(s[1])Ir if(x)"), None);
+        // Nothing left after the prefix while the source has text: refuse.
+        assert_eq!(keep("if(s[1])Go", "si(s[1])"), None);
+        // A space between the renamed keyword and its condition goes too.
+        assert_eq!(
+            keep("if(s[1]) Go", "si (s[1]) Ir"),
+            Some("if(s[1]) Ir".into())
+        );
+        assert_eq!(
+            keep("if(s[1])en(v[2]>0)Go", " Si(s[1]) es (v[2]>0)  Ir"),
+            Some("if(s[1])en(v[2]>0)Ir".into())
+        );
+        // Options without conditions are untouched.
+        assert_eq!(keep("Go", "Ir"), Some("Ir".into()));
+    }
+
+    #[test]
+    fn test_choice_conditions_scan_long_text_in_one_pass() {
+        // Each `if(` without a `)` used to rescan to the end of the line.
+        assert!(choice_conditions(&"if(".repeat(400_000)).is_empty());
+        let many = "if(a)".repeat(100_000) + "en(b)";
+        let found = choice_conditions(&many);
+        assert_eq!(found.len(), 100_001);
+        assert_eq!(
+            (found[100_000].keyword, found[100_000].condition),
+            ("en", "b")
+        );
+    }
+
+    #[test]
+    fn test_choice_rewrap_cannot_complete_a_condition() {
+        // A multi-line option is re-wrapped to its width, which joins lines:
+        // `if(x` and `)` would meet on one line and the plugin would run `x`.
+        let source = "Open the\nsecret door";
+        let translation = "Abrir la puerta secreta if(x\n)";
+        assert!(rewrap_to_source_width(source, translation).contains("if(x )"));
+        let mut entry = StringEntry::new(
+            "Map001.json#0#event_1#page_0#cmd_0#choice_0",
+            source,
+            "Map001.json".into(),
+        );
+        assert_eq!(
+            RpgMakerMvPlugin::prepared_translation(&entry, translation),
+            None
+        );
+        // Rows that are not options are re-wrapped as before.
+        entry.id = "Map001.json#0#event_1#page_0#cmd_0".into();
+        assert_eq!(
+            RpgMakerMvPlugin::prepared_translation(&entry, translation),
+            Some(rewrap_to_source_width(source, translation))
+        );
+    }
+
+    /// A Direct revision rebuilds files from the originals: a refused option
+    /// gets the game's own text back, not the previous run's broken one.
+    #[test]
+    fn test_revision_restores_the_game_option_when_a_choice_is_refused() {
+        let game = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let file = game.path().join("Map001.json");
+        let saved = backup.path().join("Map001.json");
+        let (original, prefix) = choice_fixture("Map001.json", &["if(s[1])Go", "Stay"]);
+        fs::write(&saved, serde_json::to_vec(&original).unwrap()).unwrap();
+        // The previous run wrote a renamed keyword: the option always shows.
+        let (broken, _) = choice_fixture("Map001.json", &["si(s[1])Ir", "Stay"]);
+        fs::write(&file, serde_json::to_vec(&broken).unwrap()).unwrap();
+        let plugin = RpgMakerMvPlugin::new();
+        let mut entries = plugin.extract(&saved).unwrap();
+        for entry in &mut entries {
+            entry.file_path = file.clone();
+            if entry.id == format!("{prefix}#choice_0") {
+                // Adds a condition: refused.
+                entry.translation = Some("Ir if(x)".into());
+            }
+        }
+        let originals = HashMap::from([(file.clone(), RevisionOriginal::capture(&saved).unwrap())]);
+        let report = plugin
+            .inject_revision(&file, &mut entries, &originals)
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            injected_choices("Map001.json", &json),
+            ["if(s[1])Go", "Stay"]
+        );
+        assert_eq!(report.skip_reasons.get("unsafe_controls"), Some(&1));
     }
 }
