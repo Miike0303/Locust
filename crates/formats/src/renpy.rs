@@ -2759,7 +2759,7 @@ fn replace_monologue(
     let count = paragraphs.len();
     let mut out = Vec::with_capacity(monologue.lines);
     for (index, paragraph) in paragraphs.iter().enumerate() {
-        let mut escaped = escape_renpy_literal(paragraph, true);
+        let mut escaped = escape_script_literal(paragraph, true);
         if monologue.delimiter == '\'' {
             escaped = escape_single_quotes(&escaped);
         }
@@ -3644,41 +3644,55 @@ fn entry_line_number(id: &str, filename: &str) -> Option<usize> {
 /// such as Python and multi-line define blocks; this locates only the literal
 /// that pass selected, so a duplicate action string later on the line is safe.
 fn extracted_literal_on_line<'a>(line: &'a str, expected: &str) -> Option<&'a str> {
+    extracted_literal_and_kind(line, expected).map(|(literal, _)| literal)
+}
+
+/// The literal [`extracted_literal_on_line`] selects, and whether it is
+/// script text read by Ren'Py's lexer (say, `centered`, menu choice) rather
+/// than a Python expression (`_()`, screen text, `define`, calls). A bare
+/// string on a continuation line of multi-line `default` / `$` data is Python
+/// too, but only the say matcher selects it, so it is written as script text:
+/// Python reads that the same way (a raw tab is a tab), except that a typed CR
+/// is dropped.
+fn extracted_literal_and_kind<'a>(line: &'a str, expected: &str) -> Option<(&'a str, bool)> {
     let trimmed = line.trim();
     let matches_expected = |candidate: Option<&'a str>| candidate.filter(|text| *text == expected);
 
-    matches_expected(extract_underscore_call(trimmed))
+    let python = matches_expected(extract_underscore_call(trimmed))
         .or_else(|| matches_expected(extract_p_call(trimmed)))
         .or_else(|| matches_expected(extract_character_name(trimmed)))
         .or_else(|| matches_expected(extract_renpy_call(trimmed, "renpy.notify(")))
         .or_else(|| matches_expected(extract_renpy_call(trimmed, "renpy.input(")))
         .or_else(|| matches_expected(extract_define_string(trimmed)))
-        .or_else(|| matches_expected(extract_screen_text(trimmed)))
-        .or_else(|| {
-            matches_expected(
-                trimmed
-                    .strip_prefix("centered ")
-                    .and_then(|rest| extract_quoted_string(rest.trim()).map(|(text, _)| text)),
-            )
-        })
-        .or_else(|| matches_expected(extract_menu_choice(trimmed)))
-        .or_else(|| matches_expected(extract_say_statement(trimmed).map(|(_, text)| text)))
+        .or_else(|| matches_expected(extract_screen_text(trimmed)));
+    if let Some(literal) = python {
+        return Some((literal, false));
+    }
+    matches_expected(
+        trimmed
+            .strip_prefix("centered ")
+            .and_then(|rest| extract_quoted_string(rest.trim()).map(|(text, _)| text)),
+    )
+    .or_else(|| matches_expected(extract_menu_choice(trimmed)))
+    .or_else(|| matches_expected(extract_say_statement(trimmed).map(|(_, text)| text)))
+    .map(|literal| (literal, true))
 }
 
-/// A script-row translation as a say-statement literal. Ren'Py's script lexer
-/// reads `\n` as a line break but `\t` and `\r` as the letters `t` and `r`,
-/// and shows a raw newline as a space. So a typed newline becomes `\n`, a
-/// tab stays as typed and a CR is dropped (the lexer skipped it). Quotes and
-/// backslashes are handled as in [`escape_renpy_literal`], so a final or
-/// escaped backslash cannot end the literal early.
-fn escape_say_translation(s: &str) -> String {
-    let text: String = s
-        .replace("\r\n", "\n")
-        .chars()
-        .filter(|&c| c != '\r')
-        .collect();
-    text.split('\t')
-        .map(|part| escape_renpy_literal(part, false))
+/// A translation as script text: a say, `centered`, menu choice or monologue
+/// literal. Ren'Py's script lexer reads `\n` as a line break but `\t` and
+/// `\r` as the letters `t` and `r`, and shows a raw newline as a space. So a
+/// typed newline becomes `\n`, a tab stays as typed and a CR is dropped (the
+/// lexer skipped it). Quotes and backslashes are handled as in
+/// [`escape_renpy_literal`], so a final or escaped backslash cannot end the
+/// literal early, and a backslash typed before a dropped CR stays a backslash.
+fn escape_script_literal(s: &str, triple_quoted: bool) -> String {
+    s.replace("\r\n", "\n")
+        .split('\t')
+        .map(|part| {
+            part.split('\r')
+                .map(|piece| escape_renpy_literal(piece, triple_quoted))
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("\t")
 }
@@ -3725,13 +3739,17 @@ fn escape_renpy_literal(s: &str, triple_quoted: bool) -> String {
 }
 
 fn replace_extracted_literal(line: &str, source: &str, translation: &str) -> Option<String> {
-    let literal = extracted_literal_on_line(line, source)?;
+    let (literal, script_text) = extracted_literal_and_kind(line, source)?;
 
     let start = literal.as_ptr() as usize - line.as_ptr() as usize;
     let end = start.checked_add(literal.len())?;
     let mut replaced = line.to_string();
     let triple_quoted = line[..start].ends_with("\"\"\"");
-    let mut escaped = escape_renpy_literal(translation, triple_quoted);
+    let mut escaped = if script_text {
+        escape_script_literal(translation, triple_quoted)
+    } else {
+        escape_renpy_literal(translation, triple_quoted)
+    };
     if line[..start].ends_with('\'') {
         escaped = escape_single_quotes(&escaped);
     }
@@ -5338,7 +5356,7 @@ impl FormatPlugin for RenPyPlugin {
                         // The translated statement keeps every clause, as
                         // Ren'Py's own template does: attributes still change
                         // the sprite, `with` still runs its transition.
-                        let safe_trans = format!("\"{}\"", escape_say_translation(text));
+                        let safe_trans = format!("\"{}\"", escape_script_literal(text, false));
                         lines.push(format!(
                             "    {}",
                             renpy_add_say_line(prefix, &safe_trans, suffix)
@@ -10108,6 +10126,122 @@ label after:
                 .lines()
                 .any(|l| l == r#"    new "Fin \\\"aquí\\\nfin\t.""#),
             "{table}"
+        );
+    }
+
+    #[test]
+    fn replace_mode_writes_typed_tabs_in_script_text_like_add_mode() {
+        // Say lines, `centered`, menu choices and monologues are read by
+        // Ren'Py's script lexer, which turns `\t` and `\r` into the letters
+        // t and r (Ren'Py 8.1.1 and 8.3.7 `lexer.py` dequote). So a typed tab
+        // stays raw and a CR is dropped, as Add mode writes them; a backslash
+        // typed before a dropped CR stays a backslash. Screen text and code
+        // are Python expressions, where `\t` is a tab: they keep the escape.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        fs::write(
+            &script,
+            concat!(
+                "screen probe():\n",
+                "    text \"Screen line\"\n",
+                "label start:\n",
+                "    e \"Say line\"\n",
+                "    centered \"Centered line\"\n",
+                "    menu:\n",
+                "        \"Choice line\":\n",
+                "            pass\n",
+                "    $ note = _(\"Code line\")\n",
+                "    e 'Single line'\n",
+                "    e \"\"\"Mono line.\"\"\"\n",
+                "    e \"Slash line\"\n",
+            ),
+        )
+        .unwrap();
+        let mut entries = RenPyPlugin::new().extract(dir.path()).unwrap();
+        for entry in &mut entries {
+            entry.translation = Some(
+                match entry.source.as_str() {
+                    "Screen line" => "Pantalla\tuno\r\ndos",
+                    "Say line" => "Di\tuno\r\ndos\rtres",
+                    "Centered line" => "Centrado\tya",
+                    "Choice line" => "Opción\tuno",
+                    "Code line" => "Código\tuno",
+                    "Single line" => "Sola\t'ya'",
+                    "Mono line." => "Mono\tuno\rdos.",
+                    "Slash line" => "Barra\\\rfin\\",
+                    other => panic!("unexpected row {other:?}"),
+                }
+                .into(),
+            );
+        }
+        let report = RenPyPlugin::new().inject(dir.path(), &entries).unwrap();
+        assert_eq!(report.strings_written, 8, "{report:?}");
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            concat!(
+                "screen probe():\n",
+                "    text \"Pantalla\\tuno\\r\\ndos\"\n",
+                "label start:\n",
+                "    e \"Di\tuno\\ndostres\"\n",
+                "    centered \"Centrado\tya\"\n",
+                "    menu:\n",
+                "        \"Opción\tuno\":\n",
+                "            pass\n",
+                "    $ note = _(\"Código\\tuno\")\n",
+                "    e 'Sola\t\\'ya\\''\n",
+                "    e \"\"\"Mono\tunodos.\"\"\"\n",
+                "    e \"Barra\\\\fin\\\\\"\n",
+            )
+        );
+        // A second pass finds every rewritten literal again: the rows keep
+        // their ids and read back as written, and the same translations
+        // change nothing (rows equal to their translation are skipped).
+        let written = fs::read_to_string(&script).unwrap();
+        let mut fresh = RenPyPlugin::new().extract(dir.path()).unwrap();
+        assert_eq!(
+            fresh
+                .iter()
+                .map(|e| (e.id.as_str(), e.source.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("script.rpy#2", r"Pantalla\tuno\r\ndos"),
+                ("script.rpy#4", "Di\tuno\\ndostres"),
+                ("script.rpy#5", "Centrado\tya"),
+                ("script.rpy#7", "Opción\tuno"),
+                ("script.rpy#9", r"Código\tuno"),
+                ("script.rpy#10", "Sola\t\\'ya\\'"),
+                ("script.rpy#11", "Mono\tunodos."),
+                ("script.rpy#12", r"Barra\\fin\\"),
+            ]
+        );
+        for (row, old) in fresh.iter_mut().zip(&entries) {
+            row.translation = old.translation.clone();
+        }
+        let report = RenPyPlugin::new().inject(dir.path(), &fresh).unwrap();
+        assert_eq!(report.strings_written, 6, "{report:?}");
+        assert_eq!(fs::read_to_string(&script).unwrap(), written);
+    }
+
+    #[test]
+    fn add_mode_keeps_a_backslash_typed_before_a_lone_cr() {
+        // A lone CR is dropped from a say line; the backslash before it is
+        // text, so it is written as `\\` instead of escaping the next letter.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        fs::write(&script, "label start:\n    e \"Hello there.\"\n").unwrap();
+        let mut entries = RenPyPlugin::extract_file(&script).unwrap();
+        entries[0].translation = Some("Barra\\\rfin".into());
+        RenPyPlugin::new()
+            .inject_add(dir.path(), "es", &entries)
+            .unwrap();
+        let blocks = fs::read_to_string(game.join("tl/es/script.rpy")).unwrap();
+        assert!(
+            blocks.lines().any(|l| l == r#"    e "Barra\\fin""#),
+            "{blocks}"
         );
     }
 

@@ -399,12 +399,14 @@ fn rpa_replace_preserves_raw_escape_spelling() {
     assert_replace_literal_round_trip(true, false, raw_escape_cases());
 }
 
+// Say lines are read by Ren'Py's script lexer, which shows `\t` and `\r` as
+// the letters t and r: a typed tab stays raw and a CR is dropped.
 fn unsafe_literal_cases() -> &'static [(&'static str, &'static str, &'static str)] {
     &[
         (
             "Hello",
             "Dijo \"hola\"\nContinúa\r\tfin",
-            r#"Dijo \"hola\"\nContinúa\r\tfin"#,
+            concat!(r#"Dijo \"hola\"\nContinúa"#, "\t", "fin"),
         ),
         ("Even slashes", r#"Par \\"hola""#, r#"Par \\\"hola\""#),
         ("Odd trailing slash", "Final\\", r"Final\\"),
@@ -412,7 +414,7 @@ fn unsafe_literal_cases() -> &'static [(&'static str, &'static str, &'static str
         (
             "Slash before controls",
             "Barra\\\n\\\r\\\tfin",
-            r"Barra\\\n\\\r\\\tfin",
+            concat!(r"Barra\\\n\\\\", "\t", "fin"),
         ),
     ]
 }
