@@ -1585,6 +1585,14 @@ fn field_is_display(kind: Option<UiKind>, path: &str, text: &str) -> bool {
         && t != "Author Name"
 }
 
+/// `has_shelf_key`, `sound_bj`, `room_idle`: one ASCII token joined by
+/// underscores is a flag, clip or asset key that scripts look up by name.
+/// CJK prose has no spaces either, so only ASCII tokens count.
+fn is_underscore_key(s: &str) -> bool {
+    let t = s.trim();
+    t.contains('_') && t.chars().all(|c| c.is_ascii_graphic())
+}
+
 /// Input Manager axis and button names that an input module of any class
 /// (custom subclasses, Rewired) reads every frame: never written.
 fn is_input_axis_field(path: &str) -> bool {
@@ -2405,6 +2413,23 @@ pub fn rewrite_text_asset_script_inplace(
                             "unsupported or technical MonoBehaviour translation slot",
                         ));
                     }
+                }
+                // A custom script's key is offered with its field (dropping the
+                // row would renumber later ids) but must never change.
+                let current = &file_bytes[script_len_offset + 4..need];
+                // The write pads with spaces: a trimmed key leaves the slot as is.
+                let unchanged = current.starts_with(new_bytes)
+                    && current[new_bytes.len()..].iter().all(|&b| b == b' ');
+                if kind.is_none()
+                    && !script.is_some_and(MonoScriptIdentity::is_text_renderer)
+                    && script_len_offset >= name_end
+                    && !unchanged
+                    && std::str::from_utf8(current).is_ok_and(is_underscore_key)
+                {
+                    return Err(err(
+                        file_label,
+                        "a key joined by underscores must keep its text",
+                    ));
                 }
                 if let Some(script) = script {
                     // Extraction offers the input module's axis names (their
@@ -3992,6 +4017,112 @@ mod tests {
                     (4, "Cancel")
                 ]
             );
+        }
+    }
+
+    /// Flags, clip names and asset keys joined by underscores (`has_shelf_key`,
+    /// `sound_bj`; 165 rows in CCTV) are looked up by name: a changed key
+    /// breaks progression, audio or video. Injection refuses to change one in
+    /// a custom script's field; an unchanged key, real text, CJK lines with
+    /// `_` and a text renderer's label are still written.
+    #[test]
+    fn underscore_keys_are_never_changed_at_injection() {
+        let write = |bytes: &[u8], f: &MonoStringData, new: &str| {
+            let mut after = bytes.to_vec();
+            let written = rewrite_text_asset_script_inplace(
+                &mut after,
+                f.len_offset,
+                f.byte_len,
+                new,
+                "level0",
+            );
+            (written.is_ok(), after != bytes)
+        };
+        for be in [false, true] {
+            let bytes = identified_mono_fixture_endian(
+                ("Inventory", "", "Assembly-CSharp"),
+                "",
+                &[
+                    "has_shelf_key",
+                    "Shelf key",
+                    "おやすみ(^_^)",
+                    "Use the shelf_key now",
+                    "sound_bj ",
+                ],
+                0,
+                be,
+            );
+            let sf = SerializedFile::parse(bytes.clone(), "level0").unwrap();
+            let fields = sf.read_mono_strings(10).unwrap();
+            assert_eq!(fields.len(), 5);
+            for (f, new, expected) in [
+                (&fields[0], "tiene_llave", (false, false)),
+                (&fields[0], "has_shelf_key", (true, false)),
+                (&fields[1], "Llave", (true, true)),
+                (&fields[2], "Buenas(^_^)", (true, true)),
+                (&fields[3], "Usa la llave", (true, true)),
+                (&fields[4], "sound_bj", (true, false)),
+            ] {
+                assert_eq!(write(&bytes, f, new), expected, "{} -> {new}", f.text);
+            }
+        }
+        let bytes = identified_mono_fixture(
+            ("TextMeshProUGUI", "TMPro", "Assembly-CSharp"),
+            "",
+            &["press_start"],
+            0,
+        );
+        let sf = SerializedFile::parse(bytes.clone(), "level0").unwrap();
+        let fields = sf.read_mono_strings(10).unwrap();
+        assert_eq!(fields[0].text, "press_start");
+        assert_eq!(write(&bytes, &fields[0], "pulsa_ya"), (true, true));
+    }
+
+    /// With a type tree, a custom script's key field is refused the same way.
+    #[test]
+    fn underscore_keys_are_never_changed_with_a_type_tree() {
+        for be in [false, true] {
+            let tree = [
+                (0, "MonoBehaviour", "Base", -1, 0),
+                (1, "int", "header", 4, 0),
+                (1, "SInt64", "go", 8, 0),
+                (1, "UInt8", "m_Enabled", 1, 0x4000),
+                (1, "int", "scriptFile", 4, 0),
+                (1, "SInt64", "scriptPath", 8, 0),
+                (1, "string", "m_Name", -1, 0),
+                (1, "string", "requiredFlag", -1, 0),
+                (1, "string", "label", -1, 0),
+            ];
+            let mut p = ui05_payload("12 a 1 a 12 a s:m_Name a", be, &[], &[]);
+            for s in ["has_shelf_key", "Shelf key"] {
+                ui05_string(&mut p, s, be);
+            }
+            let bytes = ui05_asset(
+                ("Inventory", "Game", "Assembly-CSharp"),
+                [0; 16],
+                p,
+                be,
+                Some(&tree),
+            );
+            let sf = SerializedFile::parse(bytes.clone(), "level0").unwrap();
+            let fields = sf.read_mono_strings(10).unwrap();
+            assert_eq!(
+                fields.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(),
+                ["has_shelf_key", "Shelf key"]
+            );
+            for f in &fields {
+                let mut after = bytes.clone();
+                let written = rewrite_text_asset_script_inplace(
+                    &mut after,
+                    f.len_offset,
+                    f.byte_len,
+                    "Abc",
+                    "level0",
+                );
+                let label = f.text == "Shelf key";
+                assert_eq!(written.is_ok(), label, "{}", f.text);
+                assert_eq!(after != bytes, label, "{}", f.text);
+            }
         }
     }
 
