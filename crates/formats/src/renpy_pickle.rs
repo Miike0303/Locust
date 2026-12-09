@@ -475,6 +475,34 @@ impl<'a> Graph<'a> {
     }
 }
 
+/// The node a compiled string came from. Rows are tagged like their `.rpy`
+/// twins (menu captions included), so only spoken lines feed the dialogue
+/// window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextKind {
+    Dialogue,
+    Menu,
+    UiLabel,
+}
+
+impl TextKind {
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Self::Dialogue => "dialogue",
+            Self::Menu => "menu",
+            Self::UiLabel => "ui_label",
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
+    Ok(visible_text_kinds(data)?
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect())
+}
+
 /// Cycle 98 audit: 310 pickles, 54,296 Say and 580 Menu nodes; the old
 /// heuristic missed 8,740 Say.what rows and harvested 35,055 code/locator rows,
 /// 6,318 other fields, and 636 unmapped strings. Visible fields are Say.what,
@@ -490,7 +518,7 @@ impl<'a> Graph<'a> {
 /// an expression: none of the 17 quoted names occurred in TL old-strings.
 /// Translate nodes weren't in this sample; their old/block fields follow the
 /// audit's TL old/comment contract, and never include translated new strings.
-pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
+pub(crate) fn visible_text_kinds(data: &[u8]) -> Result<Vec<(TextKind, String)>, Error> {
     if data.len() > MAX_STRING_BYTES {
         return Err("pickle byte limit");
     }
@@ -535,11 +563,11 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                         .find(|&&(k, _)| graph.text(k) == Some(name))
                         .map(|&(_, v)| v)
                 };
-                let mut direct = |value: Id| -> Result<(), Error> {
+                let mut direct = |value: Id, kind: TextKind| -> Result<(), Error> {
                     if let Some(s) = graph.text(value) {
                         if selected.insert(value) {
                             charge_output(&mut output_bytes, s.len())?;
-                            out.push((0, value, s.to_owned()));
+                            out.push((0, value, kind, s.to_owned()));
                         }
                     }
                     Ok(())
@@ -547,12 +575,12 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                 match (module, name) {
                     ("renpy.ast", "Say") => {
                         if let Some(v) = field("what") {
-                            direct(v)?;
+                            direct(v, TextKind::Dialogue)?;
                         }
                     }
                     ("renpy.ast", "TranslateString") => {
                         if let Some(v) = field("old") {
-                            direct(v)?;
+                            direct(v, TextKind::UiLabel)?;
                         }
                     }
                     ("renpy.ast", "Menu") => {
@@ -562,7 +590,7 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                             for &item in graph.seq(items) {
                                 let parts = graph.seq(item);
                                 if parts.len() == 3 {
-                                    direct(parts[0])?;
+                                    direct(parts[0], TextKind::Menu)?;
                                     children.push(parts[2]);
                                 }
                             }
@@ -588,7 +616,11 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
                                 &mut selected_code,
                                 &mut output_bytes,
                             )?;
-                            out.extend(found.into_iter().map(|(id, text)| (2, id, text)));
+                            out.extend(
+                                found
+                                    .into_iter()
+                                    .map(|(id, text)| (2, id, TextKind::UiLabel, text)),
+                            );
                         }
                     }
                     ("renpy.ast", "If") | ("renpy.sl2.slast", "SLIf" | "SLShowIf") => {
@@ -669,8 +701,8 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
     // Rows earlier versions did not find come last, by the version that
     // added them: Ren'Py 8.4 screen text (see collect_screen_text), then
     // translation calls in python code.
-    out.sort_by_key(|&(rank, id, _)| (rank, id));
-    Ok(out.into_iter().map(|(_, _, s)| s).collect())
+    out.sort_by_key(|&(rank, id, _, _)| (rank, id));
+    Ok(out.into_iter().map(|(_, _, kind, s)| (kind, s)).collect())
 }
 
 /// Screen text of one expression. Row IDs are positions in the output, and
@@ -680,7 +712,7 @@ pub(crate) fn visible_text(data: &[u8]) -> Result<Vec<String>, Error> {
 fn collect_screen_text(
     graph: &Graph<'_>,
     id: Id,
-    out: &mut Vec<(u8, Id, String)>,
+    out: &mut Vec<(u8, Id, TextKind, String)>,
     seen: &mut HashSet<Id>,
     bytes: &mut usize,
 ) -> Result<(), Error> {
@@ -691,7 +723,7 @@ fn collect_screen_text(
     out.extend(
         found
             .into_iter()
-            .map(|(id, text)| (u8::from(late), id, text)),
+            .map(|(id, text)| (u8::from(late), id, TextKind::UiLabel, text)),
     );
     Ok(())
 }
@@ -1525,6 +1557,14 @@ pub(crate) mod tests {
             .map(str::to_owned)
             .to_vec())
         );
+        // Spoken lines feed the dialogue window; screen and code text are labels.
+        let tags: Vec<_> = visible_text_kinds(&p)
+            .unwrap()
+            .into_iter()
+            .map(|(kind, _)| kind.tag())
+            .collect();
+        assert_eq!(tags[..2], ["dialogue"; 2]);
+        assert_eq!(tags[2..], ["ui_label"; 8]);
     }
 
     #[test]
