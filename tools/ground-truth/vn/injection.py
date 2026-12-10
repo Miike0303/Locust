@@ -10,6 +10,11 @@ def probe(case,label,selected,mode='prefix'):
     src=Path(case['root']);game=ROOT/'injection-copies'/label;fresh(game)
     for rel in selected:
         p=game/rel;p.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src/rel,p)
+    if case['engine']=='tyrano':
+        # The plugin reads the game's engine to choose how a space is written inside
+        # a quoted tag parameter, so the copy keeps the files it reads.
+        for rel in ['tyrano/plugins/kag/kag.parser.js','tyrano/plugins/kag/kag.js','data/system/Config.tjs']:
+            if (src/rel).is_file():p=game/rel;p.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src/rel,p)
     before=snapshot(game);db=ROOT/(label+'-inject.db')
     if db.exists():db.unlink()
     assert run(['extract',game,'-f',case['engine'],'-o',db],label+'-copy-extract.log')==0
