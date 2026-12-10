@@ -332,6 +332,99 @@ fn extraction_and_injection_are_identical() {
     }
 }
 
+/// Show Choices options keep their MPP_ChoiceEX conditions when files are
+/// prepared in parallel: that path calls `prepare_data_file`, not the serial
+/// loop, and must repair, refuse and write exactly what the serial loop does.
+#[test]
+fn show_choice_conditions_are_kept_on_the_parallel_injection_path() {
+    use file_workers::Phase;
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let choices = ["if(s[1])Go", "Stay en(s[2])", "Leave", "Wait"];
+    let is_map = |path: &Path| {
+        path.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("Map")
+    };
+    let mut f = Fixture::new(false, 4, 1200);
+    for (path, bytes) in &mut f.files {
+        if !is_map(path) {
+            continue;
+        }
+        let mut map: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        map["events"][1]["pages"][0]["list"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                0,
+                json!({"code":102,"indent":0,"parameters":[choices,-1,0,2,0]}),
+            );
+        *bytes = serde_json::to_vec(&map).unwrap();
+    }
+    f.restore();
+    let plugin = RpgMakerMvPlugin::new();
+    let _serial = Workers::set(1);
+    let mut entries = plugin.extract_with_diagnostics(&f.root).unwrap().entries;
+    for entry in &mut entries {
+        entry.translation = Some(match entry.source.as_str() {
+            // Renamed keywords, leading and trailing: the conditions come back.
+            "if(s[1])Go" => "si(s[1])Ir".into(),
+            "Stay en(s[2])" => "Quedarse es(s[2])".into(),
+            // A translation may not add code: refused, the source stays.
+            "Leave" => "Salir if(require('fs'))".into(),
+            "Wait" => "Esperar".into(),
+            source => format!("Traducido {source}"),
+        });
+    }
+    // Every condition the dispatch checks before preparing files in
+    // parallel holds for this batch under an explicit count.
+    let explicit = Workers::set(2);
+    let (min_files, _, min_entries) = file_workers::thresholds(Phase::RpgInject);
+    let mut per_file: HashMap<&Path, usize> = HashMap::new();
+    for entry in &entries {
+        *per_file.entry(entry.file_path.as_path()).or_default() += 1;
+    }
+    assert!(
+        file_workers::parallel(Phase::RpgInject, per_file.len(), || {
+            per_file.values().filter(|n| **n >= min_entries).count() >= min_files
+        }),
+        "the batch must take the parallel path: {:?}",
+        per_file.values().collect::<Vec<_>>()
+    );
+    assert!(file_workers::independent_files(
+        f.files.iter().map(|(path, _)| path)
+    ));
+    drop(explicit);
+
+    let expected_choices = ["if(s[1])Ir", "Quedarse en(s[2])", "Leave", "Esperar"];
+    let check = |workers: usize| {
+        f.restore();
+        let _workers = Workers::set(workers);
+        let report = plugin.inject(&f.root, &entries).unwrap();
+        assert_eq!(
+            report.skip_reasons.get("unsafe_controls"),
+            Some(&4),
+            "{workers} workers"
+        );
+        for (path, _) in f.files.iter().filter(|(path, _)| is_map(path)) {
+            let map: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                map["events"][1]["pages"][0]["list"][0]["parameters"][0],
+                json!(expected_choices),
+                "{workers} workers, {}",
+                path.display()
+            );
+        }
+        (serde_json::to_value(report).unwrap(), tree(&f.root))
+    };
+    let serial = check(1);
+    for workers in [2, 4] {
+        assert_eq!(serial, check(workers), "{workers} workers");
+    }
+}
+
 #[test]
 fn corrupt_files_preserve_diagnostics_and_serial_write_prefix() {
     let _lock = ENV_LOCK
