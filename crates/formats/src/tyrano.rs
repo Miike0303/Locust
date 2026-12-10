@@ -18,6 +18,9 @@
 //! - Ordinary rich dialogue keeps protected inline controls. Known display
 //!   attributes (`glink.text`, `chara_new.jname`, `ruby.text`) have separate
 //!   value locators; text around those tags has independent span locators.
+//!   On lines without dialogue, `ptext`/`mtext`/`tb_ptext_show` `text` and
+//!   `dialog` `text`/`label_ok`/`label_cancel` are display attributes too, when
+//!   they hold a letter (all of them are inserted as HTML).
 //! - `#name` bare ASCII identifiers are **not** emitted; non-identifier display names
 //!   (e.g. `#表示名`) are emitted with tag `"speaker"` (name segment only; face after
 //!   `:` is preserved on inject). A speaker whose name is a literal
@@ -518,6 +521,10 @@ struct KsSlot {
     // Every byte outside the selected values on this line, including controls,
     // spacing, targets, storage and quotes. Independent of value lengths.
     guard: Vec<String>,
+    // A visible text value (see `display_attributes`): offered for translation
+    // only when it holds a letter. The slot exists either way, so a
+    // translation without letters keeps a Direct revision aligned.
+    letters_only: bool,
     // The `#name` in force on this line. A bare character id is not display
     // text, so it has no row of its own; it still says who is speaking.
     speaker: Option<String>,
@@ -526,17 +533,51 @@ struct KsSlot {
 /// Only these runtime handlers expose the named parameters as display text.
 /// Dynamic entities, escapes, duplicate parameters and malformed values are
 /// deliberately not writable literal slots.
-fn display_attribute(
-    line: &str,
-    tag: &KsTag<'_>,
-) -> Option<(Range<usize>, Option<char>, &'static str)> {
-    let key = match tag.name {
-        "glink" | "ruby" => "text",
-        "chara_new" => "jname",
-        _ => return None,
+/// The display attributes of `tag`, with whether each is one of the visible
+/// text keys (`ptext`/`mtext`/`tb_ptext_show` text, `dialog` text and labels).
+fn display_attributes<'t>(
+    line: &'t str,
+    tag: &'t KsTag<'_>,
+) -> impl Iterator<Item = (Range<usize>, Option<char>, &'static str, bool)> + 't {
+    let (keys, visible_text): (&'static [&'static str], bool) = match tag.name {
+        "glink" | "ruby" => (&["text"], false),
+        "chara_new" => (&["jname"], false),
+        // TyranoBuilder's `tb_ptext_show` macro forwards `text` to them.
+        "ptext" | "mtext" | "tb_ptext_show" => (&["text"], true),
+        "dialog" => (&["text", "label_ok", "label_cancel"], true),
+        _ => (&[], false),
     };
-    let (range, quote) = tag_attribute(line, tag, key)?;
-    Some((range, quote, key))
+    keys.iter().filter_map(move |&key| {
+        let (range, quote) = tag_attribute(line, tag, key)?;
+        Some((range, quote, key, visible_text))
+    })
+}
+
+/// Whether `value` has a letter outside HTML entities (`&nbsp;`) and tags
+/// (`<b>`): these parameters are inserted as HTML.
+fn has_letters(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(start) = rest.find(|c: char| c.is_alphabetic() || c == '&' || c == '<') {
+        let tail = &rest[start..];
+        let markup = if let Some(body) = tail.strip_prefix('&') {
+            body.find(';')
+                .filter(|&end| {
+                    body[..end]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '#')
+                })
+                .map(|end| end + 2)
+        } else if let Some(body) = tail.strip_prefix('<') {
+            // `<` opens a tag only before a letter, `/` or `!`, as in HTML.
+            body.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!')
+                .then(|| tail.find('>').map(|end| end + 1))
+                .flatten()
+        } else {
+            return true;
+        };
+        rest = &tail[markup.unwrap_or(1)..];
+    }
+    false
 }
 
 /// The literal value of `key` in `tag`: `None` when it is missing, given
@@ -672,21 +713,35 @@ fn scenario_slots_keeping_speakers(
                 scan_state: scan_state.clone(),
                 guard: Vec::new(),
                 speaker: speaker.clone(),
+                letters_only: false,
             });
         } else {
             let mut attributes = Vec::new();
-            for (tag_no, tag) in scan.tags.iter().enumerate() {
-                if let Some((range, quote, name)) = display_attribute(line, tag) {
-                    attributes.push(KsSlot {
-                        locator: format!("{line_no}:attr:{tag_no}:{name}"),
-                        range,
-                        kind: SlotKind::Attribute(quote),
-                        line_range: offset..offset + line.len(),
-                        scan_state: scan_state.clone(),
-                        guard: Vec::new(),
-                        speaker: speaker.clone(),
-                    });
+            let found: Vec<_> = scan
+                .tags
+                .iter()
+                .enumerate()
+                .flat_map(|(tag_no, tag)| display_attributes(line, tag).map(move |a| (tag_no, a)))
+                .collect();
+            // Visible text keys only join lines that had no slot before: on a
+            // dialogue line one would split it into text parts, and next to
+            // another attribute it would change that row's guard. Either way
+            // rows saved by earlier versions would stop matching.
+            let alone = scan.kind != LineKind::Text && found.iter().all(|(_, a)| a.3);
+            for (tag_no, (range, quote, name, visible_text)) in found {
+                if visible_text && !alone {
+                    continue;
                 }
+                attributes.push(KsSlot {
+                    locator: format!("{line_no}:attr:{tag_no}:{name}"),
+                    range,
+                    kind: SlotKind::Attribute(quote),
+                    line_range: offset..offset + line.len(),
+                    scan_state: scan_state.clone(),
+                    guard: Vec::new(),
+                    speaker: speaker.clone(),
+                    letters_only: visible_text,
+                });
             }
             if scan.kind == LineKind::Text {
                 if attributes.is_empty() && !scan.split {
@@ -698,6 +753,7 @@ fn scenario_slots_keeping_speakers(
                         scan_state: scan_state.clone(),
                         guard: Vec::new(),
                         speaker: speaker.clone(),
+                        letters_only: false,
                     });
                 } else {
                     for (part, range) in scan.text.into_iter().enumerate() {
@@ -709,6 +765,7 @@ fn scenario_slots_keeping_speakers(
                             scan_state: scan_state.clone(),
                             guard: Vec::new(),
                             speaker: speaker.clone(),
+                            letters_only: false,
                         });
                     }
                 }
@@ -781,6 +838,8 @@ fn entries_from_ks_bytes(bytes: &[u8], rel: &str, file_path: PathBuf) -> Result<
     let decoded = decode_ks_utf8(bytes, rel)?;
     Ok(scenario_slots(&decoded.text)
         .into_iter()
+        // Counters and positions (`overwrite=true` scores) are not text.
+        .filter(|slot| !slot.letters_only || has_letters(&decoded.text[slot.range.clone()]))
         .map(|slot| {
             let mut entry = StringEntry::new(
                 format!("{rel}#{}", slot.locator),
@@ -3502,6 +3561,175 @@ mod tests {
         .unwrap();
         assert_eq!((written, skipped), (2, 0));
         assert_eq!(String::from_utf8(out).unwrap(), "#アキラ:smile\nHi.[p]\n");
+    }
+
+    /// Visible text set by `ptext`, `mtext`, TyranoBuilder's `tb_ptext_show`
+    /// macro and `[dialog]` is offered for translation. Only lines that had no
+    /// slot before gain these, so no saved row id or guard changes, and values
+    /// with no letter (counters) are not offered.
+    #[test]
+    fn visible_text_tags_are_extracted_on_lines_without_dialogue() {
+        let text = concat!(
+            "[tb_ptext_show  x=\"1\"  y=\"1\"  text=\"Day&nbsp;1&nbsp;06:00\"  edge=\"0x0313fa\"  ]\n",
+            "[ptext layer=0 x=10 y=10 text=\"第一章\"]\n",
+            "[mtext text=終わり]\n",
+            "[dialog type=confirm text=\"セーブしますか？\" label_ok=\"はい\" label_cancel=\"いいえ\"]\n",
+            "[ptext name=score overwrite=true text=\"100\"][ptext text=\"1&nbsp;-&nbsp;<b>2</b>\"]\n",
+            "[dialog_config_ok text=\"決定\"][button graphic=a.png hint=\"戻る\"]\n",
+            "こんにちは[ptext text=\"看板\"]。[p]\n",
+            "[glink text=\"はい\" target=*a][ptext text=\"選んで\"]\n",
+            "@ptext layer=0 text=\"幕間\"\n",
+        );
+        let entries =
+            entries_from_ks_bytes(text.as_bytes(), "scene.ks", "scene.ks".into()).unwrap();
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.source.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("scene.ks#1:attr:0:text", "Day&nbsp;1&nbsp;06:00"),
+                ("scene.ks#2:attr:0:text", "第一章"),
+                ("scene.ks#3:attr:0:text", "終わり"),
+                ("scene.ks#4:attr:0:text", "セーブしますか？"),
+                ("scene.ks#4:attr:0:label_ok", "はい"),
+                ("scene.ks#4:attr:0:label_cancel", "いいえ"),
+                ("scene.ks#7", "こんにちは[ptext text=\"看板\"]。[p]"),
+                ("scene.ks#8:attr:0:text", "はい"),
+                ("scene.ks#9:attr:0:text", "幕間"),
+            ]
+        );
+        // The glink keeps the guard earlier versions saved for it.
+        assert_eq!(
+            entries[7].metadata["tyrano_guard"],
+            serde_json::json!(["[glink text=\"", "\" target=*a][ptext text=\"選んで\"]"])
+        );
+
+        let translations = HashMap::from([
+            ("Day&nbsp;1&nbsp;06:00", "Day 1, 6:00"),
+            ("第一章", "Chapter One"),
+            ("終わり", "The End"),
+            ("セーブしますか？", "Save now?"),
+            ("はい", "Yes"),
+            ("いいえ", "No"),
+            (
+                "こんにちは[ptext text=\"看板\"]。[p]",
+                "Hello[ptext text=\"看板\"].[p]",
+            ),
+            ("幕間", "Interlude"),
+        ]);
+        let mut entries = entries;
+        for entry in &mut entries {
+            entry.translation = Some(translations[entry.source.as_str()].into());
+        }
+        let rows: Vec<_> = entries.iter().collect();
+        let middle = "[ptext name=score overwrite=true text=\"100\"][ptext text=\"1&nbsp;-&nbsp;<b>2</b>\"]\n\
+            [dialog_config_ok text=\"決定\"][button graphic=a.png hint=\"戻る\"]\n\
+            Hello[ptext text=\"看板\"].[p]\n\
+            [glink text=\"Yes\" target=*a][ptext text=\"選んで\"]\n";
+        for (strip, space) in [(false, " "), (true, "&nbsp;")] {
+            let mut report = empty_injection_report();
+            let (out, written, skipped) = apply_ks_translations_with_report(
+                text.as_bytes(),
+                "scene.ks",
+                &rows,
+                strip,
+                &mut report,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!((written, skipped), (9, 0), "{:?}", report.skip_reasons);
+            let quoted = |value: &str| value.replace(' ', space);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!(
+                    "[tb_ptext_show  x=\"1\"  y=\"1\"  text=\"{}\"  edge=\"0x0313fa\"  ]\n\
+                     [ptext layer=0 x=10 y=10 text=\"{}\"]\n\
+                     [mtext text={}]\n\
+                     [dialog type=confirm text=\"{}\" label_ok=\"Yes\" label_cancel=\"No\"]\n\
+                     {middle}@ptext layer=0 text=\"Interlude\"\n",
+                    quoted("Day 1, 6:00"),
+                    quoted("Chapter One"),
+                    if strip {
+                        "The&nbsp;End".to_string()
+                    } else {
+                        "\"The End\"".to_string()
+                    },
+                    quoted("Save now?"),
+                )
+            );
+        }
+    }
+
+    /// A translation with no letter (`第一章` -> `1`) keeps its slot, so the
+    /// next Direct revision still aligns the file and rewrites every row.
+    #[test]
+    fn letterless_translations_keep_direct_revisions_aligned() {
+        use locust_core::backup::RevisionOriginal;
+        let text = "[ptext text=\"第一章\"]\n#店員\nいらっしゃい。[p]\n";
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.ks");
+        let current = dir.path().join("scene.ks");
+        fs::write(&original, text).unwrap();
+        let generation = |translations: [&str; 3]| {
+            let mut entries =
+                entries_from_ks_bytes(text.as_bytes(), "scene.ks", current.clone()).unwrap();
+            for (entry, translation) in entries.iter_mut().zip(translations) {
+                entry.translation = Some(translation.into());
+            }
+            entries
+        };
+        let first = generation(["1", "Clerk", "Welcome.[p]"]);
+        let (first, written, _) = apply_ks_translations(
+            text.as_bytes(),
+            "scene.ks",
+            &first.iter().collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(written, 3);
+        fs::write(&current, &first).unwrap();
+
+        let mut second = generation(["2", "Clerk!", "Welcome![p]"]);
+        let originals = HashMap::from([(
+            current.clone(),
+            RevisionOriginal::capture(&original).unwrap(),
+        )]);
+        TyranoPlugin::new()
+            .prepare_revision_entries(&mut second, &originals)
+            .unwrap();
+        let (out, written, skipped) =
+            apply_ks_translations(&first, "scene.ks", &second.iter().collect::<Vec<_>>())
+                .unwrap()
+                .unwrap();
+        assert_eq!((written, skipped), (3, 0));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[ptext text=\"2\"]\n#Clerk!\nWelcome![p]\n"
+        );
+    }
+
+    #[test]
+    fn letters_are_counted_outside_html_entities() {
+        for (value, expected) in [
+            ("Day&nbsp;1", true),
+            ("&nbsp;", false),
+            ("&#12354;", false),
+            ("100", false),
+            ("A&B", true),
+            ("&amp", true),
+            ("第一章", true),
+            ("1&nbsp;-&nbsp;2", false),
+            ("<b>100</b>", false),
+            ("<b>Hi</b>", true),
+            ("1 < 2", false),
+            ("a<b", true),
+            ("3<5 and 7>2", true),
+            ("<!-- x --> 1", false),
+        ] {
+            assert_eq!(has_letters(value), expected, "{value}");
+        }
     }
 
     #[test]
