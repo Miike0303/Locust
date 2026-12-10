@@ -420,15 +420,118 @@ fn scan_quoted_literal(chars: &[char], start: usize) -> (String, usize) {
     (buf, i)
 }
 
-fn location_names(game: &QspGame) -> HashSet<String> {
-    game.locations
+/// Lowercased names the engine looks up by text: location names and array
+/// keys. A literal equal to one is protected anywhere in the game, because
+/// code can reach the same key indirectly (`$price[$selobj]` after
+/// `addobj 'Меч'`), and one translated copy would no longer match.
+fn reference_names(game: &QspGame) -> HashSet<String> {
+    let mut names: HashSet<String> = game
+        .locations
         .iter()
         .map(|location| location.name.to_lowercase())
-        .collect()
+        .collect();
+    for location in &game.locations {
+        collect_index_keys(&location.code, &mut names);
+        for action in &location.actions {
+            collect_index_keys(&action.code, &mut names);
+        }
+    }
+    names
+}
+
+/// Words after which `[` starts a tuple rather than an index.
+const TUPLE_KEYWORDS: &[&str] = &[
+    "if", "elseif", "else", "and", "or", "not", "no", "mod", "obj", "loc", "pl", "p", "nl", "mpl",
+    "mp", "mnl", "msg", "set", "let", "local", "act", "exec", "view", "play", "input", "$input",
+];
+
+/// Adds the lowercased literals inside array indexes (`ITEM['key']`). The
+/// engine reads a name followed by `[` as indexing (`codetools.c`
+/// qspInitAssignmentTarget, `mathops.c` expressions) and any other `[` as a
+/// tuple, whose values can be text. Not read as indexes here, as before: a
+/// space before `[` and an index that continues on the next line.
+fn collect_index_keys(code: &str, keys: &mut HashSet<String>) {
+    let chars: Vec<char> = code.chars().collect();
+    let mut brackets: Vec<bool> = Vec::new();
+    let mut open_indexes = 0usize;
+    let mut name: Option<(usize, String)> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' || ch == '\'' {
+            let (buf, end) = scan_quoted_literal(&chars, i);
+            if open_indexes > 0 {
+                keys.insert(buf.to_lowercase());
+            }
+            i = end;
+        } else if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            name = Some((i, token.to_ascii_lowercase()));
+        } else {
+            match ch {
+                '\r' | '\n' => {
+                    brackets.clear();
+                    open_indexes = 0;
+                }
+                '[' => {
+                    let index = name.as_ref().is_some_and(|(end, token)| {
+                        *end == i && !TUPLE_KEYWORDS.contains(&token.as_str())
+                    });
+                    open_indexes += usize::from(index);
+                    brackets.push(index);
+                }
+                ']' => {
+                    if brackets.pop() == Some(true) {
+                        open_indexes -= 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+/// File types a game names in `play`, `view` and the like. Media file names
+/// have no spaces, so a literal like `music.mid` is a file, not text.
+const FILE_EXTENSIONS: &[&str] = &[
+    "mid", "midi", "mp3", "ogg", "wav", "flac", "opus", "aac", "m4a", "wma", "mod", "xm", "s3m",
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "avi", "mp4", "webm", "ogv", "mkv", "wmv",
+    "qsp", "gam", "txt", "htm", "html", "css", "js", "ttf", "otf", "ico",
+];
+
+fn looks_like_file_name(literal: &str) -> bool {
+    !literal.chars().any(char::is_whitespace)
+        && literal.rsplit_once('.').is_some_and(|(stem, extension)| {
+            !stem.is_empty()
+                && FILE_EXTENSIONS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(extension))
+        })
+}
+
+/// A `$name` or `%name` literal names a string or tuple variable, as in
+/// `copyarr '$копия', '$предметы'`. Still offered: an unprefixed array name
+/// in a later argument (`copyarr 'a', 'b'`, `max('arr')`), and a key passed
+/// only as an argument (`killvar '$inv', 'Меч'`) and never inside an index.
+fn looks_like_variable_name(literal: &str) -> bool {
+    literal.strip_prefix(['$', '%']).is_some_and(|name| {
+        name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
 }
 
 /// Retain a slot for every historically player-visible literal. Protected slots
 /// are None, so removing executable references never renumbers later row IDs.
+/// Protected: reference names (see [`reference_names`]), the first argument of
+/// statements and functions that take a location, label or variable name,
+/// variable names and file names.
 fn extract_quoted_literals(code: &str, locations: &HashSet<String>) -> Vec<Option<String>> {
     let mut out = Vec::new();
     let chars: Vec<char> = code.chars().collect();
@@ -446,6 +549,8 @@ fn extract_quoted_literals(code: &str, locations: &HashSet<String>) -> Vec<Optio
             if looks_player_visible(&buf) {
                 let identifier = buf.chars().all(|c| c.is_alphanumeric() || c == '_');
                 let protected = locations.contains(&buf.to_lowercase())
+                    || looks_like_file_name(&buf)
+                    || looks_like_variable_name(&buf)
                     || first_arguments
                         .iter()
                         .any(|&(_, identifiers_only)| !identifiers_only || identifier);
@@ -469,13 +574,46 @@ fn extract_quoted_literals(code: &str, locations: &HashSet<String>) -> Vec<Optio
             let next = chars[i..]
                 .iter()
                 .find(|c| !c.is_whitespace() || matches!(c, '\r' | '\n'));
+            // Locations, then a label and variable names (`statements.c`:
+            // JUMP takes a label, the others a QSP_TYPE_VARREF).
             let command = statement_start
                 && matches!(
                     token.as_str(),
-                    "gt" | "goto" | "xgt" | "xgoto" | "gs" | "gosub" | "dynamic"
+                    "gt" | "goto"
+                        | "xgt"
+                        | "xgoto"
+                        | "gs"
+                        | "gosub"
+                        | "dynamic"
+                        | "jump"
+                        | "menu"
+                        | "killvar"
+                        | "copyarr"
+                        | "movearr"
+                        | "sortarr"
+                        | "scanstr"
+                        | "setvar"
+                        | "insvar"
+                        | "unpackarr"
                 );
-            let function = matches!(token.as_str(), "func" | "$func" | "dyneval" | "$dyneval")
-                && matches!(next, Some('(' | '\'' | '"'));
+            // Code, then variable names (`mathops.c`: the ARR* functions).
+            let function = matches!(
+                token.as_str(),
+                "func"
+                    | "$func"
+                    | "dyneval"
+                    | "$dyneval"
+                    | "arrsize"
+                    | "arrtype"
+                    | "$arrtype"
+                    | "arrkey"
+                    | "$arrkey"
+                    | "arritem"
+                    | "$arritem"
+                    | "arrpack"
+                    | "arrpos"
+                    | "arrcomp"
+            ) && matches!(next, Some('(' | '\'' | '"'));
             if command || function {
                 let argument_depth = depth + usize::from(next == Some(&'('));
                 // DYNAMIC/DYNEVAL take code, not a location name. Only treat
@@ -491,6 +629,8 @@ fn extract_quoted_literals(code: &str, locations: &HashSet<String>) -> Vec<Optio
                     depth = 0;
                     statement_start = true;
                 }
+                // An inline code block starts statements (`{jump 'x'}`).
+                '{' => statement_start = true,
                 '(' => {
                     depth += 1;
                     statement_start = false;
@@ -531,7 +671,7 @@ fn looks_player_visible(s: &str) -> bool {
 
 fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<StringEntry> {
     let mut entries = Vec::new();
-    let locations = location_names(game);
+    let locations = reference_names(game);
     for (li, loc) in game.locations.iter().enumerate() {
         if looks_player_visible(&loc.description) {
             let id = format!("{filename}#loc{li}#desc");
@@ -552,7 +692,8 @@ fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<Stri
             entries.push(e);
         }
         for (ai, act) in loc.actions.iter().enumerate() {
-            if looks_player_visible(&act.name) {
+            // `$selact` returns the name: one equal to a reference stays.
+            if looks_player_visible(&act.name) && !locations.contains(&act.name.to_lowercase()) {
                 let id = format!("{filename}#loc{li}#act{ai}#name");
                 let mut e = StringEntry::new(id, &act.name, file_path.to_path_buf());
                 e.tags = vec!["action".into()];
@@ -576,7 +717,7 @@ fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<Stri
 }
 
 fn apply_translations(game: &mut QspGame, entries: &[&StringEntry]) {
-    let locations = location_names(game);
+    let locations = reference_names(game);
     let mut by_suffix: HashMap<String, &str> = HashMap::new();
     for e in entries {
         if let Some(t) = e.translation.as_deref() {
@@ -633,7 +774,7 @@ fn validated_translations<'a>(
     entries: &[&'a StringEntry],
     report: &mut InjectionReport,
 ) -> Vec<&'a StringEntry> {
-    let locations = location_names(game);
+    let locations = reference_names(game);
     let mut seen = std::collections::HashSet::new();
     let mut accepted = Vec::new();
     for entry in entries.iter().rev() {
@@ -688,9 +829,10 @@ fn qsp_locator_target(
                 .get(index(&action[3..])?)
                 .ok_or("target_missing")?;
             if parts.len() == 3 {
-                return looks_player_visible(&action.name)
-                    .then(|| action.name.clone())
-                    .ok_or("target_missing");
+                return (looks_player_visible(&action.name)
+                    && !locations.contains(&action.name.to_lowercase()))
+                .then(|| action.name.clone())
+                .ok_or("target_missing");
             }
             Some((&action.code, parts[3]))
         }
@@ -1399,6 +1541,138 @@ mod tests {
             fs::read(&path).unwrap(),
             write_u16le_units(&join_records(&expected))
         );
+    }
+
+    /// The engine reads these literals as a label, a variable name, an array
+    /// key or a file name: the player never sees them, and a translation
+    /// breaks the game (`jump 'поиск'` no longer finds `:поиск`, an item flag
+    /// set under one key is read under another, music stops).
+    #[test]
+    fn qsp_references_protect_labels_variables_keys_and_files() {
+        let dir = tempdir();
+        let code = concat!(
+            ":поиск\r\n",
+            "if ITEM['Рычаг'] = 1: *pl 'Рычаг опущен.'\r\n",
+            "$карта['<<x>>,<<y>>'] = 'Тропа' & jump 'поиск'\r\n",
+            "menu 'use_Дневник' & killvar 'Предметы' & n = ARRSIZE('Предметы')\r\n",
+            "play 'music.mid' & $music = 'wood1.MID' & *pl 'Конец.'\r\n",
+            "$пара = ['Кувшин', 'Перо'] & *pl $пара[0]\r\n",
+            // An unclosed index ends with its line.
+            "$x = ITEM['Сломано'\r\n",
+            "*pl 'Новая строка.'\r\n",
+            "copyarr '$копия', '$предметы' & sortarr '$предметы'\r\n",
+            "$code = {jump 'поиск' & *pl 'Ищем.'} & $y = $ARRITEM('$предметы', 0)",
+        );
+        // The key is reached through a variable; `pl[` starts a tuple.
+        let action_code = "JUMP 'отмена' & $k = 'рычаг' & msg ITEM[$k] & *pl['Чашка', 'Ложка']";
+        let path = create_qsp_reference_fixture(dir.path(), code, action_code);
+        let entries = QspPlugin::new().extract(&path).unwrap();
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.source.as_str()))
+            .collect();
+        // Protected literals keep their slot, so later row ids do not move.
+        assert_eq!(
+            rows,
+            vec![
+                ("game.qsp#loc0#code#str1", "Рычаг опущен."),
+                ("game.qsp#loc0#code#str3", "Тропа"),
+                ("game.qsp#loc0#code#str10", "Конец."),
+                ("game.qsp#loc0#code#str11", "Кувшин"),
+                ("game.qsp#loc0#code#str12", "Перо"),
+                ("game.qsp#loc0#code#str14", "Новая строка."),
+                ("game.qsp#loc0#code#str19", "Ищем."),
+                ("game.qsp#loc0#act0#code#str2", "Чашка"),
+                ("game.qsp#loc0#act0#code#str3", "Ложка"),
+            ]
+        );
+
+        // Rows an older version offered for them are never written.
+        let mut entries = Vec::new();
+        for (suffix, source, translation) in [
+            ("code#str0", "Рычаг", "Lever"),
+            ("code#str1", "Рычаг опущен.", "The lever is down."),
+            ("code#str2", "<<x>>,<<y>>", "<<x>>;<<y>>"),
+            ("code#str3", "Тропа", "Path"),
+            ("code#str4", "поиск", "search"),
+            ("code#str5", "use_Дневник", "use_Diary"),
+            ("code#str6", "Предметы", "Items"),
+            ("code#str7", "Предметы", "Items"),
+            ("code#str8", "music.mid", "musica.mid"),
+            ("code#str9", "wood1.MID", "bosque1.MID"),
+            ("code#str10", "Конец.", "The end."),
+            ("code#str11", "Кувшин", "Jug"),
+            ("code#str12", "Перо", "Feather"),
+            ("code#str13", "Сломано", "Broken"),
+            ("code#str14", "Новая строка.", "New line."),
+            ("code#str15", "$копия", "$copy"),
+            ("code#str16", "$предметы", "$items"),
+            ("code#str17", "$предметы", "$items"),
+            ("code#str18", "поиск", "search"),
+            ("code#str19", "Ищем.", "Searching."),
+            ("code#str20", "$предметы", "$items"),
+            ("act0#code#str0", "отмена", "cancel"),
+            ("act0#code#str1", "рычаг", "lever"),
+            ("act0#code#str2", "Чашка", "Cup"),
+            ("act0#code#str3", "Ложка", "Spoon"),
+        ] {
+            let mut entry =
+                StringEntry::new(format!("game.qsp#loc0#{suffix}"), source, path.clone());
+            entry.translation = Some(translation.into());
+            entries.push(entry);
+        }
+        let report = QspPlugin::new().inject(&path, &entries).unwrap();
+        assert_eq!((report.files_modified, report.strings_written), (1, 9));
+        assert_eq!(report.skip_reasons.get("target_missing"), Some(&16));
+        let mut expected = fixture_records();
+        expected[4] = encode_field("Bedroom");
+        expected[5] = encode_field("");
+        expected[6] = encode_field(
+            &code
+                .replace("Рычаг опущен.", "The lever is down.")
+                .replace("'Тропа'", "'Path'")
+                .replace("Конец.", "The end.")
+                .replace("'Кувшин', 'Перо'", "'Jug', 'Feather'")
+                .replace("Новая строка.", "New line.")
+                .replace("Ищем.", "Searching."),
+        );
+        expected[9] = encode_field("");
+        expected[10] = encode_field(&action_code.replace("'Чашка', 'Ложка'", "'Cup', 'Spoon'"));
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            write_u16le_units(&join_records(&expected))
+        );
+    }
+
+    /// An action record named like a key stays as written, like the key:
+    /// `$selact` returns that name, and code can look it up (`done[$selact]`).
+    #[test]
+    fn qsp_action_names_equal_to_a_reference_are_protected() {
+        let dir = tempdir();
+        let path = dir.path().join("game.qsp");
+        let mut records = fixture_records();
+        records[6] = encode_field("done['Осмотреть'] = 0");
+        records[9] = encode_field("Осмотреть");
+        records[10] = encode_field("done[$selact] = 1 & *pl 'Готово.'");
+        fs::write(&path, write_u16le_units(&join_records(&records))).unwrap();
+        let before = fs::read(&path).unwrap();
+        let entries = QspPlugin::new().extract(&path).unwrap();
+        let sources: Vec<_> = entries.iter().map(|e| e.source.as_str()).collect();
+        assert_eq!(
+            sources,
+            ["You stand in a quiet forest clearing.", "Готово."]
+        );
+        let mut legacy = StringEntry::new("game.qsp#loc0#act0#name", "Осмотреть", path.clone());
+        legacy.translation = Some("Inspect".into());
+        let report = QspPlugin::new().inject(&path, &[legacy]).unwrap();
+        assert_eq!(
+            (
+                report.strings_written,
+                report.skip_reasons.get("target_missing")
+            ),
+            (0, Some(&1))
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]
