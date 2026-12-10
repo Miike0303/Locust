@@ -924,7 +924,12 @@ fn safe_replacement(slot: &KsSlot, text: &str, translation: &str) -> bool {
                     None => bare_attribute_quote(translation).is_ok(),
                 }
         }
-        SlotKind::Speaker => !translation.contains(':') && !translation.trim().is_empty(),
+        // `&…` is evaluated as script and `%…` read as a macro parameter.
+        SlotKind::Speaker => {
+            !translation.contains(':')
+                && !translation.trim().is_empty()
+                && !translation.trim_start().starts_with(['&', '%'])
+        }
         SlotKind::Text => {
             !translation.contains('[') && fragment_structure_preserved(text, slot, translation)
         }
@@ -952,15 +957,129 @@ fn apply_ks_translations(
     label: &str,
     file_entries: &[&StringEntry],
 ) -> Result<Option<(Vec<u8>, usize, usize)>> {
-    apply_ks_translations_with_report(bytes, label, file_entries, &mut empty_injection_report())
+    apply_ks_translations_with_report(
+        bytes,
+        label,
+        file_entries,
+        false,
+        &mut empty_injection_report(),
+    )
+}
+
+const KAG_PARSER_JS: &str = "tyrano/plugins/kag/kag.parser.js";
+const KAG_JS: &str = "tyrano/plugins/kag/kag.js";
+const CONFIG_TJS: &str = "data/system/Config.tjs";
+
+/// Whether the game's engine deletes the spaces inside a quoted tag
+/// parameter. Engines before V515 delete every one (`kag.parser.js` makeTag:
+/// `//空白削除。カンマの中の場合 if(c ==" "){ c =""; }`), so a translated
+/// `[glink text="Yes, I'll go"]` reads `Yes,I'llgo`. V515+ keeps them unless
+/// `Config.tjs` sets `KeepSpaceInParameterValue = 1`.
+///
+/// The parser that keeps them is the one that reads that setting, so its name
+/// in `kag.parser.js` (a property access, kept by minifiers) decides first.
+/// Without that file the version in `kag.js` decides
+/// (`tyrano.plugin.kag = { version: 520,`; the v514 tag still says 500), and
+/// without either, a `KeepSpaceInParameterValue` line in `Config.tjs`, which
+/// only V515+ templates ship. When none of them can be read the engine is
+/// taken to delete them: the `&nbsp;` written then reads as a space on every
+/// version, except in a V515+ text area drawn one character at a time (a
+/// stroke edge), which shows the entity as typed.
+fn engine_strips_parameter_spaces(
+    parser_js: Option<&[u8]>,
+    kag_js: Option<&[u8]>,
+    config_tjs: Option<&[u8]>,
+) -> bool {
+    let level = config_tjs.and_then(|c| config_value(c, "KeepSpaceInParameterValue"));
+    let keeps_spaces_by_default = match (parser_js, kag_js.and_then(kag_version)) {
+        (Some(parser), _) => String::from_utf8_lossy(parser).contains("KeepSpaceInParameterValue"),
+        (None, Some(version)) => version >= 515,
+        (None, None) => level.is_some(),
+    };
+    !keeps_spaces_by_default || level.as_deref() == Some("1")
+}
+
+/// `version: NNN` of the `tyrano.plugin.kag` object (`version:450` in v460),
+/// never `game_version`.
+fn kag_version(kag_js: &[u8]) -> Option<u32> {
+    let text = String::from_utf8_lossy(kag_js);
+    let object = text.find("tyrano.plugin.kag")?;
+    let body = &text[object..];
+    let (at, _) = body
+        .match_indices("version")
+        .find(|(at, _)| !body[..*at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))?;
+    let digits = body[at + "version".len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].parse().ok()
+}
+
+/// A `Config.tjs` value read the way the engine's `compileConfig` reads it:
+/// only lines starting with `;`, `//` comments cut, every `;` and `"`
+/// removed, split at `=`, the last line wins.
+fn config_value(config_tjs: &[u8], key: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(config_tjs);
+    let mut value = None;
+    for line in text.split('\n') {
+        let line = line.trim();
+        if !line.starts_with(';') {
+            continue;
+        }
+        let line = line.split("//").next().unwrap_or("").trim();
+        let line: String = line.chars().filter(|c| !matches!(c, ';' | '"')).collect();
+        let mut parts = line.split('=');
+        if parts.next().unwrap_or("").trim() == key {
+            value = Some(parts.next().unwrap_or("").trim().to_string());
+        }
+    }
+    value
+}
+
+/// Where the engine sits for a loose scenario file: the folder holding the
+/// `data/scenario` it lives in, else the selected game folder.
+fn scenario_engine_root(file: &Path, search_root: &Path) -> PathBuf {
+    file.ancestors()
+        .find(|dir| dir.ends_with("data/scenario"))
+        .and_then(|dir| dir.parent()?.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| search_root.to_path_buf())
+}
+
+/// The same for a scenario stored in an archive: the member path before
+/// `data/scenario/`.
+fn archive_engine_prefix(inner: &str) -> String {
+    let inner = inner.replace('\\', "/");
+    inner
+        .find("data/scenario/")
+        .map_or_else(String::new, |at| inner[..at].to_string())
+}
+
+fn archive_strips_parameter_spaces(prefix: &str, read: impl Fn(&str) -> Option<Vec<u8>>) -> bool {
+    engine_strips_parameter_spaces(
+        read(&format!("{prefix}{KAG_PARSER_JS}")).as_deref(),
+        read(&format!("{prefix}{KAG_JS}")).as_deref(),
+        read(&format!("{prefix}{CONFIG_TJS}")).as_deref(),
+    )
 }
 
 /// All offsets refer to the original UTF-8 buffer. Replacing in reverse order
 /// retains untouched bytes, mixed delimiters, BOM and the exact final newline.
+///
+/// `strip_spaces` says the engine deletes spaces inside quoted parameters
+/// ([`engine_strips_parameter_spaces`]): attribute values and speaker names
+/// are then written with `&nbsp;` for each space, the way TyranoBuilder
+/// writes them. Speaker lines keep their spaces on every engine, but a
+/// `#Mary&nbsp;Jane` line must spell the name exactly as the
+/// `jname="Mary&nbsp;Jane"` it resolves to. The engine renders both as HTML.
 fn apply_ks_translations_with_report(
     bytes: &[u8],
     label: &str,
     file_entries: &[&StringEntry],
+    strip_spaces: bool,
     report: &mut InjectionReport,
 ) -> Result<Option<(Vec<u8>, usize, usize)>> {
     let mut decoded = decode_ks_utf8(bytes, label)?;
@@ -998,6 +1117,17 @@ fn apply_ks_translations_with_report(
         // the original's layout and later Direct injections still align.
         let translation = if slot.kind == SlotKind::Speaker {
             translation.trim()
+        } else {
+            translation
+        };
+        // Trimmed first: a value starting with `&` is evaluated as script.
+        let encoded;
+        let translation = if strip_spaces
+            && matches!(slot.kind, SlotKind::Speaker | SlotKind::Attribute(_))
+            && translation.contains(' ')
+        {
+            encoded = translation.trim().replace(' ', "&nbsp;");
+            encoded.as_str()
         } else {
             translation
         };
@@ -1470,6 +1600,7 @@ impl FormatPlugin for TyranoPlugin {
         }
 
         // Loose .ks
+        let mut loose_engines: HashMap<PathBuf, bool> = HashMap::new();
         for (file_path, file_entries) in loose {
             let actual = if file_path.exists() {
                 file_path.clone()
@@ -1495,7 +1626,22 @@ impl FormatPlugin for TyranoPlugin {
                 }
             };
             let label = actual.display().to_string();
-            match apply_ks_translations_with_report(&bytes, &label, &file_entries, &mut report) {
+            let engine_root = scenario_engine_root(&actual, &search_root);
+            let strip_spaces = *loose_engines.entry(engine_root.clone()).or_insert_with(|| {
+                let read = |rel: &str| std::fs::read(engine_root.join(rel)).ok();
+                engine_strips_parameter_spaces(
+                    read(KAG_PARSER_JS).as_deref(),
+                    read(KAG_JS).as_deref(),
+                    read(CONFIG_TJS).as_deref(),
+                )
+            });
+            match apply_ks_translations_with_report(
+                &bytes,
+                &label,
+                &file_entries,
+                strip_spaces,
+                &mut report,
+            ) {
                 Ok(Some((encoded, written, _))) => {
                     std::fs::write(&actual, &encoded)?;
                     report.files_modified += 1;
@@ -1547,6 +1693,7 @@ impl FormatPlugin for TyranoPlugin {
             };
 
             let mut replacements: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut archive_engines: HashMap<String, bool> = HashMap::new();
             let mut unpacked_writes: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
             let mut arch_written = 0usize;
 
@@ -1592,8 +1739,23 @@ impl FormatPlugin for TyranoPlugin {
                     }
                 };
                 let label = format!("{archive_rel}/{inner}");
-                match apply_ks_translations_with_report(&bytes, &label, &file_entries, &mut report)
-                {
+                let prefix = archive_engine_prefix(&inner);
+                let strip_spaces = *archive_engines.entry(prefix.clone()).or_insert_with(|| {
+                    archive_strips_parameter_spaces(&prefix, |path| {
+                        let entry = archive
+                            .entries
+                            .iter()
+                            .find(|e| e.path.replace('\\', "/") == path)?;
+                        archive.read_entry(entry).ok()
+                    })
+                });
+                match apply_ks_translations_with_report(
+                    &bytes,
+                    &label,
+                    &file_entries,
+                    strip_spaces,
+                    &mut report,
+                ) {
                     Ok(Some((encoded, written, _))) => {
                         arch_written += written;
                         let key = inner.replace('\\', "/");
@@ -1685,6 +1847,7 @@ impl FormatPlugin for TyranoPlugin {
             };
 
             let mut replacements: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut archive_engines: HashMap<String, bool> = HashMap::new();
             let mut arch_written = 0usize;
 
             for (inner, file_entries) in inners {
@@ -1713,8 +1876,23 @@ impl FormatPlugin for TyranoPlugin {
                     }
                 };
                 let label = format!("{archive_rel}/{inner}");
-                match apply_ks_translations_with_report(&bytes, &label, &file_entries, &mut report)
-                {
+                let prefix = archive_engine_prefix(&inner);
+                let strip_spaces = *archive_engines.entry(prefix.clone()).or_insert_with(|| {
+                    archive_strips_parameter_spaces(&prefix, |path| {
+                        let entry = archive
+                            .entries
+                            .iter()
+                            .find(|e| e.path.replace('\\', "/") == path)?;
+                        archive.read_entry(entry).ok()
+                    })
+                });
+                match apply_ks_translations_with_report(
+                    &bytes,
+                    &label,
+                    &file_entries,
+                    strip_spaces,
+                    &mut report,
+                ) {
                     Ok(Some((encoded, written, _))) => {
                         arch_written += written;
                         replacements.insert(inner.replace('\\', "/"), encoded);
@@ -1765,7 +1943,14 @@ impl FormatPlugin for TyranoPlugin {
 mod tests {
     const C122_SCENARIO: &str = "\u{feff}; keep comment\r\n#表示名:face\r\nHello.[p]\n[glink text=Continue target=*next]\r\n@jump target=*done\n";
 
+    const C122_NEW_PARSER: &[u8] = b"that.kag.config.KeepSpaceInParameterValue";
+    const C122_OLD_PARSER: &[u8] = b"if(c ==\" \"){ c =\"\"; }";
+
     fn c122_archive(kind: &str, scenario: &str) -> Vec<u8> {
+        c122_archive_with(kind, scenario, C122_NEW_PARSER)
+    }
+
+    fn c122_archive_with(kind: &str, scenario: &str, parser: &[u8]) -> Vec<u8> {
         let members = [
             ("data/scenario/main.ks".into(), scenario.as_bytes().to_vec()),
             (
@@ -1773,6 +1958,8 @@ mod tests {
                 b"; no dialogue\r\n@jump target=*keep\n".to_vec(),
             ),
             ("data/keep.bin".into(), vec![0, 255, 128, 42]),
+            // A V515+ engine keeps the spaces typed in quoted parameters.
+            (KAG_PARSER_JS.into(), parser.to_vec()),
         ];
         if kind == "asar" {
             return tyrano_asar::write_asar(&members).unwrap();
@@ -1843,6 +2030,12 @@ mod tests {
     }
 
     fn c122_direct_revisions(kind: &str) {
+        c122_direct_revisions_on(kind, false);
+    }
+
+    /// `strips`: the archive's engine deletes spaces inside quoted parameters,
+    /// so speaker and parameter values are written with `&nbsp;`.
+    fn c122_direct_revisions_on(kind: &str, strips: bool) {
         use locust_core::{
             backup::BackupManager,
             database::{Database, EntryFilter},
@@ -1852,7 +2045,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let game = dir.path().join("game");
             let archive = c122_path(&game, kind);
-            c122_write(&archive, kind, C122_SCENARIO);
+            fs::create_dir_all(archive.parent().unwrap()).unwrap();
+            let parser = if strips {
+                C122_OLD_PARSER
+            } else {
+                C122_NEW_PARSER
+            };
+            fs::write(&archive, c122_archive_with(kind, C122_SCENARIO, parser)).unwrap();
             fs::write(game.join("unrelated.bin"), b"outside archive\0\xff").unwrap();
             let original = fs::read(&archive).unwrap();
             let members = c122_members(&archive, kind);
@@ -1894,17 +2093,30 @@ mod tests {
                 }
                 let extracted = plugin.extract(selection).unwrap();
                 assert_eq!(extracted.len(), entries.len());
-                assert!(extracted.iter().all(|e| e.source.starts_with(prefix)));
+                let name = if strips {
+                    prefix.replace(' ', "&nbsp;")
+                } else {
+                    prefix.to_string()
+                };
+                assert!(extracted
+                    .iter()
+                    .all(|e| e.source.starts_with(prefix) || e.source.starts_with(&name)));
                 let after = c122_members(&archive, kind);
                 for (name, bytes) in &members {
                     if name != "data/scenario/main.ks" {
                         assert_eq!(&after[name], bytes);
                     }
                 }
+                // A value without spaces stays unquoted.
+                let glink = if strips {
+                    format!("text={name}Continue")
+                } else {
+                    format!("text=\"{prefix}Continue\"")
+                };
                 let expected = C122_SCENARIO
-                    .replace("表示名", &format!("{prefix}表示名"))
+                    .replace("表示名", &format!("{name}表示名"))
                     .replace("Hello.", &format!("{prefix}Hello."))
-                    .replace("text=Continue", &format!("text=\"{prefix}Continue\""));
+                    .replace("text=Continue", &glink);
                 assert_eq!(after["data/scenario/main.ks"], expected.as_bytes());
                 assert_eq!(
                     fs::read(game.join("unrelated.bin")).unwrap(),
@@ -1936,6 +2148,13 @@ mod tests {
     #[test]
     fn c122_exe_direct_revision_without_refresh() {
         c122_direct_revisions("exe");
+    }
+
+    #[test]
+    fn c122_direct_revisions_on_engines_that_delete_parameter_spaces() {
+        for kind in ["asar", "nw", "exe"] {
+            c122_direct_revisions_on(kind, true);
+        }
     }
 
     #[test]
@@ -2270,6 +2489,7 @@ mod tests {
                 text.as_bytes(),
                 "scene.ks",
                 &entries.iter().collect::<Vec<_>>(),
+                false,
                 &mut report,
             )
             .unwrap();
@@ -2697,6 +2917,7 @@ mod tests {
             first.as_bytes(),
             "scene.ks",
             &[&stale],
+            false,
             &mut report
         )
         .unwrap()
@@ -2732,6 +2953,283 @@ mod tests {
         assert_eq!(
             std::str::from_utf8(&out).unwrap(),
             "#akane\nHi.[p]\n#Akari\nBye.[p]\n"
+        );
+    }
+
+    #[test]
+    fn engine_space_detection_reads_the_parser_then_the_version_then_the_config() {
+        let old_parser: &[u8] =
+            b"//\xe7\xa9\xba\xe7\x99\xbd\xe5\x89\x8a\xe9\x99\xa4 if(c ==\" \"){ c =\"\"; }";
+        let new_parser: &[u8] = b"var keepSpaceConfig = that.kag.config.KeepSpaceInParameterValue;";
+        let v460: &[u8] = b"tyrano.plugin.kag ={\n\n    version:450,\n";
+        let builder: &[u8] = b"tyrano.plugin.kag={version:500,tyrano:null,";
+        let master: &[u8] = b"tyrano.plugin.kag = {\n    version: 520,\n    game_version: \"0.0\",";
+        let game_version_first: &[u8] =
+            b"tyrano.plugin.kag = { game_version: \"0.0\", version: 520,";
+        let level = |n: &str| format!(";KeepSpaceInParameterValue = {n}; // note\r\n").into_bytes();
+        let strips = engine_strips_parameter_spaces;
+        // The parser decides first, then the version.
+        assert!(strips(Some(old_parser), Some(master), None));
+        assert!(!strips(Some(new_parser), Some(v460), None));
+        assert!(strips(Some(new_parser), None, Some(&level("1"))));
+        assert!(!strips(Some(new_parser), None, Some(&level("2"))));
+        assert!(strips(None, Some(v460), None));
+        assert!(strips(None, Some(builder), None));
+        assert!(!strips(None, Some(master), None));
+        assert!(!strips(None, Some(game_version_first), None));
+        assert!(strips(None, Some(master), Some(&level("1"))));
+        // Without either file, a V515+ template's `Config.tjs` line decides.
+        assert!(!strips(None, None, Some(&level("2"))));
+        assert!(strips(None, None, Some(&level("1"))));
+        // An engine that cannot be read is taken to delete them.
+        assert!(strips(None, None, None));
+        assert!(strips(None, Some(b"var version = 520;"), None));
+        // `Config.tjs` is read the way the engine's compileConfig reads it.
+        let config = b"// ;KeepSpaceInParameterValue = 1;\r\n;KeepSpaceInParameterValue = \"1\";\r\n  ;KeepSpaceInParameterValue = 3; // last wins\r\n";
+        assert_eq!(
+            config_value(config, "KeepSpaceInParameterValue").as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            config_value(&config[..72], "KeepSpaceInParameterValue").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            config_value(
+                b"KeepSpaceInParameterValue = 1",
+                "KeepSpaceInParameterValue"
+            ),
+            None
+        );
+        // Where the engine sits next to a scenario.
+        assert_eq!(archive_engine_prefix("app/data/scenario/first.ks"), "app/");
+        assert_eq!(archive_engine_prefix("data\\scenario\\sub\\first.ks"), "");
+        assert_eq!(
+            scenario_engine_root(Path::new("g/data/scenario/sub/a.ks"), Path::new("x")),
+            PathBuf::from("g")
+        );
+        assert_eq!(
+            scenario_engine_root(Path::new("g/other/a.ks"), Path::new("x")),
+            PathBuf::from("x")
+        );
+    }
+
+    /// Engines before V515 delete every space inside a quoted parameter, so
+    /// translated parameters and the speaker names that must match a `jname`
+    /// spell each space `&nbsp;`. Dialogue keeps its spaces.
+    #[test]
+    fn spaces_in_parameters_are_written_as_nbsp_when_the_engine_deletes_them() {
+        let text = "[chara_new name=mj jname=\"メアリー\"]\n#メアリー:smile\nこんにちは。[p]\n[glink text=\"はい\" target=*a][ruby text=かな]仮[l]\n[glink text=\"New&nbsp;Game\" target=*b]\n";
+        let mut entries = c119_entries(text);
+        let translations = HashMap::from([
+            ("1:attr:0:jname", "Mary Jane"),
+            ("2", " Mary Jane "),
+            ("3", "Hello there.[p]"),
+            ("4:attr:0:text", " Yes, I'll go"),
+            ("4:attr:1:text", "ka na"),
+            ("4:text:0", "Ka na"),
+            ("5:attr:0:text", "New Game"),
+        ]);
+        for entry in &mut entries {
+            let locator = entry.id.rsplit_once('#').unwrap().1;
+            entry.translation = Some(translations[locator].into());
+        }
+        assert_eq!(entries.len(), translations.len());
+        let apply = |strip_spaces| {
+            let mut report = empty_injection_report();
+            let out = apply_ks_translations_with_report(
+                text.as_bytes(),
+                "scene.ks",
+                &entries.iter().collect::<Vec<_>>(),
+                strip_spaces,
+                &mut report,
+            )
+            .unwrap()
+            .unwrap();
+            (
+                String::from_utf8(out.0).unwrap(),
+                out.1,
+                report.skip_reasons,
+            )
+        };
+        let (out, written, skipped) = apply(true);
+        assert_eq!(
+            out,
+            "[chara_new name=mj jname=\"Mary&nbsp;Jane\"]\n#Mary&nbsp;Jane:smile\nHello there.[p]\n[glink text=\"Yes,&nbsp;I'll&nbsp;go\" target=*a][ruby text=ka&nbsp;na]Ka na[l]\n[glink text=\"New&nbsp;Game\" target=*b]\n"
+        );
+        // `New Game` is what the source already says.
+        assert_eq!((written, skipped.get("unchanged")), (6, Some(&1)));
+        // The speaker still names the character, and re-extraction offers both.
+        assert_eq!(
+            c119_entries(&out)
+                .iter()
+                .filter(|e| e.source == "Mary&nbsp;Jane")
+                .count(),
+            2
+        );
+        // Engines that keep the spaces get the text as typed.
+        let (out, written, _) = apply(false);
+        assert_eq!(
+            out,
+            "[chara_new name=mj jname=\"Mary Jane\"]\n#Mary Jane:smile\nHello there.[p]\n[glink text=\" Yes, I'll go\" target=*a][ruby text=\"ka na\"]Ka na[l]\n[glink text=\"New Game\" target=*b]\n"
+        );
+        assert_eq!(written, 7);
+        // A speaker name is never written as script or a macro parameter.
+        for evaluated in ["&f.name", " %name"] {
+            let mut speaker = entries[1].clone();
+            speaker.translation = Some(evaluated.into());
+            let mut report = empty_injection_report();
+            assert!(apply_ks_translations_with_report(
+                text.as_bytes(),
+                "scene.ks",
+                &[&speaker],
+                true,
+                &mut report,
+            )
+            .unwrap()
+            .is_none());
+            assert_eq!(report.skip_reasons.get("invalid_translation"), Some(&1));
+        }
+    }
+
+    #[test]
+    fn injection_reads_each_games_engine_before_writing_spaces() {
+        const OLD_PARSER: &str = "if(c ==\" \"){ c =\"\"; }";
+        const NEW_PARSER: &str = "that.kag.config.KeepSpaceInParameterValue";
+        let scenario = "[glink text=\"はい\" target=*a]\n";
+        let encoded = "[glink text=\"Yes&nbsp;sir\" target=*a]\n";
+        let spaced = "[glink text=\"Yes sir\" target=*a]\n";
+        for kind in ["loose", "asar", "nw"] {
+            for (parser, kag, config, expected) in [
+                (Some(OLD_PARSER), None, None, encoded),
+                (Some(NEW_PARSER), None, None, spaced),
+                (
+                    Some(NEW_PARSER),
+                    None,
+                    Some(";KeepSpaceInParameterValue = 1;\n"),
+                    encoded,
+                ),
+                (
+                    None,
+                    Some("tyrano.plugin.kag ={\n    version:450,"),
+                    None,
+                    encoded,
+                ),
+                (
+                    None,
+                    Some("tyrano.plugin.kag = {\n    version: 520,"),
+                    None,
+                    spaced,
+                ),
+                (
+                    None,
+                    None,
+                    Some(";KeepSpaceInParameterValue = 2;\n"),
+                    spaced,
+                ),
+                (None, None, None, encoded),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let game = dir.path().join("game");
+                let mut files = vec![("data/scenario/main.ks", scenario)];
+                files.extend(parser.map(|p| (KAG_PARSER_JS, p)));
+                files.extend(kag.map(|k| (KAG_JS, k)));
+                files.extend(config.map(|c| (CONFIG_TJS, c)));
+                let archive = match kind {
+                    "loose" => {
+                        for (rel, text) in &files {
+                            let path = game.join(rel);
+                            fs::create_dir_all(path.parent().unwrap()).unwrap();
+                            fs::write(path, text).unwrap();
+                        }
+                        game.join("data/scenario/main.ks")
+                    }
+                    _ => {
+                        let members: Vec<(String, Vec<u8>)> = files
+                            .iter()
+                            .map(|(rel, text)| ((*rel).into(), text.as_bytes().to_vec()))
+                            .collect();
+                        let path = c122_path(&game, kind);
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        let bytes = if kind == "asar" {
+                            tyrano_asar::write_asar(&members).unwrap()
+                        } else {
+                            use std::io::{Cursor, Write};
+                            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+                            for (name, bytes) in &members {
+                                writer
+                                    .start_file(name, zip::write::SimpleFileOptions::default())
+                                    .unwrap();
+                                writer.write_all(bytes).unwrap();
+                            }
+                            writer.finish().unwrap().into_inner()
+                        };
+                        fs::write(&path, bytes).unwrap();
+                        path
+                    }
+                };
+                let plugin = TyranoPlugin::new();
+                let mut entries = plugin.extract(&game).unwrap();
+                assert_eq!(entries.len(), 1, "{kind} {parser:?} {kag:?}");
+                entries[0].translation = Some("Yes sir".into());
+                let report = plugin.inject(&game, &entries).unwrap();
+                assert_eq!(report.strings_written, 1, "{kind} {kag:?}: {report:?}");
+                let written = if kind == "loose" {
+                    fs::read(&archive).unwrap()
+                } else {
+                    c122_members(&archive, kind)["data/scenario/main.ks"].clone()
+                };
+                assert_eq!(
+                    String::from_utf8(written).unwrap(),
+                    expected,
+                    "{kind} {parser:?} {kag:?} {config:?}"
+                );
+            }
+        }
+    }
+
+    /// The next Direct injection finds the `&nbsp;` values it wrote, and a
+    /// translation that only differs by them is already in place.
+    #[test]
+    fn direct_revision_retargets_values_written_with_nbsp() {
+        use locust_core::backup::RevisionOriginal;
+        let text =
+            "[chara_new name=mj jname=\"メアリー\"]\n#メアリー\n[glink text=\"はい\" target=*a]\n";
+        let first = "[chara_new name=mj jname=\"Mary&nbsp;Jane\"]\n#Mary&nbsp;Jane\n[glink text=\"Yes&nbsp;sir\" target=*a]\n";
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.ks");
+        let current = dir.path().join("scene.ks");
+        fs::write(&original, text).unwrap();
+        fs::write(&current, first).unwrap();
+        let mut entries =
+            entries_from_ks_bytes(text.as_bytes(), "scene.ks", current.clone()).unwrap();
+        for (entry, translation) in entries.iter_mut().zip(["Mary Jane", "Mary Ann", "Yes sir"]) {
+            entry.translation = Some(translation.into());
+        }
+        let originals = HashMap::from([(
+            current.clone(),
+            RevisionOriginal::capture(&original).unwrap(),
+        )]);
+        TyranoPlugin::new()
+            .prepare_revision_entries(&mut entries, &originals)
+            .unwrap();
+        let mut report = empty_injection_report();
+        let (out, written, _) = apply_ks_translations_with_report(
+            first.as_bytes(),
+            "scene.ks",
+            &entries.iter().collect::<Vec<_>>(),
+            true,
+            &mut report,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (written, report.skip_reasons.get("unchanged")),
+            (1, Some(&2))
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            first.replace("#Mary&nbsp;Jane", "#Mary&nbsp;Ann")
         );
     }
 
