@@ -719,6 +719,38 @@ fn looks_player_visible(s: &str) -> bool {
     t.chars().any(|c| c.is_alphabetic())
 }
 
+/// Lowercased, trimmed location names: the menu looks its location up with
+/// `qspGetLocNameIndex`, which trims it and ignores case (`locations.c:233`).
+fn location_names(game: &QspGame) -> HashSet<String> {
+    game.locations
+        .iter()
+        .map(|location| location.name.trim().to_lowercase())
+        .collect()
+}
+
+/// Where the text of a menu item ends: the `:` before its location. A menu
+/// item is `text:location` or `text:location:image`, split on its last two
+/// colons (`menu.c:93-148`); it is one when that location is a location of
+/// the game. Array keys never name a menu target.
+fn menu_item_cut(literal: &str, locations: &HashSet<String>) -> Option<usize> {
+    let last = literal.rfind(':')?;
+    let (cut, location) = match literal[..last].rfind(':') {
+        Some(previous) => (previous, &literal[previous + 1..last]),
+        None => (last, &literal[last + 1..]),
+    };
+    let location = location.trim().to_lowercase();
+    (!location.is_empty() && locations.contains(&location)).then_some(cut)
+}
+
+/// The part of an offered literal the player reads: a menu item offers only
+/// its text, and none when the text is not visible (`'-:вещь_отмена'`).
+fn offered_text(literal: String, locations: &HashSet<String>) -> Option<String> {
+    match menu_item_cut(&literal, locations) {
+        Some(cut) => looks_player_visible(&literal[..cut]).then(|| literal[..cut].to_owned()),
+        None => Some(literal),
+    }
+}
+
 /// Context shared by every copy of an object name, so a translation run
 /// gives them one translation and the consistency check compares them.
 const OBJECT_CONTEXT: &str = "Object name: OBJ, DELOBJ and $SELOBJ look it up by the name ADDOBJ \
@@ -748,6 +780,7 @@ fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<Stri
     let mut entries = Vec::new();
     let locations = reference_names(game);
     let objects = object_names(game, &locations);
+    let menu_locations = location_names(game);
     // A literal equal to an object name (`$selobj = 'Ключ'`, `*pl 'Ключ'`)
     // shares the object context, so all copies translate alike.
     let code_context = |literal: &str, fallback: String| {
@@ -769,7 +802,9 @@ fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<Stri
             .into_iter()
             .enumerate()
         {
-            let Some(lit) = lit else { continue };
+            let Some(lit) = lit.and_then(|lit| offered_text(lit, &menu_locations)) else {
+                continue;
+            };
             let id = format!("{filename}#loc{li}#code#str{qi}");
             let mut e = StringEntry::new(id, &lit, file_path.to_path_buf());
             e.tags = vec!["code_string".into()];
@@ -789,7 +824,9 @@ fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<Stri
                 .into_iter()
                 .enumerate()
             {
-                let Some(lit) = lit else { continue };
+                let Some(lit) = lit.and_then(|lit| offered_text(lit, &menu_locations)) else {
+                    continue;
+                };
                 let id = format!("{filename}#loc{li}#act{ai}#code#str{qi}");
                 let mut e = StringEntry::new(id, &lit, file_path.to_path_buf());
                 e.tags = vec!["code_string".into()];
@@ -804,8 +841,17 @@ fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<Stri
     entries
 }
 
+/// A translated literal: a menu item keeps its location and image.
+fn with_menu_suffix(translation: &str, literal: &str, locations: &HashSet<String>) -> String {
+    match menu_item_cut(literal, locations) {
+        Some(cut) => format!("{translation}{}", &literal[cut..]),
+        None => translation.to_owned(),
+    }
+}
+
 fn apply_translations(game: &mut QspGame, entries: &[&StringEntry]) {
     let locations = reference_names(game);
+    let menu_locations = location_names(game);
     let mut by_suffix: HashMap<String, &str> = HashMap::new();
     for e in entries {
         if let Some(t) = e.translation.as_deref() {
@@ -826,7 +872,7 @@ fn apply_translations(game: &mut QspGame, entries: &[&StringEntry]) {
             let Some(lit) = lit else { continue };
             let key = format!("loc{li}#code#str{qi}");
             if let Some(t) = by_suffix.get(&key) {
-                *lit = (*t).to_string();
+                *lit = with_menu_suffix(t, lit, &menu_locations);
                 changed = true;
             }
         }
@@ -845,7 +891,7 @@ fn apply_translations(game: &mut QspGame, entries: &[&StringEntry]) {
                 let Some(lit) = lit else { continue };
                 let key = format!("loc{li}#act{ai}#code#str{qi}");
                 if let Some(t) = by_suffix.get(&key) {
-                    *lit = (*t).to_string();
+                    *lit = with_menu_suffix(t, lit, &menu_locations);
                     act_changed = true;
                 }
             }
@@ -863,17 +909,28 @@ fn validated_translations<'a>(
     report: &mut InjectionReport,
 ) -> Vec<&'a StringEntry> {
     let locations = reference_names(game);
+    let menu_locations = location_names(game);
     let mut seen = std::collections::HashSet::new();
     let mut accepted = Vec::new();
     for entry in entries.iter().rev() {
         let reason = if entry.translation.is_none() {
             "untranslated"
         } else if let Some((_, suffix)) = entry.id.split_once("#loc") {
-            match qsp_locator_target(game, suffix, &locations) {
+            match qsp_locator_target(game, suffix, &locations, &menu_locations) {
                 Err(reason) => reason,
-                Ok(source) if source != entry.source => "source_changed",
+                Ok((source, _)) if source != entry.source => "source_changed",
                 Ok(_) if !seen.insert(suffix) => "duplicate",
                 Ok(_) if entry.translation.as_ref() == Some(&entry.source) => "unchanged",
+                // In `text:location` a colon would move the split; in
+                // `text:location:image` the text may hold one, but not a
+                // menu item of its own (an old whole-literal translation).
+                Ok((_, Some(two_part)))
+                    if entry.translation.as_deref().is_some_and(|t| {
+                        two_part && t.contains(':') || menu_item_cut(t, &menu_locations).is_some()
+                    }) =>
+                {
+                    "menu_delimiter"
+                }
                 Ok(_) => {
                     accepted.push(*entry);
                     continue;
@@ -887,11 +944,14 @@ fn validated_translations<'a>(
     accepted
 }
 
+/// The offered text a row id points at, and for a menu item whether it has
+/// the `text:location` form (`Some(true)`) or `text:location:image`.
 fn qsp_locator_target(
     game: &QspGame,
     suffix: &str,
     locations: &HashSet<String>,
-) -> std::result::Result<String, &'static str> {
+    menu_locations: &HashSet<String>,
+) -> std::result::Result<(String, Option<bool>), &'static str> {
     fn index(value: &str) -> std::result::Result<usize, &'static str> {
         let index: usize = value.parse().map_err(|_| "invalid_locator")?;
         if index.to_string() != value {
@@ -907,7 +967,7 @@ fn qsp_locator_target(
     let code = match parts[1..] {
         ["desc"] => {
             return looks_player_visible(&location.description)
-                .then(|| location.description.clone())
+                .then(|| (location.description.clone(), None))
                 .ok_or("target_missing")
         }
         ["code", literal] => Some((&location.code, literal)),
@@ -919,7 +979,7 @@ fn qsp_locator_target(
             if parts.len() == 3 {
                 return (looks_player_visible(&action.name)
                     && !locations.contains(&action.name.to_lowercase()))
-                .then(|| action.name.clone())
+                .then(|| (action.name.clone(), None))
                 .ok_or("target_missing");
             }
             Some((&action.code, parts[3]))
@@ -928,10 +988,14 @@ fn qsp_locator_target(
     };
     let (code, literal) = code.ok_or("invalid_locator")?;
     let literal = index(literal.strip_prefix("str").ok_or("invalid_locator")?)?;
-    extract_quoted_literals(code, locations)
+    let literal = extract_quoted_literals(code, locations)
         .get(literal)
         .cloned()
         .flatten()
+        .ok_or("target_missing")?;
+    let menu = menu_item_cut(&literal, menu_locations).map(|cut| !literal[cut + 1..].contains(':'));
+    offered_text(literal, menu_locations)
+        .map(|text| (text, menu))
         .ok_or("target_missing")
 }
 
@@ -1854,6 +1918,101 @@ mod tests {
                     "location:Bedroom action code".to_owned()
                 ),
             ]
+        );
+    }
+
+    /// A menu item is `text:location` or `text:location:image`: `menu.c`
+    /// splits it on its last two colons and trims the location. Only the text
+    /// is offered, the location and image stay as written, and the text of a
+    /// `text:location` item may not gain a colon, which would move the split.
+    #[test]
+    fn qsp_menu_items_offer_only_their_text() {
+        let dir = tempdir();
+        let code = concat!(
+            "$меню[0] = 'Осмотреть:Bedroom'\r\n",
+            "$меню[1] = 'Взять с собой:bedroom:gfx/take.png'\r\n",
+            "$меню[2] = '-:Bedroom'\r\n",
+            "$меню[3] = 'Уйти:Bedroom'\r\n",
+            "$меню[4] = 'Спать:Bedroom'\r\n",
+            "*pl 'Время: полдень' & menu '$меню'\r\n",
+            "$меню[5] = 'Сказать: привет:Bedroom:img.png'\r\n",
+            "$одежда['платье'] = 1 & *pl 'Одежда: платье'",
+        );
+        let action_code = concat!(
+            "$меню[6] = 'Лечь : Bedroom '\r\n",
+            "$меню[7] = 'Бросить вещь:Bedroom:img.png'",
+        );
+        let path = create_qsp_reference_fixture(dir.path(), code, action_code);
+        let entries = QspPlugin::new().extract(&path).unwrap();
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.source.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("game.qsp#loc0#code#str0", "Осмотреть"),
+                ("game.qsp#loc0#code#str1", "Взять с собой"),
+                ("game.qsp#loc0#code#str3", "Уйти"),
+                ("game.qsp#loc0#code#str4", "Спать"),
+                ("game.qsp#loc0#code#str5", "Время: полдень"),
+                ("game.qsp#loc0#code#str7", "Сказать: привет"),
+                ("game.qsp#loc0#code#str9", "Одежда: платье"),
+                ("game.qsp#loc0#act0#code#str0", "Лечь "),
+                ("game.qsp#loc0#act0#code#str1", "Бросить вещь"),
+            ]
+        );
+
+        let mut entries = Vec::new();
+        for (suffix, source, translation) in [
+            ("code#str0", "Осмотреть", "Inspect"),
+            ("code#str1", "Взять с собой", "Take along"),
+            ("code#str2", "-:Bedroom", "-:Room"),
+            ("code#str3", "Уйти", "Leave: now"),
+            ("code#str4", "Спать:Bedroom", "Sleep:Bedroom"),
+            ("code#str5", "Время: полдень", "Time: noon"),
+            ("code#str7", "Сказать: привет", "Say: hello"),
+            ("code#str9", "Одежда: платье", "Clothes: dress"),
+            ("act0#code#str0", "Лечь ", "Lie down"),
+            // An old whole-literal translation, marked reviewed by hand.
+            (
+                "act0#code#str1",
+                "Бросить вещь",
+                "Drop item:Bedroom:img.png",
+            ),
+        ] {
+            let mut entry =
+                StringEntry::new(format!("game.qsp#loc0#{suffix}"), source, path.clone());
+            entry.translation = Some(translation.into());
+            entries.push(entry);
+        }
+        let report = QspPlugin::new().inject(&path, &entries).unwrap();
+        assert_eq!((report.files_modified, report.strings_written), (1, 6));
+        let skipped = |reason: &str| report.skip_reasons.get(reason).copied();
+        assert_eq!(
+            (
+                skipped("menu_delimiter"),
+                skipped("target_missing"),
+                skipped("source_changed")
+            ),
+            (Some(2), Some(1), Some(1))
+        );
+        let mut expected = fixture_records();
+        expected[4] = encode_field("Bedroom");
+        expected[5] = encode_field("");
+        expected[6] = encode_field(
+            &code
+                .replace("'Осмотреть:", "'Inspect:")
+                .replace("'Взять с собой:", "'Take along:")
+                .replace("Время: полдень", "Time: noon")
+                .replace("'Сказать: привет:", "'Say: hello:")
+                .replace("Одежда: платье", "Clothes: dress"),
+        );
+        expected[9] = encode_field("");
+        expected[10] = encode_field(&action_code.replace("'Лечь :", "'Lie down:"));
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            write_u16le_units(&join_records(&expected))
         );
     }
 
