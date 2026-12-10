@@ -4020,6 +4020,61 @@ mod tests {
         }
     }
 
+    /// A heuristic row's id is `{file}#offset_{i}#{N}`. N counts the rows
+    /// extracted before the byte scan reaches it: every structural row of the
+    /// file (the input module's axis rows included, see above), wherever it
+    /// sits, plus earlier heuristic rows and reserved performance slots; not
+    /// CharacterNames rows. Saved translations are keyed by that id, so adding
+    /// or dropping structural rows renumbers them: pin it at plugin level, with
+    /// the file and the scanned string in both byte orders.
+    #[test]
+    fn heuristic_row_ids_count_the_structural_rows_before_them() {
+        let axes = ["Horizontal", "Vertical", "Submit", "Cancel"];
+        let dialogue = "Additional visible dialogue!";
+        for be in [false, true] {
+            let mut bytes = identified_mono_fixture_endian(
+                (
+                    "StandaloneInputModule",
+                    "UnityEngine.EventSystems",
+                    "UnityEngine.UI",
+                ),
+                "",
+                &axes,
+                0,
+                be,
+            );
+            let offset = bytes.len();
+            ui05_word(&mut bytes, dialogue.len() as u32, be);
+            bytes.extend_from_slice(dialogue.as_bytes());
+            bytes.resize((bytes.len() + 3) & !3, 0);
+            let file_size = bytes.len() as u32;
+            bytes[4..8].copy_from_slice(&file_size.to_be_bytes());
+            // The structural reader, not the byte-scan fallback, reads it.
+            assert!(SerializedFile::parse(bytes.clone(), "level0").is_ok());
+            let rows = crate::unity::UnityPlugin::extract_strings_from_assets(
+                &bytes,
+                "level0",
+                std::path::Path::new("level0"),
+            );
+            // Two MonoBehaviours with four axis rows each come before it.
+            let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+            let structural: Vec<String> = [10, 11]
+                .iter()
+                .flat_map(|path_id| {
+                    (1..=axes.len()).map(move |i| format!("monobehaviour/{path_id}/{i}"))
+                })
+                .collect();
+            assert_eq!(ids[..ids.len() - 1], structural, "be={be}");
+            let last = rows.last().unwrap();
+            assert_eq!(last.source, dialogue);
+            assert_eq!(
+                last.id,
+                format!("level0#offset_{offset}#{}", 2 * axes.len()),
+                "be={be}"
+            );
+        }
+    }
+
     /// Flags, clip names and asset keys joined by underscores (`has_shelf_key`,
     /// `sound_bj`; 165 rows in CCTV) are looked up by name: a changed key
     /// breaks progression, audio or video. Injection refuses to change one in
