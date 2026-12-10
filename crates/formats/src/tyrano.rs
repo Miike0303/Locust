@@ -20,7 +20,10 @@
 //!   value locators; text around those tags has independent span locators.
 //! - `#name` bare ASCII identifiers are **not** emitted; non-identifier display names
 //!   (e.g. `#表示名`) are emitted with tag `"speaker"` (name segment only; face after
-//!   `:` is preserved on inject).
+//!   `:` is preserved on inject). A speaker whose name is a literal
+//!   `[chara_new name=…]` id anywhere in the game (TyranoBuilder writes
+//!   `name` == `jname`) is marked `tyrano_character_id` and keeps the id on
+//!   injection: the engine shows the character's translated `jname` for it.
 //! - Encoding: UTF-8 only; preserve BOM if the source file had one.
 //!
 //! Out of scope: `Config.tjs` string tables, dynamic parameter expressions,
@@ -532,6 +535,13 @@ fn display_attribute(
         "chara_new" => "jname",
         _ => return None,
     };
+    let (range, quote) = tag_attribute(line, tag, key)?;
+    Some((range, quote, key))
+}
+
+/// The literal value of `key` in `tag`: `None` when it is missing, given
+/// twice, dynamic (`&…`, `%…`) or malformed.
+fn tag_attribute(line: &str, tag: &KsTag<'_>, key: &str) -> Option<(Range<usize>, Option<char>)> {
     let bytes = line.as_bytes();
     let mut pos = tag.body.start;
     while pos < tag.body.end && bytes[pos] == b' ' {
@@ -589,7 +599,7 @@ fn display_attribute(
             if !literal_attribute(value) {
                 return None;
             }
-            found = Some((range, quote, key));
+            found = Some((range, quote));
         }
         if quote.is_some() {
             pos += 1;
@@ -722,6 +732,49 @@ fn scenario_slots_keeping_speakers(
         offset += physical.len();
     }
     slots
+}
+
+/// Metadata on a speaker row whose name is a `[chara_new name=…]` id: the
+/// line keeps that id on injection (see [`apply_ks_translations_with_report`]).
+const CHARACTER_ID_METADATA: &str = "tyrano_character_id";
+
+/// Shown with such a row in the editor.
+const CHARACTER_ID_CONTEXT: &str = "Character id: once the character is defined, the game \
+    shows its [chara_new] jname for this speaker, so injection normally keeps the id. \
+    Translate the jname.";
+
+/// The literal `[chara_new name=…]` ids a scenario defines.
+fn character_ids(bytes: &[u8], rel: &str) -> Vec<String> {
+    let Ok(decoded) = decode_ks_utf8(bytes, rel) else {
+        return Vec::new();
+    };
+    let mut state = ScanState::default();
+    let mut ids = Vec::new();
+    for physical in decoded.text.split('\n') {
+        let line = physical.strip_suffix('\r').unwrap_or(physical);
+        for tag in scan_line(line, &mut state).tags {
+            if tag.name == "chara_new" {
+                if let Some((range, _)) = tag_attribute(line, &tag, "name") {
+                    ids.push(line[range].to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// A `#name` speaker that is a character id resolves through it, and the
+/// engine shows that character's `jname` rather than the line's text
+/// (`kag.tag_ext.js` chara_ptext: `jcharas[name]`, then `charas[name]`, then
+/// `updatePText(cpm.jname)`). TyranoBuilder writes `name` == `jname`.
+fn mark_character_id_speakers(entries: &mut [StringEntry], ids: &HashSet<String>) {
+    for entry in entries {
+        if entry.tags.iter().any(|tag| tag == "speaker") && ids.contains(&entry.source) {
+            let id = serde_json::json!(entry.source);
+            entry.metadata.insert(CHARACTER_ID_METADATA.into(), id);
+            entry.context = Some(CHARACTER_ID_CONTEXT.into());
+        }
+    }
 }
 
 fn entries_from_ks_bytes(bytes: &[u8], rel: &str, file_path: PathBuf) -> Result<Vec<StringEntry>> {
@@ -1131,6 +1184,18 @@ fn apply_ks_translations_with_report(
         } else {
             translation
         };
+        // A speaker named by a character id keeps the id: the engine shows
+        // the character's `jname` for it. One overwritten earlier gets it back.
+        // An engine that deletes spaces in parameters registered a spaced id
+        // without them, so that id never resolves: its translation is written.
+        let translation = match entry.metadata.get(CHARACTER_ID_METADATA) {
+            Some(serde_json::Value::String(id))
+                if slot.kind == SlotKind::Speaker && !(strip_spaces && id.contains(' ')) =>
+            {
+                id.as_str()
+            }
+            _ => translation,
+        };
         let reason = if counts[locator] != 1 {
             Some("duplicate")
         } else if !slot_matches(entry, slot, &decoded.text) {
@@ -1283,6 +1348,7 @@ impl FormatPlugin for TyranoPlugin {
         }
 
         let mut all = Vec::new();
+        let mut character_id_set = HashSet::new();
 
         for fpath in &ks_files {
             let bytes = std::fs::read(fpath)?;
@@ -1292,6 +1358,7 @@ impl FormatPlugin for TyranoPlugin {
                 .to_string_lossy()
                 .replace('\\', "/");
             all.extend(entries_from_ks_bytes(&bytes, &rel, fpath.clone())?);
+            character_id_set.extend(character_ids(&bytes, &rel));
         }
 
         let mut asar_errors = 0usize;
@@ -1340,6 +1407,7 @@ impl FormatPlugin for TyranoPlugin {
                 };
                 let rel = format!("{asar_rel}/{}", entry.path.replace('\\', "/"));
                 let virtual_path = PathBuf::from(&rel);
+                character_id_set.extend(character_ids(&payload, &rel));
                 match entries_from_ks_bytes(&payload, &rel, virtual_path) {
                     Ok(entries) => all.extend(entries),
                     Err(e) => {
@@ -1398,6 +1466,7 @@ impl FormatPlugin for TyranoPlugin {
                 };
                 let rel = format!("{nw_rel}/{}", entry.path.replace('\\', "/"));
                 let virtual_path = PathBuf::from(&rel);
+                character_id_set.extend(character_ids(&payload, &rel));
                 match entries_from_ks_bytes(&payload, &rel, virtual_path) {
                     Ok(entries) => all.extend(entries),
                     Err(e) => {
@@ -1452,6 +1521,7 @@ impl FormatPlugin for TyranoPlugin {
             }
         }
 
+        mark_character_id_speakers(&mut all, &character_id_set);
         let mut warnings_from_rows = locust_core::project::extraction_warnings(&all);
         warnings_from_rows.append(&mut warnings);
         Ok(Extraction {
@@ -3231,6 +3301,207 @@ mod tests {
             String::from_utf8(out).unwrap(),
             first.replace("#Mary&nbsp;Jane", "#Mary&nbsp;Ann")
         );
+    }
+
+    /// TyranoBuilder writes `[chara_new name="アキラ" jname="アキラ"]` and
+    /// `#アキラ` speakers. A speaker named by a character id resolves through
+    /// it and the engine shows the character's (translated) `jname`, so the
+    /// line keeps the id. Writing the translation instead breaks the lookup
+    /// whenever it differs from the final `jname`: focus, voice and faces are
+    /// lost, and `#アキラ:smile` stalls the scenario.
+    #[test]
+    fn speakers_named_by_a_character_id_keep_the_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        let scenario = game.join("data/scenario");
+        fs::create_dir_all(scenario.join("system")).unwrap();
+        let define = scenario.join("system/chara_define.ks");
+        fs::write(
+            &define,
+            "[chara_new  name=\"アキラ\"  jname=\"アキラ\"  storage=\"chara/1/akira1.png\"  ]\n",
+        )
+        .unwrap();
+        let scene = scenario.join("scene1.ks");
+        fs::write(
+            &scene,
+            "#アキラ:smile\nこんにちは。[p]\n#店員\nいらっしゃい。[p]\n",
+        )
+        .unwrap();
+        let plugin = TyranoPlugin::new();
+        let mut entries = plugin.extract(game).unwrap();
+        let mut speakers: Vec<_> = entries
+            .iter()
+            .filter(|e| e.tags.iter().any(|t| t == "speaker"))
+            .map(|e| {
+                (
+                    e.source.clone(),
+                    e.metadata.get("tyrano_character_id").cloned(),
+                )
+            })
+            .collect();
+        speakers.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(entries
+            .iter()
+            .any(|e| e.context.as_deref() == Some(CHARACTER_ID_CONTEXT)));
+        assert_eq!(
+            speakers,
+            [
+                ("アキラ".to_string(), Some(serde_json::json!("アキラ"))),
+                ("店員".to_string(), None)
+            ]
+        );
+        let translations = HashMap::from([
+            ("アキラ", "Akira-kun"),
+            ("こんにちは。[p]", "Hello.[p]"),
+            ("店員", "Clerk"),
+            ("いらっしゃい。[p]", "Welcome.[p]"),
+        ]);
+        for entry in &mut entries {
+            entry.translation = Some(translations[entry.source.as_str()].into());
+        }
+        // The jname row says "Akira": the speaker row's own translation differs.
+        entries
+            .iter_mut()
+            .find(|e| e.id.contains(":attr:"))
+            .unwrap()
+            .translation = Some("Akira".into());
+        let report = plugin.inject(game, &entries).unwrap();
+        assert_eq!(
+            fs::read_to_string(&scene).unwrap(),
+            "#アキラ:smile\nHello.[p]\n#Clerk\nWelcome.[p]\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&define).unwrap(),
+            "[chara_new  name=\"アキラ\"  jname=\"Akira\"  storage=\"chara/1/akira1.png\"  ]\n"
+        );
+        assert_eq!(
+            (report.strings_written, report.skip_reasons.get("unchanged")),
+            (4, Some(&1))
+        );
+    }
+
+    /// Archives mark and keep the id the same way, whichever loop reads them.
+    #[test]
+    fn character_id_speakers_keep_the_id_in_archives() {
+        let scenario =
+            "[chara_new name=\"アキラ\" jname=\"アキラ\"]\n#アキラ:smile\nこんにちは。[p]\n";
+        for kind in ["asar", "nw", "exe"] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = c122_path(dir.path(), kind);
+            fs::create_dir_all(archive.parent().unwrap()).unwrap();
+            fs::write(&archive, c122_archive_with(kind, scenario, C122_NEW_PARSER)).unwrap();
+            let plugin = TyranoPlugin::new();
+            let mut entries = plugin.extract(dir.path()).unwrap();
+            for entry in &mut entries {
+                let marked = entry.metadata.contains_key(CHARACTER_ID_METADATA);
+                assert_eq!(marked, entry.tags.iter().any(|t| t == "speaker"), "{kind}");
+                entry.translation = Some(
+                    match entry.source.as_str() {
+                        "アキラ" if marked => "Akira-kun",
+                        "アキラ" => "Akira",
+                        _ => "Hello.[p]",
+                    }
+                    .into(),
+                );
+            }
+            assert_eq!(entries.len(), 3, "{kind}");
+            let report = plugin.inject(dir.path(), &entries).unwrap();
+            assert_eq!(report.strings_written, 2, "{kind}");
+            assert_eq!(
+                String::from_utf8(
+                    c122_members(&archive, kind)
+                        .remove("data/scenario/main.ks")
+                        .unwrap()
+                )
+                .unwrap(),
+                "[chara_new name=\"アキラ\" jname=\"Akira\"]\n#アキラ:smile\nHello.[p]\n",
+                "{kind}"
+            );
+        }
+    }
+
+    /// An engine that deletes spaces inside parameters registered
+    /// `name="Mary Jane"` as `MaryJane`: `#Mary Jane` never resolves there,
+    /// so it is written as translated. Other engines keep the id.
+    #[test]
+    fn spaced_character_ids_keep_the_id_only_where_the_engine_keeps_spaces() {
+        let text = "[chara_new name=\"Mary Jane\" jname=\"Mary Jane\"]\n#Mary Jane\nHi.[p]\n";
+        let mut entries =
+            entries_from_ks_bytes(text.as_bytes(), "scene.ks", "scene.ks".into()).unwrap();
+        mark_character_id_speakers(
+            &mut entries,
+            &character_ids(text.as_bytes(), "scene.ks")
+                .into_iter()
+                .collect(),
+        );
+        for entry in &mut entries {
+            entry.translation = Some(
+                if entry.source == "Hi.[p]" {
+                    "Hola.[p]"
+                } else {
+                    "Mary"
+                }
+                .into(),
+            );
+        }
+        let rows: Vec<_> = entries.iter().collect();
+        for (strip, speaker) in [(false, "Mary Jane"), (true, "Mary")] {
+            let mut report = empty_injection_report();
+            let (out, _, _) = apply_ks_translations_with_report(
+                text.as_bytes(),
+                "scene.ks",
+                &rows,
+                strip,
+                &mut report,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("[chara_new name=\"Mary Jane\" jname=\"Mary\"]\n#{speaker}\nHola.[p]\n")
+            );
+        }
+    }
+
+    /// An earlier injection may have written a translation over the id. The
+    /// next Direct injection puts the id back.
+    #[test]
+    fn direct_revision_restores_a_character_id_speaker() {
+        use locust_core::backup::RevisionOriginal;
+        let text = "#アキラ:smile\nこんにちは。[p]\n";
+        let earlier = "#Akira:smile\nHello.[p]\n";
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.ks");
+        let current = dir.path().join("scene.ks");
+        fs::write(&original, text).unwrap();
+        fs::write(&current, earlier).unwrap();
+        let mut entries =
+            entries_from_ks_bytes(text.as_bytes(), "scene.ks", current.clone()).unwrap();
+        // Only the speaker slot reads the marker.
+        for entry in &mut entries {
+            entry
+                .metadata
+                .insert("tyrano_character_id".into(), serde_json::json!("アキラ"));
+        }
+        for (entry, translation) in entries.iter_mut().zip(["Akira", "Hi.[p]"]) {
+            entry.translation = Some(translation.into());
+        }
+        let originals = HashMap::from([(
+            current.clone(),
+            RevisionOriginal::capture(&original).unwrap(),
+        )]);
+        TyranoPlugin::new()
+            .prepare_revision_entries(&mut entries, &originals)
+            .unwrap();
+        let (out, written, skipped) = apply_ks_translations(
+            earlier.as_bytes(),
+            "scene.ks",
+            &entries.iter().collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((written, skipped), (2, 0));
+        assert_eq!(String::from_utf8(out).unwrap(), "#アキラ:smile\nHi.[p]\n");
     }
 
     #[test]
