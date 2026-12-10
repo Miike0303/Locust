@@ -533,14 +533,42 @@ fn looks_like_variable_name(literal: &str) -> bool {
 /// statements and functions that take a location, label or variable name,
 /// variable names and file names.
 fn extract_quoted_literals(code: &str, locations: &HashSet<String>) -> Vec<Option<String>> {
+    scan_literals(code, locations)
+        .into_iter()
+        .map(|(literal, _)| literal)
+        .collect()
+}
+
+/// What the engine reads in a first argument.
+#[derive(Clone, Copy, PartialEq)]
+enum Argument {
+    /// A location, label or variable name: always protected.
+    Name,
+    /// Code (`DYNAMIC`, `DYNEVAL`): only a simple identifier is protected.
+    Identifier,
+    /// An object name (`objects.c`): offered, but it must match `ADDOBJ`.
+    Object,
+}
+
+/// An object name written without parentheses (`obj 'Ключ' and …`) ends at a
+/// comparison or `AND`/`OR`; a concatenation (`'Таракан ' + 'шт.'`) goes on.
+fn end_object_arguments(first_arguments: &mut Vec<(usize, Argument)>, depth: usize) {
+    first_arguments.retain(|&(argument_depth, argument)| {
+        argument != Argument::Object || argument_depth < depth
+    });
+}
+
+/// One slot per visible literal (`None` when protected), with whether it
+/// is the object-name argument of an object statement or function.
+fn scan_literals(code: &str, locations: &HashSet<String>) -> Vec<(Option<String>, bool)> {
     let mut out = Vec::new();
     let chars: Vec<char> = code.chars().collect();
     let mut i = 0;
     let mut statement_start = true;
     let mut depth = 0usize;
-    // (parenthesis depth of first argument, protect only simple identifiers).
-    // An outer first argument remains protected across nested calls/commas.
-    let mut first_arguments: Vec<(usize, bool)> = Vec::new();
+    // (parenthesis depth of first argument, what it is). An outer first
+    // argument keeps its role across nested calls and commas.
+    let mut first_arguments: Vec<(usize, Argument)> = Vec::new();
     while i < chars.len() {
         let ch = chars[i];
         if ch == '"' || ch == '\'' {
@@ -551,10 +579,13 @@ fn extract_quoted_literals(code: &str, locations: &HashSet<String>) -> Vec<Optio
                 let protected = locations.contains(&buf.to_lowercase())
                     || looks_like_file_name(&buf)
                     || looks_like_variable_name(&buf)
-                    || first_arguments
-                        .iter()
-                        .any(|&(_, identifiers_only)| !identifiers_only || identifier);
-                out.push((!protected).then_some(buf));
+                    || first_arguments.iter().any(|&(_, argument)| {
+                        argument == Argument::Name || argument == Argument::Identifier && identifier
+                    });
+                let object = first_arguments
+                    .iter()
+                    .any(|&(_, argument)| argument == Argument::Object);
+                out.push(((!protected).then_some(buf), object));
             }
             statement_start = false;
         } else if ch.is_alphanumeric() || ch == '_' || ch == '$' {
@@ -570,6 +601,9 @@ fn extract_quoted_literals(code: &str, locations: &HashSet<String>) -> Vec<Optio
                 first_arguments.clear();
                 statement_start = true;
                 continue;
+            }
+            if matches!(token.as_str(), "and" | "or") {
+                end_object_arguments(&mut first_arguments, depth);
             }
             let next = chars[i..]
                 .iter()
@@ -614,12 +648,24 @@ fn extract_quoted_literals(code: &str, locations: &HashSet<String>) -> Vec<Optio
                     | "arrpos"
                     | "arrcomp"
             ) && matches!(next, Some('(' | '\'' | '"'));
-            if command || function {
+            // Objects (`statements.c:160-163`, `mathops.c:247-250`). `obj` is
+            // also the second word of `ADD OBJ`, `DEL OBJ` and `MOD OBJ`.
+            let object = (statement_start
+                && matches!(token.as_str(), "addobj" | "delobj" | "modobj" | "resetobj"))
+                || matches!(token.as_str(), "obj" | "countobj")
+                    && matches!(next, Some('(' | '\'' | '"'));
+            if command || function || object {
                 let argument_depth = depth + usize::from(next == Some(&'('));
                 // DYNAMIC/DYNEVAL take code, not a location name. Only treat
                 // their simple symbolic literals as identifiers here.
-                let identifiers_only = matches!(token.as_str(), "dynamic" | "dyneval" | "$dyneval");
-                first_arguments.push((argument_depth, identifiers_only));
+                let argument = if object {
+                    Argument::Object
+                } else if matches!(token.as_str(), "dynamic" | "dyneval" | "$dyneval") {
+                    Argument::Identifier
+                } else {
+                    Argument::Name
+                };
+                first_arguments.push((argument_depth, argument));
             }
             statement_start = false;
         } else {
@@ -631,6 +677,10 @@ fn extract_quoted_literals(code: &str, locations: &HashSet<String>) -> Vec<Optio
                 }
                 // An inline code block starts statements (`{jump 'x'}`).
                 '{' => statement_start = true,
+                '=' | '<' | '>' | '!' => {
+                    end_object_arguments(&mut first_arguments, depth);
+                    statement_start = false;
+                }
                 '(' => {
                     depth += 1;
                     statement_start = false;
@@ -669,9 +719,44 @@ fn looks_player_visible(s: &str) -> bool {
     t.chars().any(|c| c.is_alphabetic())
 }
 
+/// Context shared by every copy of an object name, so a translation run
+/// gives them one translation and the consistency check compares them.
+const OBJECT_CONTEXT: &str = "Object name: OBJ, DELOBJ and $SELOBJ look it up by the name ADDOBJ \
+    gave (ignoring case), so every copy needs the same translation.";
+
+/// Lowercased object names: the offered first arguments of the object
+/// statements and functions anywhere in this file. Like `reference_names`,
+/// the set is per file: a copy in another module that never calls an object
+/// statement keeps its location context.
+fn object_names(game: &QspGame, references: &HashSet<String>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let codes = game
+        .locations
+        .iter()
+        .flat_map(|loc| std::iter::once(&loc.code).chain(loc.actions.iter().map(|a| &a.code)));
+    for code in codes {
+        for (literal, object) in scan_literals(code, references) {
+            if let (Some(literal), true) = (literal, object) {
+                names.insert(literal.to_lowercase());
+            }
+        }
+    }
+    names
+}
+
 fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<StringEntry> {
     let mut entries = Vec::new();
     let locations = reference_names(game);
+    let objects = object_names(game, &locations);
+    // A literal equal to an object name (`$selobj = 'Ключ'`, `*pl 'Ключ'`)
+    // shares the object context, so all copies translate alike.
+    let code_context = |literal: &str, fallback: String| {
+        if objects.contains(&literal.to_lowercase()) {
+            OBJECT_CONTEXT.to_owned()
+        } else {
+            fallback
+        }
+    };
     for (li, loc) in game.locations.iter().enumerate() {
         if looks_player_visible(&loc.description) {
             let id = format!("{filename}#loc{li}#desc");
@@ -688,7 +773,7 @@ fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<Stri
             let id = format!("{filename}#loc{li}#code#str{qi}");
             let mut e = StringEntry::new(id, &lit, file_path.to_path_buf());
             e.tags = vec!["code_string".into()];
-            e.context = Some(format!("location:{} code", loc.name));
+            e.context = Some(code_context(&lit, format!("location:{} code", loc.name)));
             entries.push(e);
         }
         for (ai, act) in loc.actions.iter().enumerate() {
@@ -708,7 +793,10 @@ fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<Stri
                 let id = format!("{filename}#loc{li}#act{ai}#code#str{qi}");
                 let mut e = StringEntry::new(id, &lit, file_path.to_path_buf());
                 e.tags = vec!["code_string".into()];
-                e.context = Some(format!("location:{} action code", loc.name));
+                e.context = Some(code_context(
+                    &lit,
+                    format!("location:{} action code", loc.name),
+                ));
                 entries.push(e);
             }
         }
@@ -1673,6 +1761,100 @@ mod tests {
             (0, Some(&1))
         );
         assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    /// `OBJ`, `DELOBJ` and `$SELOBJ` look an object up by the name `ADDOBJ`
+    /// gave, so every copy of an object name shares one context: a
+    /// translation run gives them one translation, and the consistency check
+    /// compares them.
+    #[test]
+    fn qsp_object_names_share_one_context() {
+        let dir = tempdir();
+        let code = concat!(
+            "addobj 'Ключ' & add obj \"Фонарь\", 'gfx/lamp.png'\r\n",
+            "if obj 'Ключ': *pl 'У вас есть ключ.'\r\n",
+            "n = COUNTOBJ('Фонарь') & modobj 'Фонарь', 'Старый фонарь'",
+        );
+        let action_code = "if $selobj = 'Ключ': delobj 'Ключ' & *pl 'Ключ'";
+        let path = create_qsp_reference_fixture(dir.path(), code, action_code);
+        let entries = QspPlugin::new().extract(&path).unwrap();
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|e| (e.source.as_str(), e.context.as_deref().unwrap_or_default()))
+            .collect();
+        let object = OBJECT_CONTEXT;
+        assert_eq!(
+            rows,
+            [
+                ("Ключ", object),
+                ("Фонарь", object),
+                ("Ключ", object),
+                ("У вас есть ключ.", "location:Bedroom code"),
+                ("Фонарь", object),
+                ("Фонарь", object),
+                ("Старый фонарь", "location:Bedroom code"),
+                ("Ключ", object),
+                ("Ключ", object),
+                ("Ключ", object),
+            ]
+        );
+    }
+
+    /// Each object statement and function names its object on its own, the
+    /// match ignores case, and an unparenthesized `OBJ 'x'` argument ends at a
+    /// comparison or `AND`/`OR`.
+    #[test]
+    fn qsp_each_object_form_names_an_object() {
+        let dir = tempdir();
+        let code = concat!(
+            "addobj 'Альфа'\r\n",
+            "add obj 'Бета'\r\n",
+            "delobj 'Гамма'\r\n",
+            "del obj 'Дельта'\r\n",
+            "modobj 'Эпсилон', 'Описание эпсилона'\r\n",
+            "mod obj 'Дзета', 'Описание дзеты'\r\n",
+            "resetobj 'Эта'\r\n",
+            "if obj 'Тета' and $дверь = 'открыто': *pl 'открыто'\r\n",
+            "if obj('Йота') or obj 'Каппа' <> 'нет': *pl 'Есть.'\r\n",
+            "n = COUNTOBJ('Лямбда') + countobj('Мю')\r\n",
+            "*pl 'альфа'",
+        );
+        let path = create_qsp_reference_fixture(dir.path(), code, "*pl 'Готово.'");
+        let entries = QspPlugin::new().extract(&path).unwrap();
+        let object = |name: &str| (name.to_owned(), OBJECT_CONTEXT.to_owned());
+        let text = |text: &str| (text.to_owned(), "location:Bedroom code".to_owned());
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|e| (e.source.clone(), e.context.clone().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                object("Альфа"),
+                object("Бета"),
+                object("Гамма"),
+                object("Дельта"),
+                object("Эпсилон"),
+                text("Описание эпсилона"),
+                object("Дзета"),
+                text("Описание дзеты"),
+                object("Эта"),
+                object("Тета"),
+                text("открыто"),
+                text("открыто"),
+                object("Йота"),
+                object("Каппа"),
+                text("нет"),
+                text("Есть."),
+                object("Лямбда"),
+                object("Мю"),
+                object("альфа"),
+                (
+                    "Готово.".to_owned(),
+                    "location:Bedroom action code".to_owned()
+                ),
+            ]
+        );
     }
 
     #[test]
