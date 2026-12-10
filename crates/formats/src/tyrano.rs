@@ -26,7 +26,7 @@
 //! Out of scope: `Config.tjs` string tables, dynamic parameter expressions,
 //! JS/HTML translation, and real commercial game fixtures.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -610,7 +610,27 @@ fn scenario_slots(text: &str) -> Vec<KsSlot> {
     scenario_slots_with_state(text, ScanState::default())
 }
 
-fn scenario_slots_with_state(text: &str, mut state: ScanState) -> Vec<KsSlot> {
+fn scenario_slots_with_state(text: &str, state: ScanState) -> Vec<KsSlot> {
+    scenario_slots_keeping_speakers(text, state, &HashSet::new())
+}
+
+/// Line numbers named by speaker-row locators (the part of a row id after
+/// `#`: `12` -> 12).
+fn speaker_line_numbers<'a>(locators: impl Iterator<Item = &'a str>) -> HashSet<usize> {
+    locators
+        .filter_map(|locator| locator.parse().ok())
+        .collect()
+}
+
+/// [`scenario_slots_with_state`], where a `#name` line at one of
+/// `speaker_lines` stays a speaker slot even when its name now reads like a
+/// character id: an earlier injection may have written one (`#あかね` became
+/// `#Akane`), and later injections must still find it.
+fn scenario_slots_keeping_speakers(
+    text: &str,
+    mut state: ScanState,
+    speaker_lines: &HashSet<usize>,
+) -> Vec<KsSlot> {
     let mut slots = Vec::new();
     let mut offset = 0;
     let mut speaker: Option<String> = None;
@@ -628,7 +648,12 @@ fn scenario_slots_with_state(text: &str, mut state: ScanState) -> Vec<KsSlot> {
         let scan = scan_line(line, &mut state);
         let line_no = idx + 1;
         let first_slot = slots.len();
-        if scan.kind == LineKind::Speaker {
+        let kept_speaker = scan.kind == LineKind::Skip
+            && scan_state == ScanState::default()
+            && speaker_lines.contains(&line_no)
+            && line.trim_start().starts_with('#')
+            && speaker_range(line).is_some();
+        if scan.kind == LineKind::Speaker || kept_speaker {
             slots.push(KsSlot {
                 locator: line_no.to_string(),
                 range: speaker_range(line).unwrap(),
@@ -796,7 +821,13 @@ fn prepare_ks_revision<'a>(
     let old = decode_ks_utf8(original, label)?;
     let new = decode_ks_utf8(current, label)?;
     let old_slots = scenario_slots(&old.text);
-    let new_slots = scenario_slots(&new.text);
+    let kept = speaker_line_numbers(
+        old_slots
+            .iter()
+            .filter(|slot| slot.kind == SlotKind::Speaker)
+            .map(|slot| slot.locator.as_str()),
+    );
+    let new_slots = scenario_slots_keeping_speakers(&new.text, ScanState::default(), &kept);
     if old.had_bom != new.had_bom || !revision_aligned(&old.text, &old_slots, &new.text, &new_slots)
     {
         return Ok(());
@@ -933,7 +964,15 @@ fn apply_ks_translations_with_report(
     report: &mut InjectionReport,
 ) -> Result<Option<(Vec<u8>, usize, usize)>> {
     let mut decoded = decode_ks_utf8(bytes, label)?;
-    let slots = scenario_slots(&decoded.text);
+    // Speaker rows find their line again after an earlier injection wrote a
+    // name that reads like a character id.
+    let kept = speaker_line_numbers(
+        file_entries
+            .iter()
+            .filter(|entry| entry.tags.iter().any(|tag| tag == "speaker"))
+            .filter_map(|entry| entry.id.rsplit_once('#').map(|(_, locator)| locator)),
+    );
+    let slots = scenario_slots_keeping_speakers(&decoded.text, ScanState::default(), &kept);
     let by_locator: HashMap<_, _> = slots.iter().map(|s| (s.locator.as_str(), s)).collect();
     let mut counts = HashMap::new();
     for entry in file_entries {
@@ -954,6 +993,13 @@ fn apply_ks_translations_with_report(
         let Some(slot) = by_locator.get(locator) else {
             report.skip("target_missing", 1);
             continue;
+        };
+        // The engine trims a speaker name: write it trimmed, so the line keeps
+        // the original's layout and later Direct injections still align.
+        let translation = if slot.kind == SlotKind::Speaker {
+            translation.trim()
+        } else {
+            translation
         };
         let reason = if counts[locator] != 1 {
             Some("duplicate")
@@ -2541,6 +2587,151 @@ mod tests {
         assert_eq!(
             std::str::from_utf8(&out).unwrap(),
             "[ruby text=\"kan ji 2\"]Kan 2[l]\n[glink text=\"Seguir 2\" target=*yes]\n[glink text='Ahora no' target=*no]\n"
+        );
+    }
+
+    /// A speaker translated to one ASCII word (`#あかね` -> `#Akane`) reads like
+    /// a character id, which extraction does not offer. The next Direct
+    /// injection must still find it, or every row of the scenario is skipped
+    /// (`target_missing` / `source_changed`).
+    #[test]
+    fn direct_revision_keeps_a_speaker_translated_to_one_ascii_word() {
+        use locust_core::backup::RevisionOriginal;
+        let text = "#あかね\nこんにちは。[p]\n#あかね:smile\nまたね。[p]\n";
+        let mut entries = c119_entries(text);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.source.as_str())
+                .collect::<Vec<_>>(),
+            ["あかね", "こんにちは。[p]", "あかね", "またね。[p]"]
+        );
+        for (entry, translation) in
+            entries
+                .iter_mut()
+                .zip(["Akane", "Hello.[p]", "Akane", "See you.[p]"])
+        {
+            entry.translation = Some(translation.into());
+        }
+        let (out, written, skipped) = c119_apply(text, &entries).unwrap();
+        assert_eq!((written, skipped), (4, 0));
+        let first = "#Akane\nHello.[p]\n#Akane:smile\nSee you.[p]\n";
+        assert_eq!(std::str::from_utf8(&out).unwrap(), first);
+
+        // The next Direct injection retargets and rewrites every row.
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.ks");
+        let current = dir.path().join("scene.ks");
+        fs::write(&original, text).unwrap();
+        fs::write(&current, first).unwrap();
+        let originals = HashMap::from([(
+            current.clone(),
+            RevisionOriginal::capture(&original).unwrap(),
+        )]);
+        let revise = |current_text: &str, translations: [&str; 4]| {
+            fs::write(&current, current_text).unwrap();
+            let mut entries =
+                entries_from_ks_bytes(text.as_bytes(), "scene.ks", current.clone()).unwrap();
+            for (entry, translation) in entries.iter_mut().zip(translations) {
+                entry.translation = Some(translation.into());
+            }
+            TyranoPlugin::new()
+                .prepare_revision_entries(&mut entries, &originals)
+                .unwrap();
+            let (out, written, skipped) = apply_ks_translations(
+                current_text.as_bytes(),
+                "scene.ks",
+                &entries.iter().collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .unwrap();
+            (String::from_utf8(out).unwrap(), written, skipped)
+        };
+        let second = "#Akari\nHi.[p]\n#Akari:smile\nBye.[p]\n";
+        assert_eq!(
+            revise(first, ["Akari", "Hi.[p]", "Akari", "Bye.[p]"]),
+            (second.to_string(), 4, 0)
+        );
+        // And again: an unchanged row is skipped, a name with a space is
+        // a speaker extraction offers.
+        assert_eq!(
+            revise(second, ["Akane-san", "Hi.[p]", "Akane san", "Bye![p]"]),
+            (
+                "#Akane-san\nHi.[p]\n#Akane san:smile\nBye![p]\n".to_string(),
+                3,
+                1
+            )
+        );
+    }
+
+    /// The game's own character ids (`#akane`) stay out of reach: only lines
+    /// that were speaker rows are kept, a stale row naming such a line is
+    /// refused, and a padded speaker translation is written trimmed so the
+    /// next Direct injection still aligns.
+    #[test]
+    fn kept_speaker_lines_leave_the_games_own_character_ids_alone() {
+        use locust_core::backup::RevisionOriginal;
+        let text = "#akane\nこんにちは。[p]\n#あかね\nまたね。[p]\n";
+        let mut entries = c119_entries(text);
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["scene.ks#2", "scene.ks#3", "scene.ks#4"]
+        );
+        for (entry, translation) in entries
+            .iter_mut()
+            .zip(["Hello.[p]", " Akane ", "See you.[p]"])
+        {
+            entry.translation = Some(translation.into());
+        }
+        let (out, written, _) = c119_apply(text, &entries).unwrap();
+        assert_eq!(written, 3);
+        let first = "#akane\nHello.[p]\n#Akane\nSee you.[p]\n";
+        assert_eq!(std::str::from_utf8(&out).unwrap(), first);
+
+        // A speaker row naming the game's own id line is refused.
+        let mut stale = entries[1].clone();
+        stale.id = "scene.ks#1".into();
+        stale.translation = Some("Intruder".into());
+        let mut report = empty_injection_report();
+        assert!(apply_ks_translations_with_report(
+            first.as_bytes(),
+            "scene.ks",
+            &[&stale],
+            &mut report
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(report.skip_reasons.get("source_changed"), Some(&1));
+
+        // The next Direct injection rewrites every row and only them.
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.ks");
+        let current = dir.path().join("scene.ks");
+        fs::write(&original, text).unwrap();
+        fs::write(&current, first).unwrap();
+        let mut entries =
+            entries_from_ks_bytes(text.as_bytes(), "scene.ks", current.clone()).unwrap();
+        for (entry, translation) in entries.iter_mut().zip(["Hi.[p]", "Akari", "Bye.[p]"]) {
+            entry.translation = Some(translation.into());
+        }
+        let originals = HashMap::from([(
+            current.clone(),
+            RevisionOriginal::capture(&original).unwrap(),
+        )]);
+        TyranoPlugin::new()
+            .prepare_revision_entries(&mut entries, &originals)
+            .unwrap();
+        let (out, written, skipped) = apply_ks_translations(
+            first.as_bytes(),
+            "scene.ks",
+            &entries.iter().collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((written, skipped), (3, 0));
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            "#akane\nHi.[p]\n#Akari\nBye.[p]\n"
         );
     }
 
