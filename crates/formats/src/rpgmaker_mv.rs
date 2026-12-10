@@ -1860,10 +1860,11 @@ fn has_choice_conditions(wanted: &[ChoiceCondition<'_>], text: &str) -> bool {
 ///
 /// Machine translation renames the keywords (`if(` becomes `si(`, `en(`
 /// becomes `es(`), which leaves every hidden option visible. When the
-/// source's conditions lead the option, as they do in every game seen, and
-/// the translation still starts with each of them in order, under any short
-/// keyword, the source's prefix replaces them. A translation may never add a
-/// condition: the plugin would run it as code.
+/// source's conditions lead the option, as they do in most games, and the
+/// translation still starts with each of them in order, under any short
+/// keyword, the source's prefix replaces them. Conditions that end the option
+/// are restored the same way, read from the end. A translation may never add
+/// a condition: the plugin would run it as code.
 fn choice_translation_keeping_conditions<'t>(
     source: &str,
     translation: &'t str,
@@ -1875,9 +1876,12 @@ fn choice_translation_keeping_conditions<'t>(
     if wanted.is_empty() {
         return None;
     }
-    let prefix_end = wanted
+    let Some(prefix_end) = wanted
         .iter()
-        .try_fold(0, |at, w| (w.start == at).then_some(w.end))?;
+        .try_fold(0, |at, w| (w.start == at).then_some(w.end))
+    else {
+        return trailing_conditions_restored(source, translation, &wanted);
+    };
     let mut rest = translation;
     for w in &wanted {
         // The renamed keyword: up to six letters, maybe a space, then the
@@ -1903,6 +1907,50 @@ fn choice_translation_keeping_conditions<'t>(
     }
     let repaired = format!("{}{gap}{body}", &source[..prefix_end]);
     has_choice_conditions(&wanted, &repaired).then_some(std::borrow::Cow::Owned(repaired))
+}
+
+/// [`choice_translation_keeping_conditions`] for conditions that end the
+/// option (`Talk if(s[2])`): the translation must end with each of them in
+/// order, and its text gets the source's conditions back. The renamed keyword
+/// is a short ASCII word glued to `(` (`si(`, `wenn(`), or nothing when the
+/// translation dropped it; a word followed by a space stays text, so no word
+/// is lost (`Hablar con ella (s[2])`). A keyword in another script is refused:
+/// it cannot be told apart from the word before it. One case stays ambiguous:
+/// a translation that drops the keyword and glues its last word to `(`
+/// (`ella(s[2])`) looks like a renamed keyword (`es(s[12])`, the shape machine
+/// translation gave in a real game), so that word is replaced.
+fn trailing_conditions_restored<'t>(
+    source: &str,
+    translation: &'t str,
+    wanted: &[ChoiceCondition<'_>],
+) -> Option<std::borrow::Cow<'t, str>> {
+    let suffix_start = wanted
+        .iter()
+        .rev()
+        .try_fold(source.len(), |at, w| (w.end == at).then_some(w.start))?;
+    let mut rest = translation;
+    for w in wanted.iter().rev() {
+        // The source's own `(cond)`, then the keyword glued to it: up to six
+        // ASCII letters that start a word.
+        let call = rest
+            .trim_end()
+            .strip_suffix(')')?
+            .strip_suffix(w.condition)?
+            .strip_suffix('(')?;
+        let before = call.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        if call.len() - before.len() > 6
+            || !(before.is_empty() || before.ends_with(|c: char| c.is_whitespace() || c == ')'))
+        {
+            return None;
+        }
+        rest = before;
+    }
+    let body = rest.trim_end();
+    if body.is_empty() && !source[..suffix_start].trim().is_empty() {
+        return None;
+    }
+    let repaired = format!("{body}{}", &source[suffix_start..]);
+    has_choice_conditions(wanted, &repaired).then_some(std::borrow::Cow::Owned(repaired))
 }
 
 /// Show Choices rows (`…#cmd_N#choice_M`) carry MPP_ChoiceEX conditions.
@@ -5583,6 +5631,7 @@ mod tests {
             "Leave",
             "if(v[3]>1)Wait",
             "Keep going",
+            "情報 en(s[12])",
         ];
         let translations = [
             // Keyword translated: the source prefix comes back.
@@ -5599,6 +5648,8 @@ mod tests {
             "Esperar",
             // A translation must not add code the plugin would run.
             "if(require('child_process'))Seguir",
+            // A renamed trailing condition is restored after the text.
+            "Información es(s[12])",
         ];
         let expected = [
             "if(s[110])Dale una tarjeta en blanco♥",
@@ -5608,6 +5659,7 @@ mod tests {
             "Salir",
             "if(v[3]>1)Wait",
             "Keep going",
+            "Información en(s[12])",
         ];
         for filename in ["Map001.json", "CommonEvents.json", "Troops.json"] {
             let game = tempfile::tempdir().unwrap();
@@ -5629,7 +5681,7 @@ mod tests {
             let json: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
             assert_eq!(injected_choices(filename, &json), expected, "{filename}");
-            assert_eq!(report.strings_written, 5, "{filename}");
+            assert_eq!(report.strings_written, 6, "{filename}");
             assert_eq!(
                 report.skip_reasons.get("unsafe_controls"),
                 Some(&2),
@@ -5691,6 +5743,69 @@ mod tests {
         );
         // Options without conditions are untouched.
         assert_eq!(keep("Go", "Ir"), Some("Ir".into()));
+    }
+
+    #[test]
+    fn test_choice_condition_repair_restores_trailing_conditions() {
+        // Real games also put the condition after the option's text:
+        // `情報 en(s[12])` (RJ01624729, four pages) and `English if(v[72]>=1)`
+        // (Haramase Island). A renamed keyword there gets the source's
+        // conditions back, after the translated text.
+        let keep = |source: &str, translation: &str| {
+            choice_translation_keeping_conditions(source, translation).map(|t| t.into_owned())
+        };
+        assert_eq!(
+            keep("情報 en(s[12])", "Información es(s[12])"),
+            Some("Información en(s[12])".into())
+        );
+        assert_eq!(
+            keep("English if(v[72]>=1)", "Inglés wenn(v[72]>=1) "),
+            Some("Inglés if(v[72]>=1)".into())
+        );
+        assert_eq!(
+            keep("Go if(s[1])en(s[2])", "Ir si(s[1]) es(s[2])"),
+            Some("Ir if(s[1])en(s[2])".into())
+        );
+        assert_eq!(
+            keep("Go if(s[1])en(s[2])", "Ir si(s[1])es(s[2])"),
+            Some("Ir if(s[1])en(s[2])".into())
+        );
+        // A dropped keyword loses no word, and a word followed by a space is
+        // never taken for one: it stays text.
+        assert_eq!(
+            keep("Talk to her if(s[2])", "Hablar con ella (s[2])"),
+            Some("Hablar con ella if(s[2])".into())
+        );
+        assert_eq!(
+            keep("English if(v[72]>=1)", "Inglés si (v[72]>=1)"),
+            Some("Inglés si if(v[72]>=1)".into())
+        );
+        // The documented limit: a short word glued to `(` is taken for the
+        // keyword, because it has the shape of `es(` above.
+        assert_eq!(
+            keep("Talk to her if(s[2])", "Hablar con ella(s[2])"),
+            Some("Hablar con if(s[2])".into())
+        );
+        // The same refusals as for leading conditions.
+        assert_eq!(keep("Talk if(s[2])", "Hablar si(s[3])"), None);
+        assert_eq!(keep("Talk if(s[2])", "Hablarsi(s[2])"), None);
+        assert_eq!(keep("Talk if(s[2])", "si(s[2])"), None);
+        assert_eq!(keep("Talk if(s[2])", "if(x) Hablar si(s[2])"), None);
+        assert_eq!(keep("Go if(s[1])en(s[2])", "Ir es(s[2])si(s[1])"), None);
+        assert_eq!(keep("Talk if(s[2])", "Hablar si(s[2])."), None);
+        // A keyword that does not start a word, or is not ASCII, cannot be
+        // told apart from the word before it: refuse rather than cut it.
+        assert_eq!(keep("情報 en(s[12])", "Informaciónes(s[12])"), None);
+        assert_eq!(keep("Lv.2 Skill if(s[3])", "Lv.2 技能如果(s[3])"), None);
+        assert_eq!(keep("Talk if(s[2])", "พูด ถ้า(s[2])"), None);
+        // Conditions on both sides of the text, inside it, or followed by
+        // anything in the source are not guessed at.
+        assert_eq!(
+            keep("if(s[1])Talk en(s[2])", "si(s[1])Hablar es(s[2])"),
+            None
+        );
+        assert_eq!(keep("Talk if(s[2]) now", "Hablar si(s[2]) ya"), None);
+        assert_eq!(keep("Talk if(s[2]) ", "Hablar si(s[2])"), None);
     }
 
     #[test]
