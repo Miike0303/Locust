@@ -27,6 +27,8 @@
 //!   `[chara_new name=…]` id anywhere in the game (TyranoBuilder writes
 //!   `name` == `jname`) is marked `tyrano_character_id` and keeps the id on
 //!   injection: the engine shows the character's translated `jname` for it.
+//!   A speaker the game computes (`#&f.name`, a macro's `#%who`) is offered
+//!   with a note and kept as written on injection.
 //! - Encoding: UTF-8 only; preserve BOM if the source file had one.
 //!
 //! Out of scope: `Config.tjs` string tables, dynamic parameter expressions,
@@ -795,6 +797,19 @@ fn scenario_slots_keeping_speakers(
 /// line keeps that id on injection (see [`apply_ks_translations_with_report`]).
 const CHARACTER_ID_METADATA: &str = "tyrano_character_id";
 
+/// A `#&f.name` speaker is evaluated as script and a `#%name` one, inside a
+/// macro, is the macro's parameter: the game computes the name. A `%` name
+/// counts everywhere on purpose: engines before master read it literally
+/// outside a macro, but such a name is unlikely and keeping it is safe, as
+/// [`literal_attribute`] does for attributes.
+fn dynamic_speaker(name: &str) -> bool {
+    name.trim_start().starts_with(['&', '%'])
+}
+
+/// Shown with a dynamic speaker row in the editor.
+const DYNAMIC_SPEAKER_CONTEXT: &str = "Expression: the game computes this speaker name \
+    (for example one the player chose), so injection keeps it as written.";
+
 /// Shown with such a row in the editor.
 const CHARACTER_ID_CONTEXT: &str = "Character id: once the character is defined, the game \
     shows its [chara_new] jname for this speaker, so injection normally keeps the id. \
@@ -820,13 +835,17 @@ fn character_ids(bytes: &[u8], rel: &str) -> Vec<String> {
     ids
 }
 
+/// Marks the speaker rows injection keeps as written. A dynamic speaker (see
+/// [`dynamic_speaker`]) gets a note, and that wins over a character id.
 /// A `#name` speaker that is a character id resolves through it, and the
 /// engine shows that character's `jname` rather than the line's text
 /// (`kag.tag_ext.js` chara_ptext: `jcharas[name]`, then `charas[name]`, then
 /// `updatePText(cpm.jname)`). TyranoBuilder writes `name` == `jname`.
-fn mark_character_id_speakers(entries: &mut [StringEntry], ids: &HashSet<String>) {
+fn mark_kept_speakers(entries: &mut [StringEntry], ids: &HashSet<String>) {
     for entry in entries {
-        if entry.tags.iter().any(|tag| tag == "speaker") && ids.contains(&entry.source) {
+        if entry.tags.iter().any(|tag| tag == "speaker") && dynamic_speaker(&entry.source) {
+            entry.context = Some(DYNAMIC_SPEAKER_CONTEXT.into());
+        } else if entry.tags.iter().any(|tag| tag == "speaker") && ids.contains(&entry.source) {
             let id = serde_json::json!(entry.source);
             entry.metadata.insert(CHARACTER_ID_METADATA.into(), id);
             entry.context = Some(CHARACTER_ID_CONTEXT.into());
@@ -1259,6 +1278,11 @@ fn apply_ks_translations_with_report(
             Some("duplicate")
         } else if !slot_matches(entry, slot, &decoded.text) {
             Some("source_changed")
+        } else if slot.kind == SlotKind::Speaker
+            && dynamic_speaker(&decoded.text[slot.range.clone()])
+        {
+            // The game computes this name, often one the player chose.
+            Some("unchanged")
         } else if entry.require_current_translation().is_err() {
             Some("stale_translation")
         } else if entry.require_preserved_translation_controls().is_err() {
@@ -1580,7 +1604,7 @@ impl FormatPlugin for TyranoPlugin {
             }
         }
 
-        mark_character_id_speakers(&mut all, &character_id_set);
+        mark_kept_speakers(&mut all, &character_id_set);
         let mut warnings_from_rows = locust_core::project::extraction_warnings(&all);
         warnings_from_rows.append(&mut warnings);
         Ok(Extraction {
@@ -3487,7 +3511,7 @@ mod tests {
         let text = "[chara_new name=\"Mary Jane\" jname=\"Mary Jane\"]\n#Mary Jane\nHi.[p]\n";
         let mut entries =
             entries_from_ks_bytes(text.as_bytes(), "scene.ks", "scene.ks".into()).unwrap();
-        mark_character_id_speakers(
+        mark_kept_speakers(
             &mut entries,
             &character_ids(text.as_bytes(), "scene.ks")
                 .into_iter()
@@ -3730,6 +3754,67 @@ mod tests {
         ] {
             assert_eq!(has_letters(value), expected, "{value}");
         }
+    }
+
+    /// A speaker the game computes (`#&f.name`, a macro's `#%who`) keeps its
+    /// expression: a translation would replace the computed name, often one
+    /// the player chose, with fixed text or break the expression.
+    #[test]
+    fn dynamic_speakers_keep_their_expression() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = dir.path().join("data/scenario");
+        fs::create_dir_all(&scenario).unwrap();
+        let file = scenario.join("scene.ks");
+        // `# &f.name`: the engine trims the name. `%who|名無し` shows its
+        // default when the macro gets no `who`.
+        let text = "#&f.name:smile\nこんにちは。[p]\n[macro name=say]\n#%who\n[endmacro]\n[macro name=ask]\n#%who|名無し\n[endmacro]\n# &f.name\nまたね。[p]\n#店員\nいらっしゃい。[p]\n";
+        fs::write(&file, text).unwrap();
+        let plugin = TyranoPlugin::new();
+        let mut entries = plugin.extract(dir.path()).unwrap();
+        let mut speakers: Vec<_> = entries
+            .iter()
+            .filter(|e| e.tags.iter().any(|t| t == "speaker"))
+            .map(|e| {
+                (
+                    e.source.as_str(),
+                    e.context.as_deref() == Some(DYNAMIC_SPEAKER_CONTEXT),
+                )
+            })
+            .collect();
+        speakers.sort();
+        assert_eq!(
+            speakers,
+            [
+                ("%who", true),
+                ("%who|名無し", true),
+                ("&f.name", true),
+                ("&f.name", true),
+                ("店員", false)
+            ]
+        );
+        for entry in &mut entries {
+            entry.translation = Some(
+                match entry.source.as_str() {
+                    "&f.name" => "Alice",
+                    "%who" => "Who",
+                    "%who|名無し" => "Who|Nameless",
+                    "またね。[p]" => "Bye.[p]",
+                    "店員" => "Clerk",
+                    "こんにちは。[p]" => "Hello.[p]",
+                    _ => "Welcome.[p]",
+                }
+                .into(),
+            );
+        }
+        let report = plugin.inject(dir.path(), &entries).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "#&f.name:smile\nHello.[p]\n[macro name=say]\n#%who\n[endmacro]\n[macro name=ask]\n#%who|名無し\n[endmacro]\n# &f.name\nBye.[p]\n#Clerk\nWelcome.[p]\n"
+        );
+        assert_eq!(
+            (report.strings_written, report.skip_reasons.get("unchanged")),
+            (4, Some(&4))
+        );
     }
 
     #[test]
