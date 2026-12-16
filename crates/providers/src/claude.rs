@@ -5,6 +5,8 @@ use locust_core::error::{LocustError, Result};
 use locust_core::models::{TranslationRequest, TranslationResult};
 use locust_core::translation::TranslationProvider;
 
+use crate::token_prices;
+
 pub struct ClaudeProvider {
     api_key: String,
     model: String,
@@ -25,6 +27,10 @@ impl ClaudeProvider {
 
 use crate::openai::{build_batch_prompt, parse_json_array};
 
+/// Room for a full batch in any language, plus the thinking that newer models
+/// add and count here. It also bounds what one call can overshoot a spend limit.
+const MAX_TOKENS: u32 = 16_000;
+
 #[derive(Serialize)]
 struct ClaudeRequest {
     model: String,
@@ -42,12 +48,14 @@ struct ClaudeMessage {
 #[derive(Deserialize)]
 struct ClaudeResponse {
     content: Vec<ClaudeContent>,
+    stop_reason: Option<String>,
     usage: Option<ClaudeUsage>,
 }
 
+/// Only text blocks carry `text`; a thinking block can come first.
 #[derive(Deserialize)]
 struct ClaudeContent {
-    text: String,
+    text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -91,7 +99,7 @@ impl TranslationProvider for ClaudeProvider {
 
         let body = ClaudeRequest {
             model: self.model.clone(),
-            max_tokens: 4096,
+            max_tokens: MAX_TOKENS,
             system: system_prompt,
             messages: vec![ClaudeMessage {
                 role: "user".to_string(),
@@ -144,7 +152,8 @@ impl TranslationProvider for ClaudeProvider {
         let input_tokens = usage.map(|u| u.input_tokens);
         let output_tokens = usage.map(|u| u.output_tokens);
         let cost_usd = usage
-            .map(|u| (u.input_tokens as f64 * 0.00025 + u.output_tokens as f64 * 0.00125) / 1000.0);
+            .zip(token_prices::claude(&self.model))
+            .map(|(u, price)| price.cost(u.input_tokens, u.output_tokens));
 
         let rejected_usage = usage.map(|_| TranslationResult {
             entry_id: String::new(),
@@ -161,13 +170,29 @@ impl TranslationProvider for ClaudeProvider {
             None => error,
         };
 
-        let content = claude_resp
+        let content: String = claude_resp
             .content
-            .first()
-            .map(|c| c.text.as_str())
-            .unwrap_or("[]");
+            .iter()
+            .filter_map(|block| block.text.as_deref())
+            .collect();
+        let parsed = parse_json_array(&content);
 
-        let translations = parse_json_array(content).map_err(|error| {
+        // Name the cause when the answer is unusable, not the broken JSON.
+        let cause = match claude_resp.stop_reason.as_deref() {
+            Some("refusal") => Some("Claude declined to translate this batch"),
+            Some("max_tokens") => {
+                Some("Claude's answer was too long and was cut off; use a smaller batch size")
+            }
+            _ => None,
+        };
+        let complete = parsed
+            .as_ref()
+            .is_ok_and(|translations| translations.len() == requests.len());
+        if let Some(cause) = cause.filter(|_| !complete) {
+            return Err(rejection(LocustError::ProviderError(cause.into())));
+        }
+
+        let translations = parsed.map_err(|error| {
             rejection(LocustError::ProviderError(
                 crate::error_sanitizer::sanitize_provider_error(&error, &[&self.api_key]),
             ))
@@ -208,9 +233,7 @@ impl TranslationProvider for ClaudeProvider {
     }
 
     async fn estimate_cost(&self, char_count: usize, _target_lang: &str) -> Option<f64> {
-        let input_tokens = char_count as f64 * 1.3;
-        let output_tokens = char_count as f64 * 1.3;
-        Some((input_tokens * 0.00025 + output_tokens * 0.00125) / 1000.0)
+        token_prices::claude(&self.model).map(|price| price.estimate(char_count))
     }
 
     async fn health_check(&self) -> Result<()> {
@@ -352,15 +375,124 @@ mod tests {
         let cost = provider.estimate_cost(1000, "en").await;
         assert!(cost.is_some());
         let c = cost.unwrap();
-        // 1300 input tokens * 0.00025/1k + 1300 output tokens * 0.00125/1k
-        let expected = (1300.0 * 0.00025 + 1300.0 * 0.00125) / 1000.0;
+        // The default Haiku 4.5: 1300 tokens each way at 1 and 5 USD per million.
+        let expected = (1300.0 * 1.0 + 1300.0 * 5.0) / 1_000_000.0;
         assert!(
-            (c - expected).abs() < 0.0001,
-            "cost={}, expected={}",
-            c,
-            expected
+            (c - expected).abs() < 1e-12,
+            "cost={c}, expected={expected}"
         );
     }
+
+    fn one_request() -> TranslationRequest {
+        TranslationRequest {
+            entry_id: "one".into(),
+            source: "Hello".into(),
+            source_lang: "en".into(),
+            target_lang: "es".into(),
+            context: None,
+            glossary_hint: None,
+        }
+    }
+
+    async fn answer(
+        model: Option<&str>,
+        body: serde_json::Value,
+    ) -> Result<Vec<TranslationResult>> {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/v1/messages");
+            then.status(200).json_body(body);
+        });
+        ClaudeProvider::new(
+            "key".into(),
+            model.map(str::to_string),
+            Some(server.base_url()),
+        )
+        .translate(&[one_request()])
+        .await
+    }
+
+    #[tokio::test]
+    async fn each_model_is_charged_at_its_own_price() {
+        // 1,000 input and 2,000 output tokens, in USD.
+        for (model, expected) in [
+            (None, Some(0.011)),
+            (Some("claude-haiku-4-5"), Some(0.011)),
+            (Some("claude-sonnet-4-6"), Some(0.033)),
+            (Some("claude-opus-4-6"), Some(0.055)),
+            (Some("claude-opus-5-5"), Some(0.044)),
+            (Some("claude-opus-5"), Some(0.055)),
+            // A wrong price would be saved as a real cost; none is reported.
+            (Some("claude-unknown-9"), None),
+        ] {
+            let results = answer(
+                model,
+                serde_json::json!({
+                    "content": [{"type": "text", "text": "[\"Hola\"]"}],
+                    "usage": {"input_tokens": 1000, "output_tokens": 2000}
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(results[0].tokens_used, Some(3000), "{model:?}");
+            match (results[0].cost_usd, expected) {
+                (Some(cost), Some(expected)) => {
+                    assert!((cost - expected).abs() < 1e-12, "{model:?}: {cost}")
+                }
+                (cost, expected) => assert_eq!(cost, expected, "{model:?}"),
+            }
+            let provider = ClaudeProvider::new("key".into(), model.map(str::to_string), None);
+            assert_eq!(
+                provider.estimate_cost(1000, "es").await.is_some(),
+                expected.is_some(),
+                "{model:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_answer_is_read_from_the_text_after_a_thinking_block() {
+        let results = answer(
+            Some("claude-opus-5-5"),
+            serde_json::json!({
+                "content": [
+                    {"type": "thinking", "thinking": "", "signature": "sig"},
+                    {"type": "text", "text": "[\"Hola\"]"}
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0].translation, "Hola");
+    }
+
+    #[tokio::test]
+    async fn refused_and_cut_answers_say_so_and_keep_their_usage() {
+        for (stop_reason, content, message) in [
+            ("refusal", serde_json::json!([]), "declined to translate"),
+            (
+                "max_tokens",
+                serde_json::json!([{"type": "text", "text": "[\"Ho"}]),
+                "smaller batch size",
+            ),
+        ] {
+            let error = answer(
+                None,
+                serde_json::json!({
+                    "content": content, "stop_reason": stop_reason,
+                    "usage": {"input_tokens": 100, "output_tokens": 20}
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert!(!locust_core::translation::is_retryable(&error), "{error}");
+            assert_eq!(error.usage().unwrap().tokens_used, Some(120));
+        }
+    }
+
     #[tokio::test]
     async fn w8_rejected_answers_carry_usage() {
         for (content, message) in [
@@ -408,7 +540,7 @@ mod tests {
                 ),
                 (Some(100), Some(20), Some(120))
             );
-            assert!((receipt.cost_usd.unwrap() - 0.00005).abs() < 1e-12);
+            assert!((receipt.cost_usd.unwrap() - 0.0002).abs() < 1e-12);
             wire.assert_hits(1);
         }
     }

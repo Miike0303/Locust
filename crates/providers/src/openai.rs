@@ -5,6 +5,8 @@ use locust_core::error::{LocustError, Result};
 use locust_core::models::{TranslationRequest, TranslationResult};
 use locust_core::translation::TranslationProvider;
 
+use crate::token_prices::{self, TokenPrice};
+
 pub struct OpenAiProvider {
     api_key: String,
     model: String,
@@ -12,8 +14,8 @@ pub struct OpenAiProvider {
     id: String,
     display_name: String,
     free: bool,
-    /// USD per 1k (input, output) tokens; None = unknown, no cost reported
-    pricing: Option<(f64, f64)>,
+    /// None = unknown, no cost reported
+    pricing: Option<TokenPrice>,
     client: reqwest::Client,
 }
 
@@ -32,14 +34,15 @@ impl OpenAiProvider {
         }
     }
     pub fn new(api_key: String, model: Option<String>, base_url: Option<String>) -> Self {
+        let model = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         Self {
+            pricing: token_prices::openai(&model),
             api_key,
-            model: model.unwrap_or_else(|| "gpt-4o-mini".to_string()),
+            model,
             base_url: base_url.unwrap_or_else(|| "https://api.openai.com".to_string()),
             id: "openai".to_string(),
             display_name: "OpenAI".to_string(),
             free: false,
-            pricing: Some((0.00015, 0.0006)),
             client: reqwest::Client::new(),
         }
     }
@@ -185,11 +188,14 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatChoiceMessage,
+    finish_reason: Option<String>,
 }
 
+/// `content` is null when the model refuses or only produced reasoning.
 #[derive(Deserialize)]
 struct ChatChoiceMessage {
-    content: String,
+    content: Option<String>,
+    refusal: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -197,6 +203,14 @@ struct ChatUsage {
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u32,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cache_write_tokens: Option<u32>,
 }
 
 #[async_trait]
@@ -288,11 +302,17 @@ impl TranslationProvider for OpenAiProvider {
         let tokens_used = usage.map(|u| u.total_tokens);
         let input_tokens = usage.map(|u| u.prompt_tokens);
         let output_tokens = usage.map(|u| u.completion_tokens);
-        let cost_usd = self.pricing.and_then(|(input_rate, output_rate)| {
-            usage.map(|u| {
-                (u.prompt_tokens as f64 * input_rate + u.completion_tokens as f64 * output_rate)
-                    / 1000.0
-            })
+        let cost_usd = self.pricing.zip(usage).map(|(price, u)| {
+            // GPT-5.6 and later charge 1.25 times the input price for the part
+            // of the prompt they cache. Cached reads are cheaper, so counting
+            // them in full never understates the cost.
+            let written = u
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|details| details.cache_write_tokens)
+                .unwrap_or(0);
+            price.cost(u.prompt_tokens, u.completion_tokens)
+                + price.input_cost(u.prompt_tokens, written) * 0.25
         });
 
         let rejected_usage = usage.map(|_| TranslationResult {
@@ -310,13 +330,32 @@ impl TranslationProvider for OpenAiProvider {
             None => error,
         };
 
-        let content = chat_resp
-            .choices
-            .first()
-            .map(|c| c.message.content.as_str())
+        let choice = chat_resp.choices.first();
+        let content = choice
+            .and_then(|c| c.message.content.as_deref())
             .unwrap_or("[]");
+        let parsed = parse_json_array(content);
 
-        let translations = parse_json_array(content).map_err(|error| {
+        // Name the cause when the answer is unusable, not the broken JSON.
+        let cause = match choice.and_then(|c| c.finish_reason.as_deref()) {
+            Some("length") => Some("answer was too long and was cut off; use a smaller batch size"),
+            Some("content_filter") => Some("declined to translate this batch"),
+            _ if choice.is_some_and(|c| c.message.refusal.is_some()) => {
+                Some("declined to translate this batch")
+            }
+            _ => None,
+        };
+        let complete = parsed
+            .as_ref()
+            .is_ok_and(|translations| translations.len() == requests.len());
+        if let Some(cause) = cause.filter(|_| !complete) {
+            return Err(rejection(LocustError::ProviderError(format!(
+                "{}: {cause}",
+                self.display_name
+            ))));
+        }
+
+        let translations = parsed.map_err(|error| {
             rejection(LocustError::ProviderError(
                 crate::error_sanitizer::sanitize_provider_error(&error, &[&self.api_key]),
             ))
@@ -357,10 +396,7 @@ impl TranslationProvider for OpenAiProvider {
     }
 
     async fn estimate_cost(&self, char_count: usize, _target_lang: &str) -> Option<f64> {
-        let (input_rate, output_rate) = self.pricing?;
-        let input_tokens = char_count as f64 * 1.3;
-        let output_tokens = char_count as f64 * 1.3;
-        Some((input_tokens * input_rate + output_tokens * output_rate) / 1000.0)
+        self.pricing.map(|price| price.estimate(char_count))
     }
 
     async fn health_check(&self) -> Result<()> {
@@ -704,6 +740,105 @@ mod tests {
         assert_eq!(results[0].provider, "lmstudio");
         assert_eq!(results[0].cost_usd, None);
         assert_eq!(results[0].tokens_used, Some(60));
+    }
+
+    async fn answer(
+        model: Option<&str>,
+        body: serde_json::Value,
+    ) -> Result<Vec<TranslationResult>> {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/v1/chat/completions");
+            then.status(200).json_body(body);
+        });
+        OpenAiProvider::new(
+            "key".into(),
+            model.map(str::to_string),
+            Some(server.base_url()),
+        )
+        .translate(&[make_request(None, None)])
+        .await
+    }
+
+    #[tokio::test]
+    async fn each_model_is_charged_at_its_own_price() {
+        // 1,000 input and 2,000 output tokens, in USD.
+        for (model, expected) in [
+            (None, Some(0.00135)),
+            (Some("gpt-4o"), Some(0.0225)),
+            (Some("gpt-4o-2024-08-06"), Some(0.0225)),
+            (Some("gpt-5.5"), Some(0.065)),
+            (Some("gpt-6-luna"), Some(0.0011)),
+            // A wrong price would be saved as a real cost; none is reported.
+            (Some("gpt-4o-mini-tts-2025-03-20"), None),
+            (Some("gpt-unknown"), None),
+        ] {
+            let results = answer(
+                model,
+                serde_json::json!({
+                    "choices": [{"message": {"content": "[\"Hola\"]"}}],
+                    "usage": {"prompt_tokens": 1000, "completion_tokens": 2000, "total_tokens": 3000}
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(results[0].tokens_used, Some(3000), "{model:?}");
+            match (results[0].cost_usd, expected) {
+                (Some(cost), Some(expected)) => {
+                    assert!((cost - expected).abs() < 1e-12, "{model:?}: {cost}")
+                }
+                (cost, expected) => assert_eq!(cost, expected, "{model:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_writes_are_charged_above_the_input_price() {
+        let results = answer(
+            Some("gpt-6-luna"),
+            serde_json::json!({
+                "choices": [{"message": {"content": "[\"Hola\"]"}}],
+                "usage": {
+                    "prompt_tokens": 2000, "completion_tokens": 0, "total_tokens": 2000,
+                    "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 1000}
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        // 1,000 plain tokens plus 1,000 at 1.25 times 0.10 USD per million.
+        assert!((results[0].cost_usd.unwrap() - 0.000225).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn answers_without_text_say_why_and_keep_their_usage() {
+        for (choice, message) in [
+            (
+                serde_json::json!({"message": {"content": null, "refusal": "network"}, "finish_reason": "stop"}),
+                "declined to translate",
+            ),
+            (
+                serde_json::json!({"message": {"content": null}, "finish_reason": "content_filter"}),
+                "declined to translate",
+            ),
+            (
+                serde_json::json!({"message": {"content": "[\"Ho"}, "finish_reason": "length"}),
+                "smaller batch size",
+            ),
+        ] {
+            let error = answer(
+                None,
+                serde_json::json!({
+                    "choices": [choice],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert!(!locust_core::translation::is_retryable(&error), "{error}");
+            assert_eq!(error.usage().unwrap().tokens_used, Some(120));
+        }
     }
 
     #[tokio::test]
