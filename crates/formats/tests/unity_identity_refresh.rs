@@ -429,6 +429,7 @@ async fn translations_follow_a_moved_game() {
         f.mesh("A.assets", "Welcome traveler!");
         f.mesh("B.assets", "Welcome traveler!");
         f.script("chapter", "See you later");
+        f.script("en/Story_Data", "See you later");
         let mut rows = f.extract();
         if saved_by_an_old_version {
             strip_identity(&mut rows);
@@ -439,6 +440,7 @@ async fn translations_follow_a_moved_game() {
             ("A.assets", "¡Bienvenido!"),
             ("B.assets", "¡Hola!"),
             ("chapter/a.txt", "Hasta luego"),
+            ("en/Story_Data/a.txt", "Nos vemos"),
         ] {
             saved.push((file, f.translate(&f.row(file).id, text).await));
         }
@@ -447,11 +449,13 @@ async fn translations_follow_a_moved_game() {
         fs::rename(&f.game, moved.join("renamed")).unwrap();
         f.game = moved.join("renamed");
         f.mesh("C.assets", "Once upon a time");
+        f.script("fr/Story_Data", "See you later");
         let stats = f.db.merge_entries(&f.extract()).unwrap();
         assert_eq!(
             (stats.added, stats.removed, stats.lost_translations),
-            (1, 0, 0)
+            (2, 0, 0)
         );
+        assert_eq!(f.row("fr/Story_Data/a.txt").translation, None);
         for (file, old) in &saved {
             let row = f.row(file);
             assert_saved(&row, old);

@@ -1119,21 +1119,12 @@ impl Database {
             .flatten()
             .map(|identity| identity.physical_path.as_str())
             .collect();
-        let mut unity_existing: HashMap<UnityRowIdentity, Vec<&String>> = HashMap::new();
-        // Saved rows of files that are no longer at their path: the same file of
-        // the same game can be in another folder now.
-        let mut unity_moved: HashMap<UnityRowIdentity, Vec<&String>> = HashMap::new();
+        let mut saved_rows = Vec::new();
         let mut skipped_saved_ids = HashSet::new();
         if reconcile_unity {
             for (id, old) in &existing {
                 match unity_row_identity(id, &old.file_path, &old.metadata, true) {
-                    Ok(Some(identity)) => {
-                        if !present.contains(identity.physical_path.as_str()) {
-                            let in_game = identity.inside_the_game();
-                            unity_moved.entry(in_game).or_default().push(id);
-                        }
-                        unity_existing.entry(identity).or_default().push(id);
-                    }
+                    Ok(Some(identity)) => saved_rows.push((id, identity)),
                     Ok(None) => {}
                     Err(error) => {
                         // Saved metadata can predate the current plugin. Leave
@@ -1145,6 +1136,21 @@ impl Database {
                 }
             }
         }
+        let mut unity_existing: HashMap<UnityRowIdentity, Vec<&String>> = HashMap::new();
+        // Saved rows of files that are no longer at their path: the same file of
+        // the same game can be in another folder now.
+        let mut unity_moved: HashMap<UnityRowIdentity, Vec<&String>> = HashMap::new();
+        let saved_data = game_data_folder(saved_rows.iter().map(|(_, identity)| identity));
+        let data = game_data_folder(identities.iter().flatten());
+        for (id, identity) in saved_rows {
+            if !present.contains(identity.physical_path.as_str()) {
+                let in_game = identity.inside_the_game(saved_data.as_deref());
+                unity_moved.entry(in_game).or_default().push(id);
+            }
+            unity_existing.entry(identity).or_default().push(id);
+        }
+        // Rows at the place of a moved one, with another text.
+        let mut changed_after_move = HashSet::new();
         let mut unity_incoming = HashSet::new();
         let mut replaced_ids = HashSet::new();
         let mut conflicting_ids = HashSet::new();
@@ -1156,11 +1162,19 @@ impl Database {
                         entry.id
                     )));
                 }
-                let saved = unity_existing
-                    .get(identity)
-                    .or_else(|| unity_moved.get(&identity.inside_the_game()));
+                let in_place = unity_existing.get(identity);
+                let saved = in_place
+                    .or_else(|| unity_moved.get(&identity.inside_the_game(data.as_deref())));
                 match saved.map(Vec::as_slice) {
-                    Some([id]) => (*id).clone(),
+                    Some([id]) => {
+                        let old = &existing[*id];
+                        let pivot = old.metadata.get(INJECTION_SOURCE_METADATA_KEY);
+                        let text = pivot.and_then(|v| v.as_str()).unwrap_or(&old.source);
+                        if in_place.is_none() && text != entry.source {
+                            changed_after_move.insert((*id).clone());
+                        }
+                        (*id).clone()
+                    }
                     Some(_) => {
                         // Historical partial extractions may have saved both
                         // aliases for one field. Use plain ID-based merging for
@@ -1291,9 +1305,12 @@ impl Database {
                 .optional()?
                 .and_then(|value| serde_json::from_str(&value).ok());
             if recorded.as_deref() != Some(format) {
+                // Another game can have another text at the place of a moved row.
                 let survives = |id: &String| {
                     skipped_saved_ids.contains(id)
-                        || (incoming.contains_key(id) && !replaced_ids.contains(id))
+                        || (incoming.contains_key(id)
+                            && !replaced_ids.contains(id)
+                            && !changed_after_move.contains(id))
                 };
                 let (kept, missing): (Vec<_>, Vec<_>) = existing
                     .iter()
@@ -1504,13 +1521,31 @@ struct UnityRowIdentity {
     occurrence: u64,
 }
 
+/// The innermost folder of a path with a name like `Game_Data`.
+fn data_folder(path: &str) -> Option<&str> {
+    let name_end = path.rfind("_Data/")? + "_Data".len();
+    Some(&path[..name_end])
+}
+
+/// The folder that holds the files of a Unity game. A game can have others with
+/// such a name inside it, so this is the one with the shortest path.
+fn game_data_folder<'a>(rows: impl Iterator<Item = &'a UnityRowIdentity>) -> Option<String> {
+    rows.filter_map(|row| data_folder(&row.physical_path))
+        .min_by_key(|folder| folder.len())
+        .map(str::to_owned)
+}
+
 impl UnityRowIdentity {
-    /// Without the folders above `Game_Data`, which holds every file of a Unity
-    /// game: they change when the game is moved, or opened by a relative path.
-    fn inside_the_game(&self) -> Self {
+    /// Without the folders above the data folder of the game: they change when
+    /// the game is moved, or opened by a relative path.
+    fn inside_the_game(&self, game_data: Option<&str>) -> Self {
         let path = self.physical_path.as_str();
-        let data = path.rmatch_indices("_Data/").next();
-        let start = data.map_or(0, |(end, _)| path[..end].rfind('/').map_or(0, |i| i + 1));
+        let holds_it = |folder: &&str| {
+            path.strip_prefix(folder)
+                .is_some_and(|p| p.starts_with('/'))
+        };
+        let folder = game_data.filter(holds_it).or_else(|| data_folder(path));
+        let start = folder.and_then(|f| f.rfind('/')).map_or(0, |i| i + 1);
         Self {
             physical_path: path[start..].into(),
             ..self.clone()
