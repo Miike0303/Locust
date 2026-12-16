@@ -1104,12 +1104,27 @@ impl Database {
             entry.metadata.get("format_id").and_then(|v| v.as_str()) == Some("unity")
                 && entry.metadata.contains_key("unity_identity")
         });
-        let mut unity_existing: HashMap<UnityRowIdentity, Vec<&String>> = HashMap::new();
+        let identities = entries
+            .iter()
+            .map(|entry| {
+                if !reconcile_unity {
+                    return Ok(None);
+                }
+                let file_path = entry.file_path.to_string_lossy();
+                unity_row_identity(&entry.id, &file_path, &entry.metadata, false)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let present: HashSet<&str> = identities
+            .iter()
+            .flatten()
+            .map(|identity| identity.physical_path.as_str())
+            .collect();
+        let mut saved_rows = Vec::new();
         let mut skipped_saved_ids = HashSet::new();
         if reconcile_unity {
             for (id, old) in &existing {
                 match unity_row_identity(id, &old.file_path, &old.metadata, true) {
-                    Ok(Some(identity)) => unity_existing.entry(identity).or_default().push(id),
+                    Ok(Some(identity)) => saved_rows.push((id, identity)),
                     Ok(None) => {}
                     Err(error) => {
                         // Saved metadata can predate the current plugin. Leave
@@ -1121,20 +1136,25 @@ impl Database {
                 }
             }
         }
+        let mut unity_existing: HashMap<UnityRowIdentity, Vec<&String>> = HashMap::new();
+        // Saved rows of files that are no longer at their path: the same file of
+        // the same game can be in another folder now.
+        let mut unity_moved: HashMap<UnityRowIdentity, Vec<&String>> = HashMap::new();
+        let saved_data = game_data_folder(saved_rows.iter().map(|(_, identity)| identity));
+        let data = game_data_folder(identities.iter().flatten());
+        for (id, identity) in saved_rows {
+            if !present.contains(identity.physical_path.as_str()) {
+                let in_game = identity.inside_the_game(saved_data.as_deref());
+                unity_moved.entry(in_game).or_default().push(id);
+            }
+            unity_existing.entry(identity).or_default().push(id);
+        }
+        // Rows at the place of a moved one, with another text.
+        let mut changed_after_move = HashSet::new();
         let mut unity_incoming = HashSet::new();
         let mut replaced_ids = HashSet::new();
         let mut conflicting_ids = HashSet::new();
-        for entry in entries {
-            let identity = if reconcile_unity {
-                unity_row_identity(
-                    &entry.id,
-                    &entry.file_path.to_string_lossy(),
-                    &entry.metadata,
-                    false,
-                )?
-            } else {
-                None
-            };
+        for (entry, identity) in entries.iter().zip(&identities) {
             let id = if let Some(identity) = identity {
                 if !unity_incoming.insert(identity.clone()) {
                     return Err(LocustError::Other(anyhow::anyhow!(
@@ -1142,8 +1162,19 @@ impl Database {
                         entry.id
                     )));
                 }
-                match unity_existing.get(&identity).map(Vec::as_slice) {
-                    Some([id]) => (*id).clone(),
+                let in_place = unity_existing.get(identity);
+                let saved = in_place
+                    .or_else(|| unity_moved.get(&identity.inside_the_game(data.as_deref())));
+                match saved.map(Vec::as_slice) {
+                    Some([id]) => {
+                        let old = &existing[*id];
+                        let pivot = old.metadata.get(INJECTION_SOURCE_METADATA_KEY);
+                        let text = pivot.and_then(|v| v.as_str()).unwrap_or(&old.source);
+                        if in_place.is_none() && text != entry.source {
+                            changed_after_move.insert((*id).clone());
+                        }
+                        (*id).clone()
+                    }
                     Some(_) => {
                         // Historical partial extractions may have saved both
                         // aliases for one field. Use plain ID-based merging for
@@ -1187,7 +1218,7 @@ impl Database {
                 }
             }
         }
-        drop(unity_existing);
+        drop((unity_existing, unity_moved));
 
         // A pivot DB's source is semantic text, so a fresh extraction may only
         // refresh locators after every existing row proves the same untouched
@@ -1274,9 +1305,12 @@ impl Database {
                 .optional()?
                 .and_then(|value| serde_json::from_str(&value).ok());
             if recorded.as_deref() != Some(format) {
+                // Another game can have another text at the place of a moved row.
                 let survives = |id: &String| {
                     skipped_saved_ids.contains(id)
-                        || (incoming.contains_key(id) && !replaced_ids.contains(id))
+                        || (incoming.contains_key(id)
+                            && !replaced_ids.contains(id)
+                            && !changed_after_move.contains(id))
                 };
                 let (kept, missing): (Vec<_>, Vec<_>) = existing
                     .iter()
@@ -1487,6 +1521,38 @@ struct UnityRowIdentity {
     occurrence: u64,
 }
 
+/// The innermost folder of a path with a name like `Game_Data`.
+fn data_folder(path: &str) -> Option<&str> {
+    let name_end = path.rfind("_Data/")? + "_Data".len();
+    Some(&path[..name_end])
+}
+
+/// The folder that holds the files of a Unity game. A game can have others with
+/// such a name inside it, so this is the one with the shortest path.
+fn game_data_folder<'a>(rows: impl Iterator<Item = &'a UnityRowIdentity>) -> Option<String> {
+    rows.filter_map(|row| data_folder(&row.physical_path))
+        .min_by_key(|folder| folder.len())
+        .map(str::to_owned)
+}
+
+impl UnityRowIdentity {
+    /// Without the folders above the data folder of the game: they change when
+    /// the game is moved, or opened by a relative path.
+    fn inside_the_game(&self, game_data: Option<&str>) -> Self {
+        let path = self.physical_path.as_str();
+        let holds_it = |folder: &&str| {
+            path.strip_prefix(folder)
+                .is_some_and(|p| p.starts_with('/'))
+        };
+        let folder = game_data.filter(holds_it).or_else(|| data_folder(path));
+        let start = folder.and_then(|f| f.rfind('/')).map_or(0, |i| i + 1);
+        Self {
+            physical_path: path[start..].into(),
+            ..self.clone()
+        }
+    }
+}
+
 fn unity_row_identity(
     id: &str,
     file_path: &str,
@@ -1565,14 +1631,12 @@ fn unity_row_identity(
 /// `level0#offset_64#3` is the text at byte 64. The last number only counts the
 /// rows before it, so it changes when another version offers more or fewer.
 fn unity_place(local_id: &str) -> &str {
-    match local_id.rsplit_once('#') {
-        Some((place, count))
-            if place.contains("#offset_") && count.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            place
-        }
-        _ => local_id,
-    }
+    let is_number = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    let parts = local_id.rsplit_once('#').and_then(|(place, count)| {
+        let (_, offset) = place.rsplit_once("#offset_")?;
+        (is_number(offset) && is_number(count)).then_some(place)
+    });
+    parts.unwrap_or(local_id)
 }
 
 enum ImportDecision {

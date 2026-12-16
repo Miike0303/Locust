@@ -1166,6 +1166,66 @@ async fn a_partial_extraction_also_says_which_format_made_the_rows() {
     ));
 }
 
+/// Rows of a moved Unity game are found by their path inside the game. Another
+/// game can have another text at the same place: that does not prove that the
+/// project is its own.
+#[tokio::test]
+async fn another_unity_game_does_not_replace_the_saved_one() {
+    let row = |game: &str, id: &str, text: &str| {
+        let path = format!("{game}/Build_Data/level0");
+        let mut entry = make_entry(id, text);
+        entry.file_path = PathBuf::from(&path);
+        let identity = serde_json::json!({
+            "version": 1, "physical_path": path, "local_id": id, "occurrence": 0,
+        });
+        entry.metadata.insert("format_id".into(), "unity".into());
+        entry.metadata.insert("unity_identity".into(), identity);
+        entry
+    };
+    let db = Database::open_in_memory().unwrap();
+    db.save_entries(&[
+        row("old", "textmesh/1", "Hello"),
+        row("old", "textmesh/2", "Bye"),
+    ])
+    .unwrap();
+    assert!(db
+        .save_translation("textmesh/1", "Hola", "mock")
+        .await
+        .unwrap());
+    assert!(db
+        .save_translation("textmesh/2", "Adiós", "mock")
+        .await
+        .unwrap());
+
+    let other = [
+        row("new", "textmesh/1", "Start"),
+        row("new", "textmesh/3", "Options"),
+    ];
+    assert_eq!(
+        db.merge_extraction("unity", &other, true, false).unwrap(),
+        GuardedMerge::Refused {
+            translations: 2,
+            recorded: None
+        }
+    );
+    assert_eq!(db.get_stats().unwrap().total, 2);
+
+    // The same game in another folder, after an update.
+    let moved = [
+        row("new", "textmesh/1", "Hello"),
+        row("new", "textmesh/2", "See you later"),
+    ];
+    let merged = db.merge_extraction("unity", &moved, true, false).unwrap();
+    let GuardedMerge::Merged(stats) = merged else {
+        panic!("{merged:?}");
+    };
+    assert_eq!((stats.added, stats.removed), (0, 0));
+    assert_eq!(
+        (stats.preserved_translations, stats.stale_source_reset),
+        (2, 1)
+    );
+}
+
 #[tokio::test]
 async fn test_merge_entries_preserves_translations_and_status() {
     let db = Database::open_in_memory().unwrap();
