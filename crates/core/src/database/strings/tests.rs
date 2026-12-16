@@ -1037,6 +1037,10 @@ async fn an_extraction_replaces_saved_work_only_of_its_own_format() {
         GuardedMerge::Merged(stats) => stats,
         refused => panic!("{refused:?}"),
     };
+    let refused = |translations, recorded: Option<&str>| GuardedMerge::Refused {
+        translations,
+        recorded: recorded.map(str::to_string),
+    };
     let rows = [make_entry("hero", "Hello"), make_entry("mage", "Spell")];
     let menu = [make_entry("menu", "Start")];
     // The rows are known to be of another format, or were saved before Locust
@@ -1045,18 +1049,22 @@ async fn an_extraction_replaces_saved_work_only_of_its_own_format() {
         let db = Database::open_in_memory().unwrap();
         if recorded {
             assert_eq!(
-                merged(db.merge_extraction("first", &rows, false).unwrap()).added,
+                merged(db.merge_extraction("first", &rows, true, false).unwrap()).added,
                 2
             );
         } else {
             db.save_entries(&rows).unwrap();
         }
         assert!(db.save_translation("hero", "Hola", "mock").await.unwrap());
+        assert!(db.save_translation("mage", "Magia", "mock").await.unwrap());
         let before = db.get_entries(&EntryFilter::default()).unwrap();
-        for incoming in [&[][..], &menu] {
+        // A partial extraction deletes nothing, but the rows it adds would make
+        // this a project of two formats, and each would delete the other's work.
+        for (incoming, complete) in [(&[][..], true), (&menu, true), (&menu, false)] {
             assert_eq!(
-                db.merge_extraction("second", incoming, false).unwrap(),
-                GuardedMerge::Refused { translations: 1 }
+                db.merge_extraction("second", incoming, complete, false)
+                    .unwrap(),
+                refused(2, recorded.then_some("first"))
             );
             assert_eq!(
                 serde_json::to_value(db.get_entries(&EntryFilter::default()).unwrap()).unwrap(),
@@ -1065,29 +1073,97 @@ async fn an_extraction_replaces_saved_work_only_of_its_own_format() {
             );
         }
 
-        // Some saved row survives, so this is an ordinary refresh.
-        let stats = merged(db.merge_extraction("first", &rows[1..], false).unwrap());
+        // Some translated row survives, so this is an ordinary refresh.
+        let stats = merged(
+            db.merge_extraction("first", &rows[1..], true, false)
+                .unwrap(),
+        );
         assert_eq!((stats.removed, stats.lost_translations), (1, 1));
         // From here on the format is known: its own extraction is authoritative,
         // even when it finds nothing.
-        assert!(db.save_translation("mage", "Magia", "mock").await.unwrap());
         assert_eq!(
-            merged(db.merge_extraction("first", &[], false).unwrap()).lost_translations,
+            merged(db.merge_extraction("first", &[], true, false).unwrap()).lost_translations,
             1
         );
         // Without translations there is no work to lose.
-        db.merge_extraction("first", &rows, false).unwrap();
+        db.merge_extraction("first", &rows, true, false).unwrap();
         assert_eq!(
-            merged(db.merge_extraction("second", &menu, false).unwrap()).removed,
+            merged(db.merge_extraction("second", &menu, true, false).unwrap()).removed,
             2
         );
         // Force replaces the rows of another format.
         assert!(db.save_translation("menu", "Inicio", "mock").await.unwrap());
         assert_eq!(
-            merged(db.merge_extraction("first", &rows, true).unwrap()).lost_translations,
+            merged(db.merge_extraction("first", &rows, true, true).unwrap()).lost_translations,
             1
         );
     }
+}
+
+#[tokio::test]
+async fn a_partial_extraction_also_says_which_format_made_the_rows() {
+    let merged = |outcome| match outcome {
+        GuardedMerge::Merged(stats) => stats,
+        refused => panic!("{refused:?}"),
+    };
+    let rows = [make_entry("hero", "Hello"), make_entry("mage", "Spell")];
+    let menu = [make_entry("menu", "Start")];
+
+    // The wrong format was opened first and left its untranslated rows behind.
+    // They must not let it delete what the right one translated since.
+    let db = Database::open_in_memory().unwrap();
+    merged(db.merge_extraction("wrong", &rows, true, false).unwrap());
+    assert_eq!(
+        merged(db.merge_extraction("right", &menu, false, false).unwrap()).added,
+        1
+    );
+    assert!(db.save_translation("menu", "Inicio", "mock").await.unwrap());
+    assert_eq!(
+        db.merge_extraction("wrong", &rows, true, false).unwrap(),
+        GuardedMerge::Refused {
+            translations: 1,
+            recorded: Some("right".into())
+        }
+    );
+    assert_eq!(db.get_stats().unwrap().total, 3);
+    // The right one still removes the leftovers once it reads every file, also
+    // when that leaves nothing.
+    assert_eq!(
+        merged(db.merge_extraction("right", &menu, true, false).unwrap()).removed,
+        2
+    );
+    assert_eq!(
+        merged(db.merge_extraction("right", &[], true, false).unwrap()).lost_translations,
+        1
+    );
+
+    // Forcing a partial extraction keeps the translations of the other format,
+    // so a later complete one must still ask before it removes them.
+    let db = Database::open_in_memory().unwrap();
+    merged(db.merge_extraction("first", &rows, true, false).unwrap());
+    assert!(db.save_translation("hero", "Hola", "mock").await.unwrap());
+    merged(db.merge_extraction("second", &menu, false, true).unwrap());
+    assert!(matches!(
+        db.merge_extraction("second", &menu, true, false).unwrap(),
+        GuardedMerge::Refused {
+            translations: 1,
+            ..
+        }
+    ));
+
+    // An older project opens as before when no file of the game can be read.
+    let db = Database::open_in_memory().unwrap();
+    db.save_entries(&rows).unwrap();
+    assert!(db.save_translation("hero", "Hola", "mock").await.unwrap());
+    let stats = merged(db.merge_extraction("second", &[], false, false).unwrap());
+    assert_eq!((stats.removed, stats.preserved_translations), (0, 0));
+    assert!(matches!(
+        db.merge_extraction("second", &menu, true, false).unwrap(),
+        GuardedMerge::Refused {
+            translations: 1,
+            recorded: None
+        }
+    ));
 }
 
 #[tokio::test]

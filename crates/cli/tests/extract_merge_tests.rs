@@ -433,7 +433,8 @@ async fn cli_extract_as_another_format_keeps_saved_translations_unless_forced() 
         };
         let output = output.get_output().clone();
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("delete its 1 translation(s)"), "{stderr}");
+        assert!(stderr.contains("1 saved translation(s)"), "{stderr}");
+        assert!(stderr.contains("`--format renpy`"), "{stderr}");
         assert!(stderr.contains("--force"), "{stderr}");
         // The preview shows the loss that the refusal prevents.
         let stdout = String::from_utf8(output.stdout).unwrap();

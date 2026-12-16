@@ -143,10 +143,12 @@ pub struct MergeStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuardedMerge {
     Merged(MergeStats),
-    /// Every saved row would have been removed, `translations` of them
-    /// translated. Nothing was written.
+    /// The extraction is of another format than the saved work and lacks
+    /// `translations` of its translated rows. Nothing was written.
     Refused {
         translations: usize,
+        /// Format that made the saved rows, when the project knows it.
+        recorded: Option<String>,
     },
 }
 

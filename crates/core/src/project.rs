@@ -525,17 +525,28 @@ fn foreign_project_db_error(path: &Path) -> LocustError {
     ))
 }
 
-/// The extraction shares no row with the saved project (see
-/// [`Database::merge_extraction`]). Opening it would delete saved work, so say
-/// how to get either outcome.
-fn replaced_project_error(database_path: &Path, translations: usize, format: &str) -> LocustError {
+/// The saved project was made with another format (see
+/// [`Database::merge_extraction`]). Opening it with this one would lose saved
+/// work, so say how to get either outcome. The text says "engine", like the
+/// desktop: that reads "format" next to "detect", which a folder name can hold,
+/// as a failed detection.
+fn other_engine_error(
+    database_path: &Path,
+    translations: usize,
+    engine: &str,
+    recorded: Option<&str>,
+) -> LocustError {
+    let before = match recorded {
+        Some(recorded) => format!("This project was made with {recorded}: open the game with it"),
+        None => "If you opened the game with another engine before, choose that one".to_string(),
+    };
     LocustError::IoError(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
         format!(
-        "opening this game as {format} would delete the {translations} translation(s) saved in \
-         {}, because none of its lines match. Nothing was changed. If you opened the game as \
-         another format before, choose that format again. To start over, move that file first.",
-        database_path.display()
+            "opening this game with the {engine} engine would lose {translations} saved \
+             translation(s). Nothing was changed. {before}, or open the project file itself to \
+             keep working on it: {}. To start over, close the project and move that file first.",
+            database_path.display()
         ),
     ))
 }
@@ -698,19 +709,28 @@ fn open_project_with(
     {
         return Err(foreign_project_db_error(&database_path));
     }
-    let merge = if extraction.complete {
-        match candidate.merge_extraction(&format_id, &extraction.entries, false)? {
-            GuardedMerge::Merged(merge) => merge,
-            GuardedMerge::Refused { translations } => {
-                return Err(replaced_project_error(
-                    &database_path,
-                    translations,
-                    &format_name,
-                ))
-            }
+    let merge = match candidate.merge_extraction(
+        &format_id,
+        &extraction.entries,
+        extraction.complete,
+        false,
+    )? {
+        GuardedMerge::Merged(merge) => merge,
+        GuardedMerge::Refused {
+            translations,
+            recorded,
+        } => {
+            let recorded = recorded.map(|id| match registry.get(&id) {
+                Some(plugin) => plugin.name().to_string(),
+                None => id,
+            });
+            return Err(other_engine_error(
+                &database_path,
+                translations,
+                &format_name,
+                recorded.as_deref(),
+            ));
         }
-    } else {
-        candidate.merge_entries_preserving_missing(&extraction.entries)?
     };
     candidate.set_project_metadata(
         "extraction_warnings",
@@ -1147,8 +1167,13 @@ mod tests {
                 .await
                 .unwrap();
             let error = open(Some("other-test")).unwrap_err().to_string();
-            assert!(error.contains("1 translation(s)"), "{error}");
-            assert!(error.contains("Other Test"), "{error}");
+            assert!(error.contains("1 saved translation(s)"), "{error}");
+            let wrong = error.find("Other Test").unwrap();
+            let right = error.find(&first.format_name).unwrap();
+            assert!(wrong < right, "{error}");
+            // The desktop reads "detect" and "format" as a failed detection, and
+            // the folder name can bring the first one.
+            assert!(!error.contains("format"), "{error}");
             assert!(
                 error.contains(&first.database_path.display().to_string()),
                 "{error}"

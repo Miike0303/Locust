@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, types::Value, Connection};
+use rusqlite::{params, types::Value, Connection, OptionalExtension};
 
 use crate::error::{LocustError, Result};
 use crate::models::{
@@ -974,37 +974,32 @@ impl Database {
     /// semantic sources/provenance, and only refresh valid locators.
     /// Ids missing from `entries` are deleted. One transaction.
     pub fn merge_entries(&self, entries: &[StringEntry]) -> Result<MergeStats> {
-        match self.merge_entries_impl(entries, false, false)? {
+        match self.merge_entries_impl(entries, false, None)? {
             GuardedMerge::Merged(stats) => Ok(stats),
             GuardedMerge::Refused { .. } => unreachable!("only the guarded merge refuses"),
         }
     }
 
-    /// Merge a complete extraction made with `format` and remember that format.
-    /// A complete extraction is authoritative for the rows of its own format,
-    /// even when it finds none. Rows that another format made are not its to
-    /// remove: when none of them survives and some are translated, nothing is
-    /// written unless `force` is set. Projects saved before the format was
-    /// recorded count as another format.
+    /// Merge an extraction made with `format` and remember that format. Only a
+    /// `complete` one removes rows; it is authoritative for its own format, even
+    /// when it finds none. Translations that another format made are not its to
+    /// remove: without `force`, nothing is written when the extraction lacks
+    /// some of them. Projects saved before the format was recorded are refused
+    /// when none of their translated rows is in the extraction.
     pub fn merge_extraction(
         &self,
         format: &str,
         entries: &[StringEntry],
+        complete: bool,
         force: bool,
     ) -> Result<GuardedMerge> {
-        let format = serde_json::json!(format);
-        let same_format = self.get_project_metadata(EXTRACTED_FORMAT)?.as_ref() == Some(&format);
-        let outcome = self.merge_entries_impl(entries, false, !force && !same_format)?;
-        if !same_format && matches!(outcome, GuardedMerge::Merged(_)) {
-            self.set_project_metadata(EXTRACTED_FORMAT, &format)?;
-        }
-        Ok(outcome)
+        self.merge_entries_impl(entries, !complete, Some((format, force)))
     }
 
     /// Merge an explicitly partial extraction without deleting unread resources.
     /// Matching pivot rows must still prove their physical source is unchanged.
     pub fn merge_entries_preserving_missing(&self, entries: &[StringEntry]) -> Result<MergeStats> {
-        match self.merge_entries_impl(entries, true, false)? {
+        match self.merge_entries_impl(entries, true, None)? {
             GuardedMerge::Merged(stats) => Ok(stats),
             GuardedMerge::Refused { .. } => unreachable!("only the guarded merge refuses"),
         }
@@ -1014,7 +1009,7 @@ impl Database {
         &self,
         entries: &[StringEntry],
         preserve_missing: bool,
-        refuse_replacing_all: bool,
+        extracted_as: Option<(&str, bool)>,
     ) -> Result<GuardedMerge> {
         let conn = lock_connection(&self.conn);
         let tx = conn.unchecked_transaction()?;
@@ -1268,18 +1263,41 @@ impl Database {
             // source language is the prior pivot translation.
             incoming.retain(|id, _| existing.contains_key(id));
         }
-        if refuse_replacing_all
-            && !existing.keys().any(|id| {
-                skipped_saved_ids.contains(id)
-                    || (incoming.contains_key(id) && !replaced_ids.contains(id))
-            })
-        {
-            let translations = existing
-                .values()
-                .filter(|stored| has_saved_translation(&stored.translation))
-                .count();
-            if translations > 0 {
-                return Ok(GuardedMerge::Refused { translations });
+        let mut format_to_record = None;
+        if let Some((format, force)) = extracted_as {
+            let recorded: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM project_metadata WHERE key = ?1",
+                    params![EXTRACTED_FORMAT],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|value| serde_json::from_str(&value).ok());
+            if recorded.as_deref() != Some(format) {
+                let survives = |id: &String| {
+                    skipped_saved_ids.contains(id)
+                        || (incoming.contains_key(id) && !replaced_ids.contains(id))
+                };
+                let (kept, missing): (Vec<_>, Vec<_>) = existing
+                    .iter()
+                    .filter(|(_, stored)| has_saved_translation(&stored.translation))
+                    .map(|(id, _)| id)
+                    .partition(|id| survives(id));
+                let same_work = missing.is_empty() || (recorded.is_none() && !kept.is_empty());
+                // Unreadable files explain an old project's missing rows, unless
+                // the extraction brings nothing but rows it never had.
+                let other_format = recorded.is_some()
+                    || !preserve_missing
+                    || (!incoming.is_empty() && !existing.keys().any(survives));
+                if !same_work && other_format && !force {
+                    return Ok(GuardedMerge::Refused {
+                        translations: missing.len(),
+                        recorded,
+                    });
+                }
+                if same_work || !preserve_missing {
+                    format_to_record = Some(format);
+                }
             }
         }
 
@@ -1451,6 +1469,12 @@ impl Database {
             }
         }
 
+        if let Some(format) = format_to_record {
+            tx.execute(
+                "INSERT OR REPLACE INTO project_metadata(key, value) VALUES (?1, ?2)",
+                params![EXTRACTED_FORMAT, serde_json::to_string(format)?],
+            )?;
+        }
         tx.commit()?;
         Ok(GuardedMerge::Merged(stats))
     }

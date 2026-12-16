@@ -4,21 +4,32 @@ use comfy_table::Table;
 use locust_core::database::{Database, GuardedMerge, MergeStats};
 use locust_core::models::StringEntry;
 
-/// The saved rows were made by another format, and this extraction has none of them.
+/// The saved translations were made by another format, and this extraction
+/// lacks them.
 #[derive(Debug)]
 struct OtherFormat {
     translations: usize,
+    recorded: Option<String>,
 }
 
 impl std::fmt::Display for OtherFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "None of the lines saved in the project database are in this extraction, so merging \
-             would delete its {} translation(s). If it was extracted as another format, pass that \
-             one with `--format`. Pass `-o <other.db>` to use another database, or `--force` to \
-             merge anyway.",
+            "{} saved translation(s) of the project database are not in this extraction, and \
+             merging it would lose them. ",
             self.translations
+        )?;
+        match &self.recorded {
+            Some(format) => write!(f, "They were extracted with `--format {format}`.")?,
+            None => write!(
+                f,
+                "If they were extracted as another format, pass that one with `--format`."
+            )?,
+        }
+        write!(
+            f,
+            " Pass `-o <other.db>` to use another database, or `--force` to merge anyway."
         )
     }
 }
@@ -48,14 +59,17 @@ fn merge_extracted(
             }
         }
     }
-    let merge = if preserve_missing {
-        db.merge_entries_preserving_missing(entries)?
-    } else {
-        match db.merge_extraction(format, entries, force)? {
-            GuardedMerge::Merged(merge) => merge,
-            GuardedMerge::Refused { translations } => {
-                return Err(OtherFormat { translations }.into())
+    let merge = match db.merge_extraction(format, entries, !preserve_missing, force)? {
+        GuardedMerge::Merged(merge) => merge,
+        GuardedMerge::Refused {
+            translations,
+            recorded,
+        } => {
+            return Err(OtherFormat {
+                translations,
+                recorded,
             }
+            .into())
         }
     };
     // The caller supplies the canonical selected path. For dry runs this only

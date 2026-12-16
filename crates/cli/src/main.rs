@@ -39,7 +39,8 @@ enum Commands {
         dry_run: bool,
         #[arg(
             long,
-            help = "Merge into a project database that records a different game"
+            help = "Merge into a project database that records a different game or format; the \
+                    translations that this extraction lacks are deleted"
         )]
         force: bool,
     },
