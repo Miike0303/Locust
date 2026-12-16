@@ -536,7 +536,7 @@ pub fn export_xliff(entries: &[StringEntry], source_lang: &str, target_lang: &st
             ""
         };
         xml.push_str(&format!(
-            "      <trans-unit id=\"{}\">\n",
+            "      <trans-unit id=\"{}\" xml:space=\"preserve\">\n",
             escape_xml(&entry.id)
         ));
         xml.push_str(&format!(
@@ -987,6 +987,8 @@ pub fn parse_import_catalog(
     content: &str,
     project: &ImportLanguagePair,
 ) -> Result<ParsedImportCatalog> {
+    // Notepad and several catalog editors start UTF-8 files with a byte order mark.
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let ((updates, skipped), languages) = match format {
         "po" => {
             let (entries, headers) = import_po_catalog(content)?;
@@ -1227,17 +1229,18 @@ pub fn po_entries_for_batch(entries: &[PoEntry]) -> (Vec<ImportedTranslation>, u
     (updates, skipped)
 }
 
-/// Same as [`po_entries_for_batch`]: empty or needs-review targets are skipped.
+/// Same as [`po_entries_for_batch`]: empty or unfinished targets are skipped.
+/// XLIFF 1.2 marks those `new` or `needs-*`; the other states are `translated`,
+/// `signed-off` and `final`.
 pub fn xliff_units_for_batch(units: &[XliffUnit]) -> (Vec<ImportedTranslation>, usize) {
     let mut skipped = 0usize;
     let mut updates = Vec::with_capacity(units.len());
     for unit in units {
-        if unit.target.is_empty()
-            || matches!(
-                unit.target_state.as_deref(),
-                Some("needs-review-translation" | "needs-review-adaptation" | "needs-review-l10n")
-            )
-        {
+        let unfinished = unit
+            .target_state
+            .as_deref()
+            .is_some_and(|state| state == "new" || state.starts_with("needs-"));
+        if unit.target.is_empty() || unfinished {
             skipped += 1;
             continue;
         }
@@ -2278,7 +2281,7 @@ msgstr "Hola"
         assert!(xliff.contains("<xliff version=\"1.2\""));
         assert!(xliff.contains("source-language=\"ja\""));
         assert!(xliff.contains("target-language=\"en\""));
-        assert!(xliff.contains("<trans-unit id=\"e1\">"));
+        assert!(xliff.contains("<trans-unit id=\"e1\" xml:space=\"preserve\">"));
         assert!(xliff.contains("<source>Hello</source>"));
         assert!(xliff.contains("<target>Hola</target>"));
     }
@@ -2320,6 +2323,26 @@ msgstr "Hola"
         assert_eq!(units[0].id, "id\r\r");
         assert_eq!(units[0].source, "A\nB\nC\rD\r\n&#13;");
         assert_eq!(units[0].target, "X\r\nY\r\nZ");
+    }
+
+    /// Without it, XML lets a translation editor trim and join the spaces and
+    /// line breaks of a message before it saves the file back.
+    #[test]
+    fn exported_units_ask_editors_to_keep_spaces_and_line_breaks() {
+        let entries = [
+            StringEntry::new("a", "  First line\n  Second line ", PathBuf::from("a.json")),
+            StringEntry::new("b", "plain", PathBuf::from("a.json")),
+        ];
+        let xml = export_xliff(&entries, "en", "es");
+        assert_eq!(xml.matches("<trans-unit ").count(), 2);
+        assert_eq!(
+            xml.matches("\" xml:space=\"preserve\">").count(),
+            2,
+            "{xml}"
+        );
+        let units = import_xliff(&xml).unwrap();
+        assert_eq!(units[0].source, entries[0].source);
+        assert_eq!(units[1].source, entries[1].source);
     }
 
     #[test]
@@ -2609,6 +2632,22 @@ msgstr "Hola"
         let (imported, skipped) = import_counts_after_batch(pre_skipped, updates.len(), 0);
         assert_eq!(imported, 0);
         assert_eq!(skipped, 3, "unknown id must count as skipped, not imported");
+    }
+
+    #[test]
+    fn catalogs_saved_with_a_byte_order_mark_import_like_the_plain_file() {
+        let project = import_pair("en", "es");
+        for format in ["po", "xliff", "tmx"] {
+            let content = language_catalog(format, "en", "es");
+            let plain = parse_import_catalog(format, &content, &project).unwrap();
+            assert!(!plain.updates.is_empty(), "{format}");
+            let marked =
+                parse_import_catalog(format, &format!("\u{feff}{content}"), &project).unwrap();
+            assert_eq!(marked.updates, plain.updates, "{format}");
+            assert_eq!(marked.skipped, plain.skipped, "{format}");
+            assert_eq!(marked.languages.source, plain.languages.source, "{format}");
+            assert_eq!(marked.languages.target, plain.languages.target, "{format}");
+        }
     }
 
     #[test]
