@@ -1281,7 +1281,7 @@ impl BackupManager {
             checked_absolute(&dest)?;
             if let Ok(meta) = fs::symlink_metadata(&dest) {
                 let expect_dir = matches!(entry, InventoryEntry::Directory);
-                if meta.is_dir() != expect_dir || (!expect_dir && meta.permissions().readonly()) {
+                if meta.is_dir() != expect_dir {
                     return Err(failure(format!(
                         "invalid restore destination: {}",
                         dest.display()
@@ -1298,6 +1298,7 @@ impl BackupManager {
             removed_directories: Vec::new(),
             kept: Vec::new(),
         };
+        let mut read_only = BTreeSet::new();
         for (rel, entry) in &inventory {
             let InventoryEntry::File { size, sha256 } = entry else {
                 continue;
@@ -1313,10 +1314,19 @@ impl BackupManager {
                     preview.recreated.push(path);
                 }
                 Err(error) => return Err(error.into()),
-                Ok(meta) if meta.len() != *size => preview.replaced.push(path),
-                Ok(_) => {
-                    let (digest, actual_size) = sha256_file(&dest)?;
-                    if actual_size == *size && digest == *sha256 {
+                Ok(meta) => {
+                    let identical =
+                        meta.len() == *size && sha256_file(&dest)? == (sha256.clone(), *size);
+                    if meta.permissions().readonly() {
+                        if !identical {
+                            return Err(failure(format!(
+                                "a read-only file blocks the restore; clear its read-only attribute and try again: {}",
+                                dest.display()
+                            )));
+                        }
+                        read_only.insert(rel);
+                    }
+                    if identical {
                         preview.identical.push(path);
                     } else {
                         preview.replaced.push(path);
@@ -1341,6 +1351,9 @@ impl BackupManager {
             return Ok(preview);
         }
         for (rel, entry) in &inventory {
+            if read_only.contains(rel) {
+                continue; // Windows cannot replace it, and it has the right content.
+            }
             let dest = destination(rel);
             checked_absolute(&dest)?;
             match entry {
@@ -2653,6 +2666,45 @@ mod tests {
             );
             assert!(game.join("patch.xp3").exists());
         }
+    }
+
+    #[test]
+    fn only_a_changed_read_only_file_blocks_a_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        // Games copied from a disc keep the read-only flag on every file.
+        for (name, text) in [("data.pak", "from a disc"), ("story.txt", "original")] {
+            fs::write(game.join(name), text).unwrap();
+        }
+        let set_read_only = |name: &str, value| {
+            let mut permissions = fs::metadata(game.join(name)).unwrap().permissions();
+            permissions.set_readonly(value);
+            fs::set_permissions(game.join(name), permissions).unwrap();
+        };
+        set_read_only("data.pak", true);
+        let manager = BackupManager::new(temp.path().join("backups"));
+        let backup = manager.create_backup(&game).unwrap();
+        fs::write(game.join("story.txt"), "translated").unwrap();
+
+        let preview = manager.preview_restore(&backup.id).unwrap();
+        assert_eq!(preview.replaced, [PathBuf::from("story.txt")]);
+        assert_eq!(preview.identical, [PathBuf::from("data.pak")]);
+        manager.restore(&backup.id).unwrap();
+        assert_eq!(fs::read(game.join("story.txt")).unwrap(), b"original");
+        let kept = fs::metadata(game.join("data.pak")).unwrap();
+        assert!(kept.permissions().readonly());
+
+        // One that needs its old content back still refuses, and says why.
+        set_read_only("data.pak", false);
+        fs::write(game.join("data.pak"), "edited").unwrap();
+        fs::write(game.join("story.txt"), "translated").unwrap();
+        set_read_only("data.pak", true);
+        let error = manager.restore(&backup.id).unwrap_err().to_string();
+        set_read_only("data.pak", false);
+        assert!(error.contains("read-only"), "{error}");
+        assert!(error.contains("data.pak"), "{error}");
+        assert_eq!(fs::read(game.join("story.txt")).unwrap(), b"translated");
     }
 
     #[test]
