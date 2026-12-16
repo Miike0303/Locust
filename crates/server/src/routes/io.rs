@@ -16,35 +16,37 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::{err, run_owned_project_operation, try_project_operation, ApiError, AppState};
+use crate::{
+    err, run_owned_project_operation, try_project_operation, ApiError, AppState, ProjectRead,
+};
 
 pub(crate) async fn list_validation_issues(
     State(state): State<Arc<AppState>>,
     Query(filter): Query<ValidationIssueFilter>,
 ) -> Result<Json<ValidationIssuesPage>, ApiError> {
-    let _guard = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
+    let read = ProjectRead::begin(&state)?;
     if state.current_project.read().await.is_none() {
         return Err(err(StatusCode::BAD_REQUEST, "no project open"));
     }
-    state
+    let page = state
         .db
         .list_validation_issues(&filter)
-        .map(Json)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    read.finish(&state, Json(page))
 }
 
 pub(crate) async fn validation_summary(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ValidationSummary>, ApiError> {
-    let _guard = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
+    let read = ProjectRead::begin(&state)?;
     if state.current_project.read().await.is_none() {
         return Err(err(StatusCode::BAD_REQUEST, "no project open"));
     }
-    state
+    let summary = state
         .db
         .validation_summary()
-        .map(Json)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    read.finish(&state, Json(summary))
 }
 
 #[derive(Deserialize)]

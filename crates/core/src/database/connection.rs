@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OpenFlags};
@@ -26,6 +27,7 @@ impl Database {
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Mutex::new(path.to_path_buf()),
+            generation: AtomicU64::new(0),
         };
         if let Err(error) = db.index_backup_references() {
             tracing::warn!(database = %path.display(), %error,
@@ -40,6 +42,7 @@ impl Database {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Mutex::new(path.to_path_buf()),
+            generation: AtomicU64::new(0),
         })
     }
 
@@ -93,6 +96,7 @@ impl Database {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Mutex::new(PathBuf::from(":memory:")),
+            generation: AtomicU64::new(0),
         })
     }
 
@@ -132,6 +136,14 @@ impl Database {
         let mut path = self.path.lock().unwrap();
         std::mem::swap(&mut *conn, &mut *lock_connection(&candidate.conn));
         *path = candidate_path;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Equal before and after several reads when all of them used the same
+    /// project: opening another one replaces the connection in between.
+    pub fn generation(&self) -> u64 {
+        let _conn = lock_connection(&self.conn);
+        self.generation.load(Ordering::SeqCst)
     }
 }
 

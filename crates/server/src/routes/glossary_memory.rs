@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
 
-use crate::{err, run_owned_project_operation, try_project_operation, ApiError, AppState};
+use crate::{
+    err, run_owned_project_operation, try_project_operation, ApiError, AppState, ProjectRead,
+};
 
 #[derive(Deserialize)]
 pub(crate) struct GlossaryQuery {
@@ -299,9 +301,9 @@ pub(crate) async fn memory_suggestions(
     Query(query): Query<MemorySuggestionsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Unlike the list reads, scoring spans multiple DB calls in a blocking
-    // worker. Keep project ownership so a destructive open cannot swap the
-    // connection between reading the entry and its project candidates.
-    let guard = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
+    // worker: an open may swap the connection between reading the entry and
+    // its project candidates.
+    let read = ProjectRead::begin(&state)?;
     if state.current_project.read().await.is_none() {
         return Err(err(StatusCode::BAD_REQUEST, "no project open"));
     }
@@ -309,8 +311,6 @@ pub(crate) async fn memory_suggestions(
         return Err(err(StatusCode::BAD_REQUEST, "lang_pair is required"));
     }
     tokio::task::spawn_blocking(move || {
-        // Keep ownership even when the HTTP caller cancels during scoring.
-        let _guard = guard;
         let entry = state
             .db
             .get_entry(&query.entry_id)
@@ -325,7 +325,10 @@ pub(crate) async fn memory_suggestions(
             0.6,
         )
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Ok(Json(serde_json::json!({ "suggestions": suggestions })))
+        read.finish(
+            &state,
+            Json(serde_json::json!({ "suggestions": suggestions })),
+        )
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -962,6 +965,41 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_save_is_accepted_while_background_reads_are_running() {
+        use crate::routes::{io, speakers};
+        use axum::extract::{Query, State};
+
+        let (_url, _h, state) = setup_with_state().await;
+        mark_project_open(&state).await;
+        let suggestions = super::memory_suggestions(
+            State(state.clone()),
+            Query(super::MemorySuggestionsQuery {
+                entry_id: "row".into(),
+                lang_pair: "en-es".into(),
+            }),
+        );
+        let owner = serde_json::json!({
+            "database_path": "a.db", "project_path": "game", "format_id": "renpy"
+        });
+        let speakers = speakers::list_speakers(
+            State(state.clone()),
+            Query(serde_json::from_value(owner).unwrap()),
+        );
+        let issues = io::list_validation_issues(State(state.clone()), Query(Default::default()));
+        let summary = io::validation_summary(State(state.clone()));
+
+        // Each read stops after its admission, waiting for the project info.
+        let project = state.current_project.write().await;
+        tokio::pin!(suggestions, speakers, issues, summary);
+        assert!(futures_util::poll!(&mut suggestions).is_pending());
+        assert!(futures_util::poll!(&mut speakers).is_pending());
+        assert!(futures_util::poll!(&mut issues).is_pending());
+        assert!(futures_util::poll!(&mut summary).is_pending());
+        assert!(crate::try_project_operation(&state).is_ok());
+        drop(project);
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::{err, try_project_operation, ApiError, AppState, ProjectInfo};
+use crate::{err, try_project_operation, ApiError, AppState, ProjectInfo, ProjectRead};
 
 /// Clients echo the exact project identity returned by project/current or open.
 #[derive(Deserialize)]
@@ -67,9 +67,10 @@ pub(crate) async fn list_speakers(
     State(state): State<Arc<AppState>>,
     Query(owner): Query<SpeakerProject>,
 ) -> Result<Json<SpeakerGroups>, ApiError> {
-    let _guard = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
+    let read = ProjectRead::begin(&state)?;
     let project = check_owner(&state, &owner).await?;
-    groups(&state, &project).map(Json)
+    let groups = groups(&state, &project)?;
+    read.finish(&state, Json(groups))
 }
 
 #[derive(Deserialize)]
