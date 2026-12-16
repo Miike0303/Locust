@@ -1524,7 +1524,7 @@ fn unity_row_identity(
             .ok_or_else(invalid)?;
         return Ok(Some(UnityRowIdentity {
             physical_path,
-            local_id: local_id.into(),
+            local_id: unity_place(local_id).into(),
             occurrence,
         }));
     }
@@ -1557,9 +1557,22 @@ fn unity_row_identity(
     };
     Ok(Some(UnityRowIdentity {
         physical_path,
-        local_id: local_id.into(),
+        local_id: unity_place(local_id).into(),
         occurrence,
     }))
+}
+
+/// `level0#offset_64#3` is the text at byte 64. The last number only counts the
+/// rows before it, so it changes when another version offers more or fewer.
+fn unity_place(local_id: &str) -> &str {
+    match local_id.rsplit_once('#') {
+        Some((place, count))
+            if place.contains("#offset_") && count.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            place
+        }
+        _ => local_id,
+    }
 }
 
 enum ImportDecision {

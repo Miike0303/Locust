@@ -419,6 +419,52 @@ async fn non_unity_rows_retain_existing_id_based_merge_semantics() {
     assert_saved(&f.db.get_entry(&saved.id).unwrap().unwrap(), &saved);
 }
 
+/// The id of a byte-scan row ends with the number of rows before it. A version
+/// that offers more fields of a file changes that number, not the place.
+#[tokio::test]
+async fn byte_scan_rows_keep_their_translation_when_more_rows_come_first() {
+    let row = |offset: usize, count: usize, text: &str| {
+        let id = format!("level0#offset_{offset}#{count}");
+        let file = PathBuf::from("Test_Data/level0");
+        let mut entry = StringEntry::new(&id, text, file).with_format_id("unity");
+        let identity = serde_json::json!({
+            "version": 1,
+            "physical_path": "Test_Data/level0",
+            "local_id": id,
+            "occurrence": 0,
+        });
+        entry.metadata.insert("unity_identity".into(), identity);
+        entry.metadata.insert("unity_local_id".into(), id.into());
+        entry
+    };
+    for saved_by_an_old_version in [false, true] {
+        let f = Fixture::new();
+        let mut rows = vec![row(64, 0, "Welcome traveler!"), row(96, 1, "See you later")];
+        if saved_by_an_old_version {
+            strip_identity(&mut rows);
+        }
+        f.db.save_entries(&rows).unwrap();
+        let first = f.translate("level0#offset_64#0", "¡Bienvenido!").await;
+        let second = f.translate("level0#offset_96#1", "Hasta luego").await;
+        let incoming = [
+            row(32, 0, "Once upon a time"),
+            row(64, 1, "Welcome traveler!"),
+            row(96, 2, "See you later"),
+        ];
+        let stats = f.db.merge_entries(&incoming).unwrap();
+        assert_eq!(
+            (stats.added, stats.removed, stats.lost_translations),
+            (1, 0, 0)
+        );
+        assert_saved(&f.db.get_entry(&first.id).unwrap().unwrap(), &first);
+        assert_saved(&f.db.get_entry(&second.id).unwrap().unwrap(), &second);
+        // Another place in the file is another text.
+        let moved = [row(68, 0, "Welcome traveler!"), row(96, 1, "See you later")];
+        let stats = f.db.merge_entries(&moved).unwrap();
+        assert_eq!((stats.removed, stats.lost_translations), (2, 1));
+    }
+}
+
 #[tokio::test]
 async fn occurrences_keep_identical_fields_in_one_file_separate() {
     let f = Fixture::new();
