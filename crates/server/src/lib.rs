@@ -240,6 +240,7 @@ pub(crate) struct ProjectRead {
 
 impl ProjectRead {
     pub(crate) fn begin(state: &AppState) -> Result<Self, ApiError> {
+        // Before the check: an open that ends between the two changes it.
         let generation = state.db.generation();
         let refusal = if active_translation_job(state).is_some() {
             TRANSLATION_IN_FLIGHT_MESSAGE
@@ -777,8 +778,9 @@ async fn guard_local_client(
 
 // ─── Router ────────────────────────────────────────────────────────────────
 
-/// Request body cap for catalog imports (PO/XLIFF/TMX text sent by the browser UI).
-/// Whole-project catalogs outgrow axum's 2 MB default; every other route keeps it.
+/// Request body cap for catalog imports (PO/XLIFF/TMX text sent by the browser UI)
+/// and for bulk row edits. A whole project outgrows axum's 2 MB default; every
+/// other route keeps it.
 pub const IMPORT_BODY_LIMIT: usize = 64 << 20;
 
 fn import_body_limit() -> axum::extract::DefaultBodyLimit {

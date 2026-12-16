@@ -39,7 +39,7 @@ pub(crate) use types::TranslationSaveGuard;
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     path: Mutex<PathBuf>,
-    /// Bumped when another project replaces the live connection.
+    /// Changes each time the live connection is replaced.
     generation: AtomicU64,
 }
 

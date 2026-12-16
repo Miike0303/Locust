@@ -170,6 +170,18 @@ for (const changed of [{ database_path: "C:/other.db" }, { path: "C:/other" }, {
   });
 }
 
+test("a list that was read before a save does not bring the old note back", async () => {
+  seed(); select(); edit("New note");
+  let answer = (_: typeof groups) => {};
+  const older = client.fetchQuery({
+    queryKey: ["speakers", draftProjectKey(project)],
+    queryFn: () => new Promise<typeof groups>(resolve => { answer = resolve; }),
+  }).catch(() => {});
+  await button("speakers.save").props.onClick();
+  answer(groups); await older;
+  assert.match(html(), />New note<\/textarea>/);
+});
+
 test("pending note survives actual selected-editor unmount/remount and completion updates the visible note", async () => {
   seed(); select(); edit("Saved Alice note"); h.defer = true;
   const saving = button("speakers.save").props.onClick();

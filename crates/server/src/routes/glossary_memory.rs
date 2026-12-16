@@ -310,25 +310,33 @@ pub(crate) async fn memory_suggestions(
     if query.lang_pair.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "lang_pair is required"));
     }
-    tokio::task::spawn_blocking(move || {
-        let entry = state
-            .db
-            .get_entry(&query.entry_id)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, "entry not found"))?;
-        let suggestions = fuzzy_suggestions(
-            &entry,
-            &query.lang_pair,
-            &state.db,
-            &state.global_memory,
-            5,
-            0.6,
-        )
+    // A request that is cancelled cannot stop its scan of the memory. Moving
+    // quickly through the rows must not pile the scans up.
+    static SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let scan = SCANS
+        .acquire()
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        read.finish(
-            &state,
-            Json(serde_json::json!({ "suggestions": suggestions })),
-        )
+    tokio::task::spawn_blocking(move || {
+        let _scan = scan;
+        let suggest = || -> Result<_, ApiError> {
+            let entry = state
+                .db
+                .get_entry(&query.entry_id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+                .ok_or_else(|| err(StatusCode::NOT_FOUND, "entry not found"))?;
+            fuzzy_suggestions(
+                &entry,
+                &query.lang_pair,
+                &state.db,
+                &state.global_memory,
+                5,
+                0.6,
+            )
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
+        };
+        let suggestions = read.finish(&state, suggest())??;
+        Ok(Json(serde_json::json!({ "suggestions": suggestions })))
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -1000,6 +1008,43 @@ mod tests {
         assert!(futures_util::poll!(&mut summary).is_pending());
         assert!(crate::try_project_operation(&state).is_ok());
         drop(project);
+    }
+
+    #[tokio::test]
+    async fn a_read_is_refused_when_a_project_was_opened_meanwhile() {
+        use crate::routes::io;
+        use axum::extract::{Query, State};
+
+        let (_url, _h, state) = setup_with_state().await;
+        mark_project_open(&state).await;
+        let suggestions = super::memory_suggestions(
+            State(state.clone()),
+            Query(super::MemorySuggestionsQuery {
+                entry_id: "row".into(),
+                lang_pair: "en-es".into(),
+            }),
+        );
+        let issues = io::list_validation_issues(State(state.clone()), Query(Default::default()));
+        let summary = io::validation_summary(State(state.clone()));
+
+        // Each read is admitted, and then waits for the project info.
+        let project = state.current_project.write().await;
+        tokio::pin!(suggestions, issues, summary);
+        assert!(futures_util::poll!(&mut suggestions).is_pending());
+        assert!(futures_util::poll!(&mut issues).is_pending());
+        assert!(futures_util::poll!(&mut summary).is_pending());
+        state.db.reopen(std::path::Path::new(":memory:")).unwrap();
+        drop(project);
+        // The row is missing too, but only because the project is another one.
+        for error in [
+            suggestions.await.err(),
+            issues.await.err(),
+            summary.await.err(),
+        ] {
+            let (status, message) = error.unwrap();
+            assert_eq!(status, StatusCode::CONFLICT, "{message}");
+            assert_eq!(message, "project changed while reading; retry");
+        }
     }
 
     #[tokio::test]

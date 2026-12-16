@@ -139,10 +139,10 @@ impl Database {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Equal before and after several reads when all of them used the same
-    /// project: opening another one replaces the connection in between.
+    /// When this is equal before and after several reads, all of them used the
+    /// same connection. Opening a project replaces it, also the same project.
     pub fn generation(&self) -> u64 {
-        let _conn = lock_connection(&self.conn);
+        // No lock: it changes before the new connection can be used.
         self.generation.load(Ordering::SeqCst)
     }
 }
@@ -158,6 +158,18 @@ mod tests {
     use super::super::tests::{make_entry, recording_tempdir};
     use super::super::EntryFilter;
     use super::*;
+
+    #[test]
+    fn generation_changes_only_when_the_live_connection_is_replaced() {
+        let dir = recording_tempdir();
+        let db = Database::open(&dir.path().join("a.db")).unwrap();
+        let first = db.generation();
+        db.save_entries(&[make_entry("row", "Hello")]).unwrap();
+        assert_eq!(db.generation(), first);
+        // Reopening the same file is a replacement too: rows may differ.
+        db.reopen(&dir.path().join("a.db")).unwrap();
+        assert_ne!(db.generation(), first);
+    }
 
     #[test]
     fn test_open_in_memory() {
