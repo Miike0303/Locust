@@ -58,7 +58,7 @@ pub struct Extraction {
     pub entries: Vec<StringEntry>,
     pub warnings: Vec<String>,
     /// Only a complete extraction authorizes removing saved rows absent here.
-    /// A complete empty result therefore removes all saved rows, as before.
+    /// A complete empty result therefore removes all saved rows of its format.
     pub complete: bool,
 }
 

@@ -4,7 +4,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AppConfig;
-use crate::database::{fold_path_case, path_identity_key, sha256_hex, Database};
+use crate::database::{fold_path_case, path_identity_key, sha256_hex, Database, GuardedMerge};
 use crate::error::{LocustError, Result};
 use crate::extraction::{resolve_game_root, FormatRegistry};
 use crate::file_identity::same_file;
@@ -525,6 +525,32 @@ fn foreign_project_db_error(path: &Path) -> LocustError {
     ))
 }
 
+/// The saved project was made with another format (see
+/// [`Database::merge_extraction`]). Opening it with this one would lose saved
+/// work, so say how to get either outcome. The text says "engine", like the
+/// desktop: that reads "format" next to "detect", which a folder name can hold,
+/// as a failed detection.
+fn other_engine_error(
+    database_path: &Path,
+    translations: usize,
+    engine: &str,
+    recorded: Option<&str>,
+) -> LocustError {
+    let before = match recorded {
+        Some(recorded) => format!("This project was made with {recorded}: open the game with it"),
+        None => "If you opened the game with another engine before, choose that one".to_string(),
+    };
+    LocustError::IoError(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "opening this game with the {engine} engine would lose {translations} saved \
+             translation(s). Nothing was changed. {before}, or open the project file itself to \
+             keep working on it: {}. To start over, close the project and move that file first.",
+            database_path.display()
+        ),
+    ))
+}
+
 fn same_saved_db(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
@@ -683,10 +709,28 @@ fn open_project_with(
     {
         return Err(foreign_project_db_error(&database_path));
     }
-    let merge = if extraction.complete {
-        candidate.merge_entries(&extraction.entries)?
-    } else {
-        candidate.merge_entries_preserving_missing(&extraction.entries)?
+    let merge = match candidate.merge_extraction(
+        &format_id,
+        &extraction.entries,
+        extraction.complete,
+        false,
+    )? {
+        GuardedMerge::Merged(merge) => merge,
+        GuardedMerge::Refused {
+            translations,
+            recorded,
+        } => {
+            let recorded = recorded.map(|id| match registry.get(&id) {
+                Some(plugin) => plugin.name().to_string(),
+                None => id,
+            });
+            return Err(other_engine_error(
+                &database_path,
+                translations,
+                &format_name,
+                recorded.as_deref(),
+            ));
+        }
     };
     candidate.set_project_metadata(
         "extraction_warnings",
@@ -1065,6 +1109,85 @@ mod tests {
                 let recent = open_recent_project_with(&live, &reg, game, None, &config).unwrap();
                 assert_eq!(&recent.database_path, db_path);
             }
+        }
+    }
+
+    /// Reads the same folder as `TsvPlugin` with row ids of its own, like a
+    /// second engine that also accepts the game.
+    struct OtherFormatPlugin;
+
+    impl FormatPlugin for OtherFormatPlugin {
+        fn id(&self) -> &str {
+            "other-test"
+        }
+        fn name(&self) -> &str {
+            "Other Test"
+        }
+        fn supported_extensions(&self) -> &[&str] {
+            &[".other"]
+        }
+        fn detect(&self, _path: &Path) -> bool {
+            false
+        }
+        fn extract(&self, path: &Path) -> Result<Vec<StringEntry>> {
+            let text = std::fs::read_to_string(path.join("extract.other")).unwrap_or_default();
+            Ok(text
+                .lines()
+                .map(|line| StringEntry::new(format!("other:{line}"), line, path.to_path_buf()))
+                .collect())
+        }
+        fn inject(&self, _path: &Path, _entries: &[StringEntry]) -> Result<InjectionReport> {
+            unreachable!("this format only extracts")
+        }
+    }
+
+    #[tokio::test]
+    async fn opening_a_game_as_another_format_never_deletes_saved_translations() {
+        let mut reg = registry();
+        reg.register(Box::new(OtherFormatPlugin));
+        // The other format finds nothing here, or only text the project never saw.
+        for other_rows in ["", "Menu\n"] {
+            let fixture = tempfile::tempdir().unwrap();
+            let config = fixture.path().join("config");
+            let game = w10_game(fixture.path(), "Game", "hero\tHello\nmage\tSpell");
+            std::fs::write(game.join("extract.other"), other_rows).unwrap();
+            let live = Database::open_in_memory().unwrap();
+            let open = |format| open_project_with(&live, &reg, &game, format, &config, |_| true);
+            let first = open(None).unwrap();
+
+            // Without translations there is nothing to lose: a wrong first choice
+            // of format is corrected by opening the game again.
+            assert_eq!(open(Some("other-test")).unwrap().removed, 2);
+            assert_eq!(open(None).unwrap().added, 2);
+
+            live.save_translation("hero", "Hola", "manual")
+                .await
+                .unwrap();
+            live.update_entry_status("hero", StringStatus::Approved)
+                .await
+                .unwrap();
+            let error = open(Some("other-test")).unwrap_err().to_string();
+            assert!(error.contains("1 saved translation(s)"), "{error}");
+            let wrong = error.find("Other Test").unwrap();
+            let right = error.find(&first.format_name).unwrap();
+            assert!(wrong < right, "{error}");
+            // The desktop reads "detect" and "format" as a failed detection, and
+            // the folder name can bring the first one.
+            assert!(!error.contains("format"), "{error}");
+            assert!(
+                error.contains(&first.database_path.display().to_string()),
+                "{error}"
+            );
+
+            // The live project and the file on disk keep every row.
+            let saved = Database::read_project_snapshot(&first.database_path).unwrap();
+            for db in [&live, &saved] {
+                assert_eq!(db.get_stats().unwrap().total, 2);
+                let hero = db.get_entry("hero").unwrap().unwrap();
+                assert_eq!(hero.translation.as_deref(), Some("Hola"));
+                assert_eq!(hero.status, StringStatus::Approved);
+            }
+            assert_eq!(open(None).unwrap().preserved_translations, 1);
         }
     }
 

@@ -1,12 +1,45 @@
 use std::path::{Path, PathBuf};
 
 use comfy_table::Table;
-use locust_core::database::{Database, MergeStats};
+use locust_core::database::{Database, GuardedMerge, MergeStats};
 use locust_core::models::StringEntry;
+
+/// The saved translations were made by another format, and this extraction
+/// lacks them.
+#[derive(Debug)]
+struct OtherFormat {
+    translations: usize,
+    recorded: Option<String>,
+}
+
+impl std::fmt::Display for OtherFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} saved translation(s) of the project database are not in this extraction, and \
+             merging it would lose them. ",
+            self.translations
+        )?;
+        match &self.recorded {
+            Some(format) => write!(f, "They were extracted with `--format {format}`.")?,
+            None => write!(
+                f,
+                "If they were extracted as another format, pass that one with `--format`."
+            )?,
+        }
+        write!(
+            f,
+            " Pass `-o <other.db>` to use another database, or `--force` to merge anyway."
+        )
+    }
+}
+
+impl std::error::Error for OtherFormat {}
 
 fn merge_extracted(
     db: &Database,
     game_root: &Path,
+    format: &str,
     entries: &[StringEntry],
     preserve_missing: bool,
     force: bool,
@@ -26,10 +59,18 @@ fn merge_extracted(
             }
         }
     }
-    let merge = if preserve_missing {
-        db.merge_entries_preserving_missing(entries)?
-    } else {
-        db.merge_entries(entries)?
+    let merge = match db.merge_extraction(format, entries, !preserve_missing, force)? {
+        GuardedMerge::Merged(merge) => merge,
+        GuardedMerge::Refused {
+            translations,
+            recorded,
+        } => {
+            return Err(OtherFormat {
+                translations,
+                recorded,
+            }
+            .into())
+        }
     };
     // The caller supplies the canonical selected path. For dry runs this only
     // updates the disposable snapshot, including when adopting a legacy DB.
@@ -54,6 +95,7 @@ fn preview_extract_merge_in(
     scratch_path: &Path,
     db_path: &Path,
     game_root: &Path,
+    format: &str,
     entries: &[StringEntry],
     preserve_missing: bool,
     force: bool,
@@ -62,7 +104,24 @@ fn preview_extract_merge_in(
         Database::snapshot_existing(db_path, scratch_path)?;
     }
     let scratch = Database::open(scratch_path)?;
-    merge_extracted(&scratch, game_root, entries, preserve_missing, force)
+    let merge = |force| {
+        merge_extracted(
+            &scratch,
+            game_root,
+            format,
+            entries,
+            preserve_missing,
+            force,
+        )
+    };
+    match merge(force) {
+        // A refused merge writes nothing: show what `--force` would do.
+        Err(error) if error.is::<OtherFormat>() => {
+            eprintln!("warning: {error} A real extract would stop here.");
+            merge(true)
+        }
+        merged => merged,
+    }
 }
 
 /// Run the same merge a real extract would, against a scratch database.
@@ -70,6 +129,7 @@ fn preview_extract_merge_in(
 fn preview_extract_merge(
     db_path: &Path,
     game_root: &Path,
+    format: &str,
     entries: &[StringEntry],
     preserve_missing: bool,
     force: bool,
@@ -80,6 +140,7 @@ fn preview_extract_merge(
         &scratch_path,
         db_path,
         game_root,
+        format,
         entries,
         preserve_missing,
         force,
@@ -193,10 +254,24 @@ fn cmd_extract_with_registry(
 
     let preserve_missing = !extraction.complete;
     let merge = if dry_run {
-        preview_extract_merge(&db_path, &game_root, &entries, preserve_missing, force)?
+        preview_extract_merge(
+            &db_path,
+            &game_root,
+            plugin.id(),
+            &entries,
+            preserve_missing,
+            force,
+        )?
     } else {
         let db = Database::open(&db_path)?;
-        let merge = merge_extracted(&db, &game_root, &entries, preserve_missing, force)?;
+        let merge = merge_extracted(
+            &db,
+            &game_root,
+            plugin.id(),
+            &entries,
+            preserve_missing,
+            force,
+        )?;
         db.set_project_metadata(
             "extraction_warnings",
             &serde_json::json!(extraction_warnings),
@@ -420,7 +495,7 @@ mod tests {
                 .unwrap();
             let before = serde_json::to_value(db.get_entry("a").unwrap()).unwrap();
             let entries = [StringEntry::new("b", "Welcome!", "b.rpy".into())];
-            let result = merge_extracted(&db, &b, &entries, preserve_missing, false);
+            let result = merge_extracted(&db, &b, "renpy", &entries, preserve_missing, false);
             assert!(result.is_err(), "foreign extraction unexpectedly merged");
             let error = result.unwrap_err().to_string();
             for root in [&a, &b] {
@@ -446,9 +521,9 @@ mod tests {
         let before = fs::read(&saved).unwrap();
         let entries = [StringEntry::new("b", "Welcome!", "b.rpy".into())];
         let root = b.canonicalize().unwrap();
-        assert!(preview_extract_merge(&saved, &root, &entries, false, false).is_err());
+        assert!(preview_extract_merge(&saved, &root, "renpy", &entries, false, false).is_err());
         assert_eq!(fs::read(&saved).unwrap(), before);
-        let preview = preview_extract_merge(&saved, &root, &entries, false, true).unwrap();
+        let preview = preview_extract_merge(&saved, &root, "renpy", &entries, false, true).unwrap();
         assert_eq!(preview.added, 1);
         assert_eq!(preview.removed, 1);
         assert_eq!(preview.lost_translations, 1);
@@ -471,7 +546,8 @@ mod tests {
             }
             let before = db.get_entries(&EntryFilter::default()).unwrap();
             let root = a.canonicalize().unwrap();
-            let merge = merge_extracted(&db, &root, &before, false, kind == "force").unwrap();
+            let merge =
+                merge_extracted(&db, &root, "renpy", &before, false, kind == "force").unwrap();
             assert_eq!(merge.preserved_translations, 1, "{kind}");
             assert_eq!(
                 serde_json::to_value(db.get_entries(&EntryFilter::default()).unwrap()).unwrap(),

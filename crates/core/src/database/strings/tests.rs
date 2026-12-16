@@ -1032,6 +1032,141 @@ fn shared_textasset_corrupt_missing_and_oversized_blobs_fail_closed() {
 }
 
 #[tokio::test]
+async fn an_extraction_replaces_saved_work_only_of_its_own_format() {
+    let merged = |outcome| match outcome {
+        GuardedMerge::Merged(stats) => stats,
+        refused => panic!("{refused:?}"),
+    };
+    let refused = |translations, recorded: Option<&str>| GuardedMerge::Refused {
+        translations,
+        recorded: recorded.map(str::to_string),
+    };
+    let rows = [make_entry("hero", "Hello"), make_entry("mage", "Spell")];
+    let menu = [make_entry("menu", "Start")];
+    // The rows are known to be of another format, or were saved before Locust
+    // recorded which format made them.
+    for recorded in [true, false] {
+        let db = Database::open_in_memory().unwrap();
+        if recorded {
+            assert_eq!(
+                merged(db.merge_extraction("first", &rows, true, false).unwrap()).added,
+                2
+            );
+        } else {
+            db.save_entries(&rows).unwrap();
+        }
+        assert!(db.save_translation("hero", "Hola", "mock").await.unwrap());
+        assert!(db.save_translation("mage", "Magia", "mock").await.unwrap());
+        let before = db.get_entries(&EntryFilter::default()).unwrap();
+        // A partial extraction deletes nothing, but the rows it adds would make
+        // this a project of two formats, and each would delete the other's work.
+        for (incoming, complete) in [(&[][..], true), (&menu, true), (&menu, false)] {
+            assert_eq!(
+                db.merge_extraction("second", incoming, complete, false)
+                    .unwrap(),
+                refused(2, recorded.then_some("first"))
+            );
+            assert_eq!(
+                serde_json::to_value(db.get_entries(&EntryFilter::default()).unwrap()).unwrap(),
+                serde_json::to_value(&before).unwrap(),
+                "a refused merge writes nothing"
+            );
+        }
+
+        // Some translated row survives, so this is an ordinary refresh.
+        let stats = merged(
+            db.merge_extraction("first", &rows[1..], true, false)
+                .unwrap(),
+        );
+        assert_eq!((stats.removed, stats.lost_translations), (1, 1));
+        // From here on the format is known: its own extraction is authoritative,
+        // even when it finds nothing.
+        assert_eq!(
+            merged(db.merge_extraction("first", &[], true, false).unwrap()).lost_translations,
+            1
+        );
+        // Without translations there is no work to lose.
+        db.merge_extraction("first", &rows, true, false).unwrap();
+        assert_eq!(
+            merged(db.merge_extraction("second", &menu, true, false).unwrap()).removed,
+            2
+        );
+        // Force replaces the rows of another format.
+        assert!(db.save_translation("menu", "Inicio", "mock").await.unwrap());
+        assert_eq!(
+            merged(db.merge_extraction("first", &rows, true, true).unwrap()).lost_translations,
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_partial_extraction_also_says_which_format_made_the_rows() {
+    let merged = |outcome| match outcome {
+        GuardedMerge::Merged(stats) => stats,
+        refused => panic!("{refused:?}"),
+    };
+    let rows = [make_entry("hero", "Hello"), make_entry("mage", "Spell")];
+    let menu = [make_entry("menu", "Start")];
+
+    // The wrong format was opened first and left its untranslated rows behind.
+    // They must not let it delete what the right one translated since.
+    let db = Database::open_in_memory().unwrap();
+    merged(db.merge_extraction("wrong", &rows, true, false).unwrap());
+    assert_eq!(
+        merged(db.merge_extraction("right", &menu, false, false).unwrap()).added,
+        1
+    );
+    assert!(db.save_translation("menu", "Inicio", "mock").await.unwrap());
+    assert_eq!(
+        db.merge_extraction("wrong", &rows, true, false).unwrap(),
+        GuardedMerge::Refused {
+            translations: 1,
+            recorded: Some("right".into())
+        }
+    );
+    assert_eq!(db.get_stats().unwrap().total, 3);
+    // The right one still removes the leftovers once it reads every file, also
+    // when that leaves nothing.
+    assert_eq!(
+        merged(db.merge_extraction("right", &menu, true, false).unwrap()).removed,
+        2
+    );
+    assert_eq!(
+        merged(db.merge_extraction("right", &[], true, false).unwrap()).lost_translations,
+        1
+    );
+
+    // Forcing a partial extraction keeps the translations of the other format,
+    // so a later complete one must still ask before it removes them.
+    let db = Database::open_in_memory().unwrap();
+    merged(db.merge_extraction("first", &rows, true, false).unwrap());
+    assert!(db.save_translation("hero", "Hola", "mock").await.unwrap());
+    merged(db.merge_extraction("second", &menu, false, true).unwrap());
+    assert!(matches!(
+        db.merge_extraction("second", &menu, true, false).unwrap(),
+        GuardedMerge::Refused {
+            translations: 1,
+            ..
+        }
+    ));
+
+    // An older project opens as before when no file of the game can be read.
+    let db = Database::open_in_memory().unwrap();
+    db.save_entries(&rows).unwrap();
+    assert!(db.save_translation("hero", "Hola", "mock").await.unwrap());
+    let stats = merged(db.merge_extraction("second", &[], false, false).unwrap());
+    assert_eq!((stats.removed, stats.preserved_translations), (0, 0));
+    assert!(matches!(
+        db.merge_extraction("second", &menu, true, false).unwrap(),
+        GuardedMerge::Refused {
+            translations: 1,
+            recorded: None
+        }
+    ));
+}
+
+#[tokio::test]
 async fn test_merge_entries_preserves_translations_and_status() {
     let db = Database::open_in_memory().unwrap();
     let mut first = make_entry("hero", "Hello");

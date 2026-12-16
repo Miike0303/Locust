@@ -401,6 +401,57 @@ async fn cli_extract_dry_run_previews_lost_translations_without_writing() {
     assert!(db.get_entry("script.rpy#3").unwrap().is_none());
 }
 
+#[tokio::test]
+async fn cli_extract_as_another_format_keeps_saved_translations_unless_forced() {
+    let dir = renpy_fixture();
+    fs::write(
+        dir.path().join("index.html"),
+        "<html><body><p>Read me first</p></body></html>",
+    )
+    .unwrap();
+    let project = dir.path().join("project.db");
+    extract(dir.path(), &project);
+    let db = Database::open(&project).unwrap();
+    let saved = approve(&db, "script.rpy#2", "¡Hola, mundo!").await;
+    drop(db);
+
+    let as_html = |extra: &[&str]| {
+        let mut cmd = locust();
+        cmd.args(["extract", "--format", "html-game", "-o"])
+            .arg(&project)
+            .args(extra)
+            .arg(dir.path());
+        cmd.assert()
+    };
+    let before = db_fingerprints(&project);
+    for (extra, refused) in [(&[][..], true), (&["--dry-run"], false)] {
+        let run = as_html(extra);
+        let output = if refused {
+            run.failure()
+        } else {
+            run.success()
+        };
+        let output = output.get_output().clone();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("1 saved translation(s)"), "{stderr}");
+        assert!(stderr.contains("`--format renpy`"), "{stderr}");
+        assert!(stderr.contains("--force"), "{stderr}");
+        // The preview shows the loss that the refusal prevents.
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.contains("Translations lost"), !refused, "{stdout}");
+    }
+    let db = Database::open(&project).unwrap();
+    let kept = db.get_entry(&saved.id).unwrap().unwrap();
+    assert_eq!(kept.translation, saved.translation);
+    assert_eq!(kept.status, StringStatus::Approved);
+    drop(db);
+    assert_eq!(db_fingerprints(&project)[0], before[0]);
+
+    as_html(&["--force"]).success();
+    let db = Database::open(&project).unwrap();
+    assert!(db.get_entry(&saved.id).unwrap().is_none());
+}
+
 #[test]
 fn cli_extract_dry_run_missing_output_creates_no_file() {
     let dir = renpy_fixture();

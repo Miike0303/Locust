@@ -139,6 +139,19 @@ pub struct MergeStats {
     pub lost_translations: usize,
 }
 
+/// Result of [`super::Database::merge_extraction`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuardedMerge {
+    Merged(MergeStats),
+    /// The extraction is of another format than the saved work and lacks
+    /// `translations` of its translated rows. Nothing was written.
+    Refused {
+        translations: usize,
+        /// Format that made the saved rows, when the project knows it.
+        recorded: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProjectStats {
     pub total: usize,
