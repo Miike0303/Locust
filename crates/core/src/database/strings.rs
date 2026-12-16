@@ -1104,12 +1104,36 @@ impl Database {
             entry.metadata.get("format_id").and_then(|v| v.as_str()) == Some("unity")
                 && entry.metadata.contains_key("unity_identity")
         });
+        let identities = entries
+            .iter()
+            .map(|entry| {
+                if !reconcile_unity {
+                    return Ok(None);
+                }
+                let file_path = entry.file_path.to_string_lossy();
+                unity_row_identity(&entry.id, &file_path, &entry.metadata, false)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let present: HashSet<&str> = identities
+            .iter()
+            .flatten()
+            .map(|identity| identity.physical_path.as_str())
+            .collect();
         let mut unity_existing: HashMap<UnityRowIdentity, Vec<&String>> = HashMap::new();
+        // Saved rows of files that are no longer at their path: the same file of
+        // the same game can be in another folder now.
+        let mut unity_moved: HashMap<UnityRowIdentity, Vec<&String>> = HashMap::new();
         let mut skipped_saved_ids = HashSet::new();
         if reconcile_unity {
             for (id, old) in &existing {
                 match unity_row_identity(id, &old.file_path, &old.metadata, true) {
-                    Ok(Some(identity)) => unity_existing.entry(identity).or_default().push(id),
+                    Ok(Some(identity)) => {
+                        if !present.contains(identity.physical_path.as_str()) {
+                            let in_game = identity.inside_the_game();
+                            unity_moved.entry(in_game).or_default().push(id);
+                        }
+                        unity_existing.entry(identity).or_default().push(id);
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         // Saved metadata can predate the current plugin. Leave
@@ -1124,17 +1148,7 @@ impl Database {
         let mut unity_incoming = HashSet::new();
         let mut replaced_ids = HashSet::new();
         let mut conflicting_ids = HashSet::new();
-        for entry in entries {
-            let identity = if reconcile_unity {
-                unity_row_identity(
-                    &entry.id,
-                    &entry.file_path.to_string_lossy(),
-                    &entry.metadata,
-                    false,
-                )?
-            } else {
-                None
-            };
+        for (entry, identity) in entries.iter().zip(&identities) {
             let id = if let Some(identity) = identity {
                 if !unity_incoming.insert(identity.clone()) {
                     return Err(LocustError::Other(anyhow::anyhow!(
@@ -1142,7 +1156,10 @@ impl Database {
                         entry.id
                     )));
                 }
-                match unity_existing.get(&identity).map(Vec::as_slice) {
+                let saved = unity_existing
+                    .get(identity)
+                    .or_else(|| unity_moved.get(&identity.inside_the_game()));
+                match saved.map(Vec::as_slice) {
                     Some([id]) => (*id).clone(),
                     Some(_) => {
                         // Historical partial extractions may have saved both
@@ -1187,7 +1204,7 @@ impl Database {
                 }
             }
         }
-        drop(unity_existing);
+        drop((unity_existing, unity_moved));
 
         // A pivot DB's source is semantic text, so a fresh extraction may only
         // refresh locators after every existing row proves the same untouched
@@ -1487,6 +1504,20 @@ struct UnityRowIdentity {
     occurrence: u64,
 }
 
+impl UnityRowIdentity {
+    /// Without the folders above `Game_Data`, which holds every file of a Unity
+    /// game: they change when the game is moved, or opened by a relative path.
+    fn inside_the_game(&self) -> Self {
+        let path = self.physical_path.as_str();
+        let data = path.rmatch_indices("_Data/").next();
+        let start = data.map_or(0, |(end, _)| path[..end].rfind('/').map_or(0, |i| i + 1));
+        Self {
+            physical_path: path[start..].into(),
+            ..self.clone()
+        }
+    }
+}
+
 fn unity_row_identity(
     id: &str,
     file_path: &str,
@@ -1565,14 +1596,12 @@ fn unity_row_identity(
 /// `level0#offset_64#3` is the text at byte 64. The last number only counts the
 /// rows before it, so it changes when another version offers more or fewer.
 fn unity_place(local_id: &str) -> &str {
-    match local_id.rsplit_once('#') {
-        Some((place, count))
-            if place.contains("#offset_") && count.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            place
-        }
-        _ => local_id,
-    }
+    let is_number = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    let parts = local_id.rsplit_once('#').and_then(|(place, count)| {
+        let (_, offset) = place.rsplit_once("#offset_")?;
+        (is_number(offset) && is_number(count)).then_some(place)
+    });
+    parts.unwrap_or(local_id)
 }
 
 enum ImportDecision {

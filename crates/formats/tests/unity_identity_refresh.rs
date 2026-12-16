@@ -419,6 +419,72 @@ async fn non_unity_rows_retain_existing_id_based_merge_semantics() {
     assert_saved(&f.db.get_entry(&saved.id).unwrap().unwrap(), &saved);
 }
 
+/// Rows record the full path of their file. Opening the project after the game
+/// folder was moved, or through another spelling of its path, deleted every
+/// translation.
+#[tokio::test]
+async fn translations_follow_a_moved_game() {
+    for saved_by_an_old_version in [false, true] {
+        let mut f = Fixture::new();
+        f.mesh("A.assets", "Welcome traveler!");
+        f.mesh("B.assets", "Welcome traveler!");
+        f.script("chapter", "See you later");
+        let mut rows = f.extract();
+        if saved_by_an_old_version {
+            strip_identity(&mut rows);
+        }
+        f.db.save_entries(&rows).unwrap();
+        let mut saved = Vec::new();
+        for (file, text) in [
+            ("A.assets", "¡Bienvenido!"),
+            ("B.assets", "¡Hola!"),
+            ("chapter/a.txt", "Hasta luego"),
+        ] {
+            saved.push((file, f.translate(&f.row(file).id, text).await));
+        }
+        let moved = f.game.with_file_name("Moved_Data");
+        fs::create_dir(&moved).unwrap();
+        fs::rename(&f.game, moved.join("renamed")).unwrap();
+        f.game = moved.join("renamed");
+        f.mesh("C.assets", "Once upon a time");
+        let stats = f.db.merge_entries(&f.extract()).unwrap();
+        assert_eq!(
+            (stats.added, stats.removed, stats.lost_translations),
+            (1, 0, 0)
+        );
+        for (file, old) in &saved {
+            let row = f.row(file);
+            assert_saved(&row, old);
+            assert!(row.file_path.starts_with(&f.game), "{:?}", row.file_path);
+        }
+        // A file that is gone does not give its translation to another one.
+        fs::rename(
+            f.game.join("Test_Data/A.assets"),
+            f.game.join("Test_Data/D.assets"),
+        )
+        .unwrap();
+        let stats = f.db.merge_entries(&f.extract()).unwrap();
+        assert_eq!((stats.removed, stats.lost_translations), (1, 1));
+        assert_eq!(f.row("D.assets").translation, None);
+        assert_saved(&f.row("B.assets"), &saved[1].1);
+    }
+}
+
+/// Only the row ids of the byte scan end with a number that can be ignored.
+#[tokio::test]
+async fn the_lines_of_a_script_are_separate_rows_whatever_its_name() {
+    let f = Fixture::new();
+    let scripts = f.game.join("Test_Data/SCRIPTS~");
+    fs::create_dir_all(&scripts).unwrap();
+    for name in ["a.txt", "a#offset_1.txt"] {
+        fs::write(scripts.join(name), "L Welcome traveler!\nL See you later\n").unwrap();
+    }
+    f.db.merge_entries(&f.extract()).unwrap();
+    assert_eq!(f.rows().len(), 4);
+    let stats = f.db.merge_entries(&f.extract()).unwrap();
+    assert_eq!((stats.added, stats.removed), (0, 0));
+}
+
 /// The id of a byte-scan row ends with the number of rows before it. A version
 /// that offers more fields of a file changes that number, not the place.
 #[tokio::test]
