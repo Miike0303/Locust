@@ -9,6 +9,7 @@ mod model_policy;
 pub mod ollama;
 pub mod openai;
 pub mod retry;
+mod token_prices;
 pub mod xai_oauth;
 
 use std::collections::HashSet;
