@@ -139,6 +139,17 @@ pub struct MergeStats {
     pub lost_translations: usize,
 }
 
+/// Result of [`super::Database::merge_extraction`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuardedMerge {
+    Merged(MergeStats),
+    /// Every saved row would have been removed, `translations` of them
+    /// translated. Nothing was written.
+    Refused {
+        translations: usize,
+    },
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProjectStats {
     pub total: usize,

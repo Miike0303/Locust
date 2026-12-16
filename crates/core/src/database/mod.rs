@@ -24,9 +24,10 @@ pub use global_memory::GlobalMemoryDb;
 pub use history::StringRevision;
 pub use types::{
     deserialize_expected_translation, EntryFilter, FileStats, GlossaryEntry, GlossaryMergeReport,
-    ImportApplyReport, ImportChange, ImportPreview, InjectionRecording, MemoryEntry, MergeStats,
-    PivotResult, ProjectStats, RecordedBackup, RecordedFile, StringFacets, TranslationBatchItem,
-    TranslationBatchReport, TranslationRun, TranslationSaveOutcome, TRANSLATION_CONFLICT_MESSAGE,
+    GuardedMerge, ImportApplyReport, ImportChange, ImportPreview, InjectionRecording, MemoryEntry,
+    MergeStats, PivotResult, ProjectStats, RecordedBackup, RecordedFile, StringFacets,
+    TranslationBatchItem, TranslationBatchReport, TranslationRun, TranslationSaveOutcome,
+    TRANSLATION_CONFLICT_MESSAGE,
 };
 
 pub(crate) use files::path_identity_key;

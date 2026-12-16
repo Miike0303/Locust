@@ -1032,6 +1032,65 @@ fn shared_textasset_corrupt_missing_and_oversized_blobs_fail_closed() {
 }
 
 #[tokio::test]
+async fn an_extraction_replaces_saved_work_only_of_its_own_format() {
+    let merged = |outcome| match outcome {
+        GuardedMerge::Merged(stats) => stats,
+        refused => panic!("{refused:?}"),
+    };
+    let rows = [make_entry("hero", "Hello"), make_entry("mage", "Spell")];
+    let menu = [make_entry("menu", "Start")];
+    // The rows are known to be of another format, or were saved before Locust
+    // recorded which format made them.
+    for recorded in [true, false] {
+        let db = Database::open_in_memory().unwrap();
+        if recorded {
+            assert_eq!(
+                merged(db.merge_extraction("first", &rows, false).unwrap()).added,
+                2
+            );
+        } else {
+            db.save_entries(&rows).unwrap();
+        }
+        assert!(db.save_translation("hero", "Hola", "mock").await.unwrap());
+        let before = db.get_entries(&EntryFilter::default()).unwrap();
+        for incoming in [&[][..], &menu] {
+            assert_eq!(
+                db.merge_extraction("second", incoming, false).unwrap(),
+                GuardedMerge::Refused { translations: 1 }
+            );
+            assert_eq!(
+                serde_json::to_value(db.get_entries(&EntryFilter::default()).unwrap()).unwrap(),
+                serde_json::to_value(&before).unwrap(),
+                "a refused merge writes nothing"
+            );
+        }
+
+        // Some saved row survives, so this is an ordinary refresh.
+        let stats = merged(db.merge_extraction("first", &rows[1..], false).unwrap());
+        assert_eq!((stats.removed, stats.lost_translations), (1, 1));
+        // From here on the format is known: its own extraction is authoritative,
+        // even when it finds nothing.
+        assert!(db.save_translation("mage", "Magia", "mock").await.unwrap());
+        assert_eq!(
+            merged(db.merge_extraction("first", &[], false).unwrap()).lost_translations,
+            1
+        );
+        // Without translations there is no work to lose.
+        db.merge_extraction("first", &rows, false).unwrap();
+        assert_eq!(
+            merged(db.merge_extraction("second", &menu, false).unwrap()).removed,
+            2
+        );
+        // Force replaces the rows of another format.
+        assert!(db.save_translation("menu", "Inicio", "mock").await.unwrap());
+        assert_eq!(
+            merged(db.merge_extraction("first", &rows, true).unwrap()).lost_translations,
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_merge_entries_preserves_translations_and_status() {
     let db = Database::open_in_memory().unwrap();
     let mut first = make_entry("hero", "Hello");

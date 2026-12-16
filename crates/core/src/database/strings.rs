@@ -12,14 +12,17 @@ use crate::models::{
 };
 
 use super::{
-    lock_connection, sha256_hex, Database, EntryFilter, FileStats, ImportApplyReport, ImportChange,
-    ImportPreview, MergeStats, PivotResult, ProjectStats, StringFacets, TranslationBatchItem,
-    TranslationBatchReport, TranslationSaveGuard, TranslationSaveOutcome,
+    lock_connection, sha256_hex, Database, EntryFilter, FileStats, GuardedMerge, ImportApplyReport,
+    ImportChange, ImportPreview, MergeStats, PivotResult, ProjectStats, StringFacets,
+    TranslationBatchItem, TranslationBatchReport, TranslationSaveGuard, TranslationSaveOutcome,
 };
 #[cfg(test)]
 use super::{
     ENTRY_ROWS_MATERIALIZED, GUARDED_TRANSLATION_TRANSACTIONS, IMPORT_READ_QUERIES, STRINGS_QUERIES,
 };
+
+/// Project metadata key: id of the format whose extraction made the saved rows.
+const EXTRACTED_FORMAT: &str = "extracted_format";
 
 impl Database {
     pub fn save_entries(&self, entries: &[StringEntry]) -> Result<usize> {
@@ -971,20 +974,48 @@ impl Database {
     /// semantic sources/provenance, and only refresh valid locators.
     /// Ids missing from `entries` are deleted. One transaction.
     pub fn merge_entries(&self, entries: &[StringEntry]) -> Result<MergeStats> {
-        self.merge_entries_impl(entries, false)
+        match self.merge_entries_impl(entries, false, false)? {
+            GuardedMerge::Merged(stats) => Ok(stats),
+            GuardedMerge::Refused { .. } => unreachable!("only the guarded merge refuses"),
+        }
+    }
+
+    /// Merge a complete extraction made with `format` and remember that format.
+    /// A complete extraction is authoritative for the rows of its own format,
+    /// even when it finds none. Rows that another format made are not its to
+    /// remove: when none of them survives and some are translated, nothing is
+    /// written unless `force` is set. Projects saved before the format was
+    /// recorded count as another format.
+    pub fn merge_extraction(
+        &self,
+        format: &str,
+        entries: &[StringEntry],
+        force: bool,
+    ) -> Result<GuardedMerge> {
+        let format = serde_json::json!(format);
+        let same_format = self.get_project_metadata(EXTRACTED_FORMAT)?.as_ref() == Some(&format);
+        let outcome = self.merge_entries_impl(entries, false, !force && !same_format)?;
+        if !same_format && matches!(outcome, GuardedMerge::Merged(_)) {
+            self.set_project_metadata(EXTRACTED_FORMAT, &format)?;
+        }
+        Ok(outcome)
     }
 
     /// Merge an explicitly partial extraction without deleting unread resources.
     /// Matching pivot rows must still prove their physical source is unchanged.
     pub fn merge_entries_preserving_missing(&self, entries: &[StringEntry]) -> Result<MergeStats> {
-        self.merge_entries_impl(entries, true)
+        match self.merge_entries_impl(entries, true, false)? {
+            GuardedMerge::Merged(stats) => Ok(stats),
+            GuardedMerge::Refused { .. } => unreachable!("only the guarded merge refuses"),
+        }
     }
 
     fn merge_entries_impl(
         &self,
         entries: &[StringEntry],
         preserve_missing: bool,
-    ) -> Result<MergeStats> {
+        refuse_replacing_all: bool,
+    ) -> Result<GuardedMerge> {
         let conn = lock_connection(&self.conn);
         let tx = conn.unchecked_transaction()?;
 
@@ -1237,6 +1268,20 @@ impl Database {
             // source language is the prior pivot translation.
             incoming.retain(|id, _| existing.contains_key(id));
         }
+        if refuse_replacing_all
+            && !existing.keys().any(|id| {
+                skipped_saved_ids.contains(id)
+                    || (incoming.contains_key(id) && !replaced_ids.contains(id))
+            })
+        {
+            let translations = existing
+                .values()
+                .filter(|stored| has_saved_translation(&stored.translation))
+                .count();
+            if translations > 0 {
+                return Ok(GuardedMerge::Refused { translations });
+            }
+        }
 
         let mut stats = MergeStats {
             preserved_translations: skipped_saved_ids
@@ -1407,7 +1452,7 @@ impl Database {
         }
 
         tx.commit()?;
-        Ok(stats)
+        Ok(GuardedMerge::Merged(stats))
     }
 }
 
