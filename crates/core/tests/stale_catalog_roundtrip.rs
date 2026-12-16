@@ -259,8 +259,13 @@ async fn reviewed_same_text_xliff_confirms_stale_translation() {
 }
 
 #[test]
-fn xliff_needs_review_targets_are_skipped_without_leaking_state() {
+fn xliff_unfinished_targets_are_skipped_without_leaking_state() {
     for state in [
+        // Tools that fill an untranslated target with the source text mark it so.
+        "new",
+        "needs-translation",
+        "needs-adaptation",
+        "needs-l10n",
         "needs-review-translation",
         "needs-review-adaptation",
         "needs-review-l10n",
@@ -327,10 +332,10 @@ fn non_stale_xliff_matches_previous_serializer_bytes() {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
         "<xliff version=\"1.2\" xmlns=\"urn:oasis:names:tc:xliff:document:1.2\">\n",
         "  <file source-language=\"en\" target-language=\"es\" datatype=\"plaintext\">\n    <body>\n",
-        "      <trans-unit id=\"story#0#message\">\n",
+        "      <trans-unit id=\"story#0#message\" xml:space=\"preserve\">\n",
         "        <source>Hello &amp; &quot;world&quot;</source>\n",
         "        <target>Hola &lt;mundo&gt;\n</target>\n      </trans-unit>\n",
-        "      <trans-unit id=\"empty\">\n        <source>Goodbye</source>\n",
+        "      <trans-unit id=\"empty\" xml:space=\"preserve\">\n        <source>Goodbye</source>\n",
         "        <target></target>\n      </trans-unit>\n    </body>\n  </file>\n</xliff>\n",
     );
     assert_eq!(
