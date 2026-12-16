@@ -37,6 +37,7 @@ const EXACT: Record<string, MessageKey> = {
 	[PROJECT_BUSY_EN]: "api.error.projectBusy",
 	[INJECT_EMPTY_LANGUAGES_EN]: "api.error.injectEmptyLanguages",
 	"no project open": "api.error.noProjectOpen",
+	"project changed while reading; retry": "api.error.projectChanged",
 	"path not found": "api.error.pathNotFound",
 	"entry not found": "api.error.entryNotFound",
 	"validation issue not found": "qa.issueNotFound",

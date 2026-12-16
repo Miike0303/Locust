@@ -117,6 +117,8 @@ function ProjectSpeakers({ project, projectKey }: { project: ProjectInfo | null;
       if (!currentRequest()) return;
       const latest = noteStates.current[group.id];
       const unchanged = latest.revision === requestRevision;
+      // A list that was read before this save must not bring the old note back.
+      void qc.cancelQueries({ queryKey: ["speakers", projectKey], exact: true });
       qc.setQueryData<SpeakerGroups>(["speakers", projectKey], previous => previous && ({ ...previous,
         groups: previous.groups.map(g => g.id === group.id ? { ...g, note: result.note } : g),
       }));

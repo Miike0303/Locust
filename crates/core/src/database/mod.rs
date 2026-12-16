@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
@@ -38,6 +39,8 @@ pub(crate) use types::TranslationSaveGuard;
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     path: Mutex<PathBuf>,
+    /// Changes each time the live connection is replaced.
+    generation: AtomicU64,
 }
 
 fn lock_connection(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {

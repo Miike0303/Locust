@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OpenFlags};
@@ -26,6 +27,7 @@ impl Database {
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Mutex::new(path.to_path_buf()),
+            generation: AtomicU64::new(0),
         };
         if let Err(error) = db.index_backup_references() {
             tracing::warn!(database = %path.display(), %error,
@@ -40,6 +42,7 @@ impl Database {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Mutex::new(path.to_path_buf()),
+            generation: AtomicU64::new(0),
         })
     }
 
@@ -93,6 +96,7 @@ impl Database {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Mutex::new(PathBuf::from(":memory:")),
+            generation: AtomicU64::new(0),
         })
     }
 
@@ -132,6 +136,14 @@ impl Database {
         let mut path = self.path.lock().unwrap();
         std::mem::swap(&mut *conn, &mut *lock_connection(&candidate.conn));
         *path = candidate_path;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// When this is equal before and after several reads, all of them used the
+    /// same connection. Opening a project replaces it, also the same project.
+    pub fn generation(&self) -> u64 {
+        // No lock: it changes before the new connection can be used.
+        self.generation.load(Ordering::SeqCst)
     }
 }
 
@@ -146,6 +158,18 @@ mod tests {
     use super::super::tests::{make_entry, recording_tempdir};
     use super::super::EntryFilter;
     use super::*;
+
+    #[test]
+    fn generation_changes_only_when_the_live_connection_is_replaced() {
+        let dir = recording_tempdir();
+        let db = Database::open(&dir.path().join("a.db")).unwrap();
+        let first = db.generation();
+        db.save_entries(&[make_entry("row", "Hello")]).unwrap();
+        assert_eq!(db.generation(), first);
+        // Reopening the same file is a replacement too: rows may differ.
+        db.reopen(&dir.path().join("a.db")).unwrap();
+        assert_ne!(db.generation(), first);
+    }
 
     #[test]
     fn test_open_in_memory() {

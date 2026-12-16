@@ -231,6 +231,40 @@ pub fn try_project_operation(state: &AppState) -> Result<ProjectExclusiveGuard, 
     ProjectExclusiveGuard::try_enter(&state.project_exclusive).map_err(str::to_owned)
 }
 
+/// Admission for a request that only reads the live project, possibly with
+/// several database calls. It starts only when no operation owns the project,
+/// but reserves nothing: a background read must never make a save fail.
+pub(crate) struct ProjectRead {
+    generation: u64,
+}
+
+impl ProjectRead {
+    pub(crate) fn begin(state: &AppState) -> Result<Self, ApiError> {
+        // Before the check: an open that ends between the two changes it.
+        let generation = state.db.generation();
+        let refusal = if active_translation_job(state).is_some() {
+            TRANSLATION_IN_FLIGHT_MESSAGE
+        } else if state.project_exclusive.load(Ordering::SeqCst) != 0 {
+            PROJECT_BUSY_MESSAGE
+        } else {
+            return Ok(Self { generation });
+        };
+        Err(err(StatusCode::CONFLICT, refusal))
+    }
+
+    /// Refuse a result that may mix rows of two projects.
+    pub(crate) fn finish<T>(self, state: &AppState, result: T) -> Result<T, ApiError> {
+        if state.db.generation() == self.generation {
+            Ok(result)
+        } else {
+            Err(err(
+                StatusCode::CONFLICT,
+                "project changed while reading; retry",
+            ))
+        }
+    }
+}
+
 /// Keep DB ownership through all awaited writes even if the HTTP/Tauri caller
 /// drops its response future. SQLite's blocking tasks cannot be cancelled.
 pub async fn run_owned_project_operation<T, F>(
@@ -744,8 +778,9 @@ async fn guard_local_client(
 
 // ─── Router ────────────────────────────────────────────────────────────────
 
-/// Request body cap for catalog imports (PO/XLIFF/TMX text sent by the browser UI).
-/// Whole-project catalogs outgrow axum's 2 MB default; every other route keeps it.
+/// Request body cap for catalog imports (PO/XLIFF/TMX text sent by the browser UI)
+/// and for bulk row edits. A whole project outgrows axum's 2 MB default; every
+/// other route keeps it.
 pub const IMPORT_BODY_LIMIT: usize = 64 << 20;
 
 fn import_body_limit() -> axum::extract::DefaultBodyLimit {
@@ -775,7 +810,10 @@ pub fn create_router_with_origins(state: Arc<AppState>, origins: OriginPolicy) -
         .route("/api/strings", get(get_strings))
         .route("/api/text-fit", post(text_fit))
         // Static paths before `:id` so "batch" / "facets" are never captured as ids.
-        .route("/api/strings/batch", post(batch_patch_strings))
+        .route(
+            "/api/strings/batch",
+            post(batch_patch_strings).layer(import_body_limit()),
+        )
         .route("/api/strings/facets", get(get_string_facets))
         .route("/api/strings/:id", get(get_string).patch(patch_string))
         .route("/api/strings/:id/history", get(get_string_history))
@@ -1233,7 +1271,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catalog_imports_accept_bodies_above_the_default_limit_up_to_their_own() {
+    async fn bulk_text_routes_accept_bodies_above_the_default_limit_up_to_their_own() {
         let state = create_test_state();
         let (url, server) =
             crate::test_server::start_test_server(crate::create_router(state)).await;
@@ -1267,6 +1305,11 @@ mod tests {
             .send()
             .await;
         assert!(!too_large(raw), "/api/import/po");
+        // Search and replace sends every changed row at once.
+        assert!(
+            !too_large(post("/api/strings/batch", 3 << 20).await),
+            "/api/strings/batch"
+        );
         // The import limit itself still applies.
         assert!(too_large(
             post("/api/import/po/preview", IMPORT_BODY_LIMIT + 1).await

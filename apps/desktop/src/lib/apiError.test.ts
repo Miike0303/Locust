@@ -43,6 +43,15 @@ test("unverifiable backup references explain refused deletion in EN and ES", () 
 
 // core/validation.rs's fixed refusal (no source/target prose) + core/error.rs Display.
 const yurisEncodingRefusal = "injection error: translation cannot be encoded as Shift-JIS for the declared YU-RIS quoted literal; injection is refused before backup or output; the original game and saved translation remain unchanged";
+test("a read that met another project asks to try again in EN and ES", () => {
+	for (const locale of ["en", "es"] as const) {
+		setLocale(locale);
+		assert.equal(localizeApiError("409: project changed while reading; retry"), locale === "es"
+			? "El proyecto cambió durante la lectura. Inténtelo de nuevo."
+			: "The project changed while it was being read. Try again.");
+	}
+});
+
 test("inject language and output containment errors have EN/ES guidance", () => {
 	const cases = [
 		["invalid target language code: use 1 to 35 ASCII letters, digits, '-' or '_'", "api.error.invalidTargetLanguageCode"],

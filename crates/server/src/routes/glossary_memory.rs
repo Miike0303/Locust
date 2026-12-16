@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
 
-use crate::{err, run_owned_project_operation, try_project_operation, ApiError, AppState};
+use crate::{
+    err, run_owned_project_operation, try_project_operation, ApiError, AppState, ProjectRead,
+};
 
 #[derive(Deserialize)]
 pub(crate) struct GlossaryQuery {
@@ -299,32 +301,41 @@ pub(crate) async fn memory_suggestions(
     Query(query): Query<MemorySuggestionsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Unlike the list reads, scoring spans multiple DB calls in a blocking
-    // worker. Keep project ownership so a destructive open cannot swap the
-    // connection between reading the entry and its project candidates.
-    let guard = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
+    // worker: an open may swap the connection between reading the entry and
+    // its project candidates.
+    let read = ProjectRead::begin(&state)?;
     if state.current_project.read().await.is_none() {
         return Err(err(StatusCode::BAD_REQUEST, "no project open"));
     }
     if query.lang_pair.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "lang_pair is required"));
     }
-    tokio::task::spawn_blocking(move || {
-        // Keep ownership even when the HTTP caller cancels during scoring.
-        let _guard = guard;
-        let entry = state
-            .db
-            .get_entry(&query.entry_id)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, "entry not found"))?;
-        let suggestions = fuzzy_suggestions(
-            &entry,
-            &query.lang_pair,
-            &state.db,
-            &state.global_memory,
-            5,
-            0.6,
-        )
+    // A request that is cancelled cannot stop its scan of the memory. Moving
+    // quickly through the rows must not pile the scans up.
+    static SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let scan = SCANS
+        .acquire()
+        .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tokio::task::spawn_blocking(move || {
+        let _scan = scan;
+        let suggest = || -> Result<_, ApiError> {
+            let entry = state
+                .db
+                .get_entry(&query.entry_id)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+                .ok_or_else(|| err(StatusCode::NOT_FOUND, "entry not found"))?;
+            fuzzy_suggestions(
+                &entry,
+                &query.lang_pair,
+                &state.db,
+                &state.global_memory,
+                5,
+                0.6,
+            )
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
+        };
+        let suggestions = read.finish(&state, suggest())??;
         Ok(Json(serde_json::json!({ "suggestions": suggestions })))
     })
     .await
@@ -962,6 +973,78 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_save_is_accepted_while_background_reads_are_running() {
+        use crate::routes::{io, speakers};
+        use axum::extract::{Query, State};
+
+        let (_url, _h, state) = setup_with_state().await;
+        mark_project_open(&state).await;
+        let suggestions = super::memory_suggestions(
+            State(state.clone()),
+            Query(super::MemorySuggestionsQuery {
+                entry_id: "row".into(),
+                lang_pair: "en-es".into(),
+            }),
+        );
+        let owner = serde_json::json!({
+            "database_path": "a.db", "project_path": "game", "format_id": "renpy"
+        });
+        let speakers = speakers::list_speakers(
+            State(state.clone()),
+            Query(serde_json::from_value(owner).unwrap()),
+        );
+        let issues = io::list_validation_issues(State(state.clone()), Query(Default::default()));
+        let summary = io::validation_summary(State(state.clone()));
+
+        // Each read stops after its admission, waiting for the project info.
+        let project = state.current_project.write().await;
+        tokio::pin!(suggestions, speakers, issues, summary);
+        assert!(futures_util::poll!(&mut suggestions).is_pending());
+        assert!(futures_util::poll!(&mut speakers).is_pending());
+        assert!(futures_util::poll!(&mut issues).is_pending());
+        assert!(futures_util::poll!(&mut summary).is_pending());
+        assert!(crate::try_project_operation(&state).is_ok());
+        drop(project);
+    }
+
+    #[tokio::test]
+    async fn a_read_is_refused_when_a_project_was_opened_meanwhile() {
+        use crate::routes::io;
+        use axum::extract::{Query, State};
+
+        let (_url, _h, state) = setup_with_state().await;
+        mark_project_open(&state).await;
+        let suggestions = super::memory_suggestions(
+            State(state.clone()),
+            Query(super::MemorySuggestionsQuery {
+                entry_id: "row".into(),
+                lang_pair: "en-es".into(),
+            }),
+        );
+        let issues = io::list_validation_issues(State(state.clone()), Query(Default::default()));
+        let summary = io::validation_summary(State(state.clone()));
+
+        // Each read is admitted, and then waits for the project info.
+        let project = state.current_project.write().await;
+        tokio::pin!(suggestions, issues, summary);
+        assert!(futures_util::poll!(&mut suggestions).is_pending());
+        assert!(futures_util::poll!(&mut issues).is_pending());
+        assert!(futures_util::poll!(&mut summary).is_pending());
+        state.db.reopen(std::path::Path::new(":memory:")).unwrap();
+        drop(project);
+        // The row is missing too, but only because the project is another one.
+        for error in [
+            suggestions.await.err(),
+            issues.await.err(),
+            summary.await.err(),
+        ] {
+            let (status, message) = error.unwrap();
+            assert_eq!(status, StatusCode::CONFLICT, "{message}");
+            assert_eq!(message, "project changed while reading; retry");
+        }
     }
 
     #[tokio::test]
