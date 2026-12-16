@@ -819,6 +819,26 @@ fn preview_created_outputs(
     Ok(removals)
 }
 
+/// Removes a backup folder that never got its manifest, for example after the
+/// disk filled up. Without a manifest it is not listed, so its space could not
+/// be freed from Locust. Deleting a hard link leaves the other backup intact.
+struct UnfinishedBackup(Option<PathBuf>);
+
+impl UnfinishedBackup {
+    fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for UnfinishedBackup {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else { return };
+        if let Err(error) = fs::remove_dir_all(&path) {
+            tracing::warn!(%error, path = %path.display(), "Cannot remove an unfinished backup");
+        }
+    }
+}
+
 impl BackupManager {
     /// Storage tree protected from patch output publication.
     pub fn root(&self) -> &Path {
@@ -900,6 +920,7 @@ impl BackupManager {
         let candidates = self.payload_index();
         let now = Utc::now();
         let (id, path) = self.claim_backup_dir(now)?;
+        let unfinished = UnfinishedBackup(Some(path.clone()));
         let payload = path.join("payload");
         fs::create_dir(&payload)?;
         for (rel, entry) in &inventory {
@@ -979,6 +1000,7 @@ impl BackupManager {
             BackupReferenceIndex::mark_unverified(&self.backup_root, &BTreeSet::from([id.clone()]));
         }
         fs::rename(path.join("manifest.pending"), path.join("manifest.json"))?;
+        unfinished.finished();
         Ok(BackupEntry {
             id,
             path,
@@ -3278,6 +3300,40 @@ mod tests {
             fs::read(first.path.join("payload/asset.bin")).unwrap(),
             b"original"
         );
+        // The rejected copy is gone: nothing lists it, so nobody could free it.
+        let folders: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect();
+        assert_eq!(folders, std::slice::from_ref(&first.path));
+    }
+
+    #[test]
+    fn failed_backup_frees_its_copy_without_touching_shared_payloads() {
+        let game = create_game_dir();
+        let root = tempdir();
+        let manager = BackupManager::new(root.path().to_owned());
+        let first = manager.create_backup(game.path()).unwrap();
+        let extra = game.path().join("added while copying.bin");
+        // Every unchanged file links to the first backup, then the game changes.
+        let result = manager.create_backup_with_linker(game.path(), |from, to| {
+            fs::write(&extra, b"new")?;
+            fs::hard_link(from, to)
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_dir(root.path())
+                .unwrap()
+                .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+                .count(),
+            1
+        );
+        fs::remove_file(&extra).unwrap();
+        manager
+            .with_pristine_tree(&first.id, game.path(), |_| Ok(()))
+            .unwrap();
+        manager.create_backup(game.path()).unwrap();
     }
 
     #[test]
