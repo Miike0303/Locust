@@ -44,7 +44,7 @@ fn fixture(version: u32, be: bool, tree: bool) -> Vec<u8> {
     u32e(&mut meta, 19, be);
     meta.push(tree as u8);
     u32e(&mut meta, 3, be);
-    for class in [49, 999, 141] {
+    for class in [49, 999, 102] {
         u32e(&mut meta, class, be);
         meta.push(0);
         meta.extend_from_slice(&[255; 2]);

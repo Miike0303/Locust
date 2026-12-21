@@ -71,7 +71,7 @@ impl Fixture {
 }
 
 // Minimal v17 SerializedFile, matching unity_serialized.rs's TextMesh fixture:
-// class-141 objects, no type tree, and m_Text after the GameObject PPtr.
+// class-102 objects, no type tree, and m_Text after the GameObject PPtr.
 fn textmesh(text: &str) -> Vec<u8> {
     textmeshes(&[text])
 }
@@ -96,7 +96,7 @@ fn textmeshes(texts: &[&str]) -> Vec<u8> {
     meta.extend_from_slice(&1u32.to_le_bytes());
     meta.push(0);
     meta.extend_from_slice(&1i32.to_le_bytes());
-    meta.extend_from_slice(&141i32.to_le_bytes());
+    meta.extend_from_slice(&102i32.to_le_bytes());
     meta.push(0);
     meta.extend_from_slice(&(-1i16).to_le_bytes());
     meta.extend_from_slice(&[0; 16]);
@@ -532,6 +532,63 @@ async fn byte_scan_rows_keep_their_translation_when_more_rows_come_first() {
         let moved = [row(68, 0, "Welcome traveler!"), row(96, 1, "See you later")];
         let stats = f.db.merge_entries(&moved).unwrap();
         assert_eq!((stats.removed, stats.lost_translations), (2, 1));
+    }
+}
+
+/// Older versions looked for TextMesh under the wrong class number and offered
+/// its text through the byte scan, as `level0#offset_N#count`.
+#[tokio::test]
+async fn a_text_mesh_keeps_the_translation_of_its_byte_scan_row() {
+    for (saved_by_an_old_version, moved) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let f = Fixture::new();
+        f.mesh("level0", "Welcome traveler!");
+        let mut rows = f.extract();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "textmesh/42");
+        let offset = rows[0].metadata["textmesh_text_offset"].clone();
+        let id = format!("level0#offset_{offset}#0");
+        let row = &mut rows[0];
+        row.id = id.clone();
+        row.tags = vec!["unknown".into()];
+        row.metadata.remove("textmesh_text_offset");
+        row.metadata.remove("textmesh_text_byte_len");
+        row.metadata
+            .insert("extraction_method".into(), "heuristic".into());
+        row.metadata.insert("binary_offset".into(), offset);
+        row.metadata
+            .insert("unity_local_id".into(), id.clone().into());
+        row.metadata.get_mut("unity_identity").unwrap()["local_id"] = id.clone().into();
+        if saved_by_an_old_version {
+            strip_identity(&mut rows);
+        }
+        f.db.save_entries(&rows).unwrap();
+        let saved = f.translate(&id, "¡Hola, viajero!").await;
+
+        let mut game = f.game.clone();
+        if moved {
+            game = f.game.with_file_name("moved");
+            fs::rename(&f.game, &game).unwrap();
+        }
+        let plugin = UnityPlugin::new();
+        // Twice: the second time the saved row already is a text component.
+        for _ in 0..2 {
+            let stats = f.db.merge_entries(&plugin.extract(&game).unwrap()).unwrap();
+            assert_eq!(
+                (stats.added, stats.removed, stats.lost_translations),
+                (0, 0, 0)
+            );
+        }
+        let rows = f.rows();
+        assert_eq!(rows.len(), 1);
+        assert_saved(&rows[0], &saved);
+        assert_eq!(rows[0].tags, ["textmesh"]);
+        let report = plugin.inject(&game, &rows).unwrap();
+        assert_eq!(report.strings_written, 1, "{:?}", report.warnings);
+        assert!(plugin.extract(&game).unwrap()[0]
+            .source
+            .starts_with("¡Hola, viajero!"));
     }
 }
 
