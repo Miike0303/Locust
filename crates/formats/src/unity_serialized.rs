@@ -8,10 +8,10 @@
 //!   `m_Enabled`, `m_Script`, `m_Name`) plus sequential aligned-string fields
 //!   after the base for extract/in-place rewrite (also recovers Unity `string[]` /
 //!   `List<string>` as i32 count + N aligned strings when count is small);
-//!   **TextMesh** (class_id 141) `m_Text` after `m_GameObject` PPtr; **GUIText**
-//!   (class_id 132) `m_Text` after Behaviour base + `m_PixelOffset`. Heuristic
-//!   scan also skips MonoScript (115), Shader (48) and InputManager (13)
-//!   ranges (type names, HLSL and input bindings). Supported UI schemas identify
+//!   **TextMesh** (class_id 102) `m_Text` after `m_GameObject` PPtr; **GUIText**
+//!   (class_id 132) `m_Text` after the Behaviour base. Heuristic scan also skips
+//!   MonoScript (115), Shader (48), InputManager (13) and BuildSettings (141)
+//!   ranges (type names, HLSL, input bindings, scene paths). Supported UI schemas identify
 //!   display fields separately from event callbacks and resource identifiers.
 //!
 //! # Format (AssetStudio / AssetsTools.NET conventions)
@@ -64,7 +64,9 @@ pub const CLASS_ID_MONO_BEHAVIOUR: i32 = 114;
 /// Unity class ID for MonoScript (assembly type metadata — heuristic noise).
 pub const CLASS_ID_MONO_SCRIPT: i32 = 115;
 /// Unity class ID for legacy TextMesh (3D text component).
-pub const CLASS_ID_TEXT_MESH: i32 = 141;
+pub const CLASS_ID_TEXT_MESH: i32 = 102;
+/// BuildSettings lists scene paths, plugins and build tags.
+pub const CLASS_ID_BUILD_SETTINGS: i32 = 141;
 /// Unity class ID for legacy GUIText (screen-space text component).
 pub const CLASS_ID_GUI_TEXT: i32 = 132;
 
@@ -169,7 +171,7 @@ pub struct MonoStringData {
     pub byte_len: usize,
 }
 
-/// TextMesh / GUIText `m_Text` field (class_id 141 / 132).
+/// TextMesh / GUIText `m_Text` field (class_id 102 / 132).
 #[derive(Debug, Clone)]
 pub struct TextMeshData {
     pub path_id: i64,
@@ -1185,7 +1187,7 @@ impl<'a> SerializedFile<'a> {
     /// Read GUIText `m_Text` at `path_id`.
     ///
     /// Layout (Behaviour base + GUIText): `PPtr m_GameObject`, `u8 m_Enabled` +
-    /// align4, `Vector2 m_PixelOffset` (2×f32), then aligned string `m_Text`.
+    /// align4, then aligned string `m_Text`. Anchor, offset and font follow.
     pub fn read_gui_text(&self, path_id: i64) -> Result<GuiTextData, SerializedError> {
         let label = self.path.display().to_string();
         let obj = self
@@ -1224,9 +1226,6 @@ impl<'a> SerializedFile<'a> {
         // m_Enabled + align4 (Behaviour)
         let _enabled = r.u8()?;
         r.align4();
-        // m_PixelOffset Vector2 (2 × f32)
-        let _px = r.take(4)?;
-        let _py = r.take(4)?;
         let (text, text_len_offset, text_byte_len) = r.aligned_string()?;
         Ok(GuiTextData {
             path_id,
@@ -1367,6 +1366,7 @@ pub fn is_heuristic_noise_class(class_id: i32) -> bool {
             | CLASS_ID_INPUT_MANAGER
             | CLASS_ID_TAG_MANAGER
             | CLASS_ID_SHADER_NAME_REGISTRY
+            | CLASS_ID_BUILD_SETTINGS
     )
 }
 
@@ -4602,6 +4602,16 @@ mod tests {
         assert_eq!(sf.structural_object_byte_ranges().len(), 1);
     }
 
+    /// Class numbers and field order of Unity's own type trees, 5.5 to 6000.0
+    /// (GUIText ends in 2019.1).
+    #[test]
+    fn text_components_have_the_class_numbers_of_unity() {
+        assert_eq!((CLASS_ID_TEXT_MESH, CLASS_ID_GUI_TEXT), (102, 132));
+        // 141 is BuildSettings: scene paths and plugin names, never text.
+        assert!(!is_structural_extract_class(141));
+        assert!(is_heuristic_noise_class(141));
+    }
+
     #[test]
     fn rewrite_textmesh_m_text_inplace() {
         let bytes = write_v17_textmesh_fixture("Hello, world!"); // 13 bytes
@@ -5188,7 +5198,7 @@ pub fn write_v17_mono_fixture_with_string_array(mono_name: &str, items: &[&str])
     out
 }
 
-/// v17 fixture: one TextMesh (class 141) with `m_Text` only (minimal tail).
+/// v17 fixture: one TextMesh (class 102) with `m_Text` only (minimal tail).
 #[cfg(test)]
 pub fn write_v17_textmesh_fixture(m_text: &str) -> Vec<u8> {
     fn align4(n: usize) -> usize {
@@ -5331,7 +5341,7 @@ pub fn write_v17_dual_textmesh_same_text(m_text: &str) -> Vec<u8> {
     out
 }
 
-/// v17 fixture: one GUIText (class 132) with Behaviour base + m_PixelOffset + m_Text.
+/// v17 fixture: one GUIText (class 132): Behaviour base, m_Text, anchor, offset.
 #[cfg(test)]
 pub fn write_v17_guitext_fixture(m_text: &str) -> Vec<u8> {
     fn align4(n: usize) -> usize {
@@ -5355,12 +5365,11 @@ pub fn write_v17_guitext_fixture(m_text: &str) -> Vec<u8> {
     while payload.len() % 4 != 0 {
         payload.push(0);
     }
+    write_aligned_string(&mut payload, m_text);
+    payload.extend_from_slice(&0i16.to_le_bytes()); // m_Anchor
+    payload.extend_from_slice(&0i16.to_le_bytes()); // m_Alignment
     payload.extend_from_slice(&0f32.to_le_bytes()); // m_PixelOffset.x
     payload.extend_from_slice(&0f32.to_le_bytes()); // m_PixelOffset.y
-    write_aligned_string(&mut payload, m_text);
-    // Minimal tail (anchor / alignment)
-    payload.extend_from_slice(&0i32.to_le_bytes());
-    payload.extend_from_slice(&0i32.to_le_bytes());
 
     let mut meta = Vec::new();
     meta.extend_from_slice(b"2019.4.0f1\0");

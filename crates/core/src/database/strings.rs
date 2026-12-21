@@ -1162,9 +1162,13 @@ impl Database {
                         entry.id
                     )));
                 }
-                let in_place = unity_existing.get(identity);
-                let saved = in_place
-                    .or_else(|| unity_moved.get(&identity.inside_the_game(data.as_deref())));
+                let scanned = identity.in_the_byte_scan(entry);
+                let places = || std::iter::once(identity).chain(&scanned);
+                let in_place = places().find_map(|place| unity_existing.get(place));
+                let saved = in_place.or_else(|| {
+                    places()
+                        .find_map(|place| unity_moved.get(&place.inside_the_game(data.as_deref())))
+                });
                 match saved.map(Vec::as_slice) {
                     Some([id]) => {
                         let old = &existing[*id];
@@ -1550,6 +1554,17 @@ impl UnityRowIdentity {
             physical_path: path[start..].into(),
             ..self.clone()
         }
+    }
+
+    /// Where older versions offered the text of a TextMesh: they did not know
+    /// the component and found the text by scanning the bytes of the file.
+    fn in_the_byte_scan(&self, entry: &StringEntry) -> Option<Self> {
+        let offset = entry.metadata.get("textmesh_text_offset")?.as_u64()?;
+        let file = self.physical_path.rsplit('/').next()?;
+        Some(Self {
+            local_id: format!("{file}#offset_{offset}"),
+            ..self.clone()
+        })
     }
 }
 
