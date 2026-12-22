@@ -440,7 +440,8 @@ impl Glossary {
         self.get_all_calls.load(Ordering::Relaxed)
     }
 
-    pub fn delete(&self, term: &str, lang_pair: &str) -> Result<()> {
+    /// False when no such term exists.
+    pub fn delete(&self, term: &str, lang_pair: &str) -> Result<bool> {
         self.db.delete_glossary_entry(term, lang_pair)
     }
 

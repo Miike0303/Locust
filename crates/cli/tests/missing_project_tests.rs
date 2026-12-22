@@ -127,6 +127,10 @@ missing_project_test!(
     ]
 );
 missing_project_test!(
+    register_lang_rejects_missing_project,
+    ["register-lang", "game", "-l", "es", "-P", MISSING_PROJECT]
+);
+missing_project_test!(
     inject_rejects_missing_project,
     [
         "inject",
