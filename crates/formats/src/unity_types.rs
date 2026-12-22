@@ -10,8 +10,8 @@ use crate::dotnet_metadata::{
     take_byte, take_number, Assembly, Read, Unreadable, ASSEMBLY_REF, FIELD, TYPE_DEF, TYPE_REF,
     TYPE_SPEC,
 };
-use crate::unity_serialized::LayoutOp;
-use std::collections::HashMap;
+use crate::unity_serialized::{repeated_texts, LayoutOp};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -471,6 +471,9 @@ impl Scripts {
 #[derive(Debug)]
 pub(crate) struct GameScripts {
     scripts: Mutex<Scripts>,
+    data_folder: PathBuf,
+    /// Filled the first time that a field needs it.
+    repeated: OnceLock<HashSet<String>>,
 }
 
 impl GameScripts {
@@ -530,7 +533,18 @@ impl GameScripts {
             class_work_left: 0,
             game_work_left: MAX_GAME_WORK,
         });
-        Some(Self { scripts })
+        Some(Self {
+            scripts,
+            data_folder: managed.parent()?.to_owned(),
+            repeated: OnceLock::new(),
+        })
+    }
+
+    /// Whether two fields of the game's scripts hold this text.
+    pub(crate) fn repeats(&self, text: &str) -> bool {
+        self.repeated
+            .get_or_init(|| repeated_texts(&self.data_folder))
+            .contains(text.trim())
     }
 
     /// The whole saved object of a script class, from its first byte.

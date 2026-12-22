@@ -42,7 +42,7 @@ use crate::unity_types::GameScripts;
 use std::borrow::Cow;
 use std::path::Path;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -252,6 +252,13 @@ impl MonoScriptIdentity {
     /// them in the same file.
     fn reads_input_names(&self) -> bool {
         self.namespace == "UnityEngine.EventSystems" && self.class == "StandaloneInputModule"
+    }
+
+    /// Unity's own classes keep the settings of fonts, styles and input, and
+    /// those of Live2D the names of the parts of a model.
+    fn is_engine_class(&self) -> bool {
+        let root = self.namespace.split('.').next().unwrap_or_default();
+        matches!(root, "UnityEngine" | "Unity" | "TMPro" | "Live2D")
     }
 
     fn has_technical_object_name(&self) -> bool {
@@ -593,13 +600,59 @@ impl<'a> SerializedFile<'a> {
         })
     }
 
+    fn game_scripts(&self) -> Option<&Arc<GameScripts>> {
+        self.game_scripts
+            .get_or_init(|| GameScripts::beside(&self.path, &self.unity_version))
+            .as_ref()
+    }
+
     /// The layout of a script class in a file without type trees, as the
     /// game's own assemblies declare it.
     fn declared_layout(&self, script: &MonoScriptIdentity) -> Option<Arc<Vec<LayoutOp>>> {
-        self.game_scripts
-            .get_or_init(|| GameScripts::beside(&self.path, &self.unity_version))
-            .as_ref()?
+        self.game_scripts()?
             .layout(&script.assembly, &script.namespace, &script.class)
+    }
+
+    /// The text fields of a script object in a file without type trees. `None`
+    /// unless its class is declared in the game's own assemblies, and the
+    /// declaration fits the object to its last byte.
+    fn declared_strings(
+        &self,
+        data: &[u8],
+        obj: &ObjectInfo,
+        script: &MonoScriptIdentity,
+    ) -> Option<Vec<LayoutString>> {
+        if self.has_type_tree {
+            return None;
+        }
+        let layout = self.declared_layout(script)?;
+        read_layout_strings(data, obj, self.header.endian, "", &layout).ok()
+    }
+
+    /// Whether players can see a declared field, as far as its name tells. A
+    /// text that another field repeats is how one object finds another.
+    fn shows_field(&self, script: &MonoScriptIdentity, field: &LayoutString) -> bool {
+        match field_use(&field.path) {
+            FieldUse::Text => true,
+            FieldUse::Key => false,
+            FieldUse::Unknown => {
+                !script.is_engine_class()
+                    && !self
+                        .game_scripts()
+                        .is_some_and(|scripts| scripts.repeats(&field.text))
+            }
+        }
+    }
+
+    fn object_script(&self, obj: &ObjectInfo) -> Option<&MonoScriptIdentity> {
+        let mut r = R {
+            data: &self.data,
+            pos: (obj.data_abs as usize).checked_add(16)?,
+            file: "",
+            endian: self.header.endian,
+        };
+        let (file_id, path_id) = (r.i32().ok()?, r.i64().ok()?);
+        self.script_identity(&self.data, file_id, path_id)
     }
 
     /// The layout of a text component: a verified one, or the declared one.
@@ -1150,8 +1203,55 @@ impl<'a> SerializedFile<'a> {
                 }
             }
         }
+        if let Some(script) = script {
+            self.add_declared_texts(obj, script, &mono_name, &mut out);
+        }
 
         Ok(out)
+    }
+
+    /// Adds the visible texts that the search for lengths jumped over. Their ids
+    /// name the declared field: the rows that were found before keep their own.
+    fn add_declared_texts(
+        &self,
+        obj: &ObjectInfo,
+        script: &MonoScriptIdentity,
+        mono_name: &str,
+        rows: &mut Vec<MonoStringData>,
+    ) {
+        const FIRST_DECLARED_INDEX: usize = 1_000_000;
+        let fields = self.declared_strings(&self.data, obj, script);
+        let found: HashSet<usize> = rows.iter().map(|row| row.len_offset).collect();
+        let mut missing = Vec::new();
+        for (index, field) in fields.unwrap_or_default().into_iter().enumerate() {
+            if field.path == "m_Name"
+                || is_input_axis_field(&field.path)
+                || found.contains(&field.offset)
+                || !has_words(&field.text)
+                || is_underscore_key(&field.text)
+            {
+                continue;
+            }
+            let is_text = if field_use(&field.path) == FieldUse::Text {
+                is_label(&field.text) && !looks_like_naninovel_script(field.text.trim())
+            } else {
+                mono_script_field_worth_extracting(&field.text) && self.shows_field(script, &field)
+            };
+            if is_text {
+                missing.push(MonoStringData {
+                    path_id: obj.path_id,
+                    mono_name: mono_name.to_owned(),
+                    field_index: FIRST_DECLARED_INDEX + index,
+                    text: field.text,
+                    len_offset: field.offset,
+                    byte_len: field.len,
+                });
+            }
+        }
+        if !missing.is_empty() {
+            rows.append(&mut missing);
+            rows.sort_by_key(|row| row.len_offset);
+        }
     }
 
     /// Read TextMesh `m_Text` at `path_id`.
@@ -1591,16 +1691,185 @@ fn field_is_display(kind: Option<UiKind>, path: &str, text: &str) -> bool {
         Some(UiKind::Tooltip) => path == "Text",
         None => return mono_script_field_worth_extracting(text),
     };
+    display && is_label(text)
+}
+
+/// Something to read, not a placeholder of the developers.
+fn is_label(text: &str) -> bool {
     let t = text.trim();
-    display
-        && !t.is_empty()
-        && t.chars().any(char::is_alphabetic)
+    t.chars().any(char::is_alphabetic)
         && !t.contains('\u{FFFD}')
         && !t
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         && !looks_like_lorem_ipsum(t)
         && t != "Author Name"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldUse {
+    Text,
+    Key,
+    Unknown,
+}
+
+/// The words of a field name: `m_VidStringURL` has `m`, `vid`, `string`, `url`.
+fn field_words(name: &str) -> Vec<String> {
+    let letters: Vec<char> = name.chars().collect();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    for (i, &letter) in letters.iter().enumerate() {
+        let starts_word = letter.is_uppercase()
+            && (i == 0
+                || !letters[i - 1].is_uppercase()
+                || letters.get(i + 1).is_some_and(|next| next.is_lowercase()));
+        if starts_word || !letter.is_alphabetic() {
+            words.push(std::mem::take(&mut word));
+        }
+        if letter.is_alphabetic() {
+            word.extend(letter.to_lowercase());
+        }
+    }
+    words.push(word);
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+/// What a script field is for. The last word that says something decides, then
+/// the fields that contain it: `Perks[].SessionRule` is a key, and so is the
+/// `Name` of an event. Checked with the declarations and data of five games.
+fn field_use(path: &str) -> FieldUse {
+    const TEXT: &str = " text texts description descriptions label labels message messages \
+        title titles caption captions tooltip tooltips comment comments sentence sentences \
+        line lines answer answers notice notices prompt prompts hint hints tip tips warning \
+        warnings question questions dialogue dialogues subtitle subtitles speech display \
+        localized localised languages ";
+    const KEY: &str = " key keys id ids guid guids hash code codes rule rules path paths url \
+        urls uri tag tags bundle bundles scene scenes screen script scripts assembly assemblies \
+        event events trigger triggers animation animations animator anim clip clips term terms \
+        sound sounds audio music video videos vid file files filename folder directory extension \
+        shader material texture sprite prefab font color icon image layer layers axis axes \
+        parameter parameters param params argument variable variables var group groups mask \
+        locale loader provider handle handler resource asset object command method action \
+        binding bindings target parent sampler samplers condition conditions expression \
+        expressions lua sequence sequences state states button buttons ";
+    // Not in front of another word: players may see a `categoryName`.
+    const KEY_AT_END: &str = " setting settings category class type version date ";
+    const KEY_OWNER: &str = " key keys variable variables event events trigger triggers layer \
+        layers axis axes binding bindings loader shader animation animator parameter parameters \
+        setting settings resource resources preset presets calls ";
+    // The database of Dialogue System for Unity: pairs of a field name and a value.
+    if path.ends_with("fields[].title") {
+        return FieldUse::Key;
+    }
+    let has = |list: &str, word: &str| list.contains(&format!(" {word} "));
+    let mut fields = path.rsplit('.').map(field_words);
+    let name = fields.next().unwrap_or_default();
+    for (i, word) in name.iter().rev().enumerate() {
+        if has(TEXT, word) {
+            return FieldUse::Text;
+        }
+        if has(KEY, word) || (i == 0 && has(KEY_AT_END, word)) {
+            return FieldUse::Key;
+        }
+    }
+    if fields.flatten().any(|word| has(KEY_OWNER, &word)) {
+        return FieldUse::Key;
+    }
+    FieldUse::Unknown
+}
+
+/// The texts that two fields of the game's own scripts share, in all the files
+/// of a `<Game>_Data` folder: names and keys that one object uses to find
+/// another. Visible text does not count: two buttons can both say "Back".
+pub(crate) fn repeated_texts(data_folder: &Path) -> HashSet<String> {
+    let mut first: HashMap<String, (String, String)> = HashMap::new();
+    let mut repeated = HashSet::new();
+    let mut read = |sf: &SerializedFile<'_>| {
+        for obj in sf.mono_behaviour_objects() {
+            let Some(script) = sf.object_script(obj) else {
+                continue;
+            };
+            for field in sf
+                .declared_strings(&sf.data, obj, script)
+                .unwrap_or_default()
+            {
+                // A button can pass a key to a method of the game.
+                if script.is_engine_class() && !field.path.ends_with(".m_StringArgument") {
+                    continue;
+                }
+                let text = field.text.trim();
+                if text.is_empty()
+                    || field.path == "m_Name"
+                    || field_use(&field.path) == FieldUse::Text
+                {
+                    continue;
+                }
+                let place = (script.class.clone(), field.path);
+                match first.get(text) {
+                    None => {
+                        first.insert(text.to_owned(), place);
+                    }
+                    Some(other) if *other != place => {
+                        repeated.insert(text.to_owned());
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    };
+    let files = std::fs::read_dir(data_folder).into_iter().flatten();
+    for path in files.flatten().map(|entry| entry.path()) {
+        let raw = path.extension().is_some_and(|e| {
+            let e = e.to_string_lossy().to_lowercase();
+            matches!(e.as_str(), "ress" | "resource" | "json" | "config" | "info")
+        });
+        if raw || !path.is_file() {
+            continue;
+        }
+        if !crate::unity_fs::is_unity_fs_file(&path) {
+            if let Ok(sf) = SerializedFile::parse_path(&path) {
+                read(&sf);
+            }
+            continue;
+        }
+        let Ok(archive) = crate::unity_fs::UnityFsArchive::parse_path(&path) else {
+            continue;
+        };
+        for node in &archive.nodes {
+            let bytes = archive.node_bytes(node).unwrap_or_default();
+            if let Ok(sf) = SerializedFile::parse(bytes, path.join(&node.path)) {
+                read(&sf);
+            }
+        }
+    }
+    repeated
+}
+
+/// Whether something is left to read without markup and placeholders, as in
+/// `<u>%TIP%</u>` or `{N}. {T}`. Encoded data has no words either.
+fn has_words(text: &str) -> bool {
+    let mut end = None;
+    let mut letters = false;
+    for c in text.chars() {
+        end = match (end, c) {
+            (Some(last), c) if c == last => None,
+            (Some(last), _) => Some(last),
+            (None, '<') => Some('>'),
+            (None, '{') => Some('}'),
+            (None, '%') => Some('%'),
+            (None, c) => {
+                letters |= c.is_alphabetic();
+                None
+            }
+        };
+    }
+    // A mark that nothing closes is a plain character: "50% off".
+    letters |= end.is_some() && text.chars().any(char::is_alphabetic);
+    letters
+        && text
+            .split_whitespace()
+            .all(|word| word.len() <= 60 || !word.is_ascii())
 }
 
 /// `has_shelf_key`, `sound_bj`, `room_idle`: one ASCII token joined by
@@ -4198,6 +4467,167 @@ mod tests {
         let fields = sf.read_mono_strings(10).unwrap();
         assert_eq!(fields[0].text, "press_start");
         assert_eq!(write(&bytes, &fields[0], "pulsa_ya"), (true, true));
+    }
+
+    #[test]
+    fn the_name_of_a_field_tells_its_use() {
+        for (path, expected) in [
+            ("m_text", FieldUse::Text),
+            ("Perks[].Description", FieldUse::Text),
+            ("Events[].Footage.SpeechComment", FieldUse::Text),
+            ("thumbLabel_EN", FieldUse::Text),
+            ("displayName", FieldUse::Text),
+            ("mTerms[].Languages[]", FieldUse::Text),
+            ("mTerms[].Term", FieldUse::Key),
+            ("actors[].fields[].title", FieldUse::Key),
+            ("SessionRuleKey", FieldUse::Key),
+            ("titleKey", FieldUse::Key),
+            ("FullVersionURL", FieldUse::Key),
+            ("HouseEvents[].Name", FieldUse::Key),
+            ("Footage.VidString", FieldUse::Key),
+            ("audioGroups[].groupName", FieldUse::Key),
+            ("category", FieldUse::Key),
+            ("dialogueEntries[].conditionsString", FieldUse::Key),
+            ("stateName", FieldUse::Key),
+            ("submitButton", FieldUse::Key),
+            ("buttonText", FieldUse::Text),
+            ("categoryName", FieldUse::Unknown),
+            ("itemName", FieldUse::Unknown),
+            ("Perks[].Name", FieldUse::Unknown),
+        ] {
+            assert_eq!(field_use(path), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn markup_placeholders_and_encoded_data_are_not_words() {
+        for (text, expected) in [
+            ("Look <b>here</b>", true),
+            ("今日はとてもいい天気ですね。一緒に散歩に行きませんか", true),
+            ("<u>%TIP%</u>", false),
+            ("{N}. {T}", false),
+            ("100%", false),
+            ("50% off", true),
+            ("", false),
+        ] {
+            assert_eq!(has_words(text), expected, "{text}");
+        }
+        assert!(!has_words(&"UEsDBBQAAAgIAABAIexO".repeat(4)));
+    }
+
+    /// Here the length search jumps over all the texts, so the declarations decide.
+    #[test]
+    fn lookup_keys_of_the_game_scripts_are_not_offered() {
+        use locust_core::extraction::FormatPlugin;
+        for with_button in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("Game_Data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(dir.path().join("UnityPlayer.dll"), b"fake").unwrap();
+            add_game_scripts(&data);
+            let mut book = ui05_payload(
+                "12 a 1 a 12 a s:m_Name a 4 [ s:Name s:Description s:SessionRule ] a",
+                false,
+                &[
+                    ("Name", "Magic conch"),
+                    ("Description", "Ask it anything"),
+                    ("SessionRule", "has the conch"),
+                ],
+                &[1],
+            );
+            let rest = (book.len() - 36) as u32;
+            book[32..36].copy_from_slice(&rest.to_le_bytes());
+            let write = |file: &str, class: &str, payload: Vec<u8>| {
+                let identity = (class, "", "Assembly-CSharp");
+                let bytes = ui05_asset(identity, [0; 16], payload, false, None);
+                std::fs::write(data.join(file), bytes).unwrap();
+            };
+            write("level0", "PerkBook", book);
+            if with_button {
+                let button = ui05_payload(
+                    "12 a 1 a 12 a s:m_Name a s:Label a s:RequiredPerk a",
+                    false,
+                    &[("Label", "Use it"), ("RequiredPerk", "Magic conch")],
+                    &[],
+                );
+                write("level1", "PerkButton", button);
+            }
+            let rows = crate::unity::UnityPlugin::new()
+                .extract(dir.path())
+                .unwrap();
+            let declared: Vec<_> = rows
+                .iter()
+                .filter(|row| row.id.contains("monobehaviour/10/100000"))
+                .map(|row| row.source.as_str())
+                .collect();
+            // The button finds the perk by its name.
+            let expected: &[&str] = if with_button {
+                &["Ask it anything"]
+            } else {
+                &["Magic conch", "Ask it anything"]
+            };
+            assert_eq!(declared, expected);
+        }
+    }
+
+    /// Without the declarations, the number of perks reads as the length of a
+    /// text, and the texts behind it are lost.
+    #[test]
+    fn visible_texts_of_the_game_scripts_are_all_offered() {
+        use locust_core::{extraction::FormatPlugin, models::StringEntry};
+        for be in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("Game_Data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(dir.path().join("UnityPlayer.dll"), b"fake").unwrap();
+            let mut payload = ui05_payload(
+                "12 a 1 a 12 a s:m_Name a 4 [ s:Name s:Description s:SessionRule ] a",
+                be,
+                &[
+                    ("Name", "Magic conch"),
+                    ("Description", "Ask it anything"),
+                    ("SessionRule", "has the conch"),
+                ],
+                &[1],
+            );
+            let count = 40u32;
+            payload[32..36].copy_from_slice(&if be {
+                count.to_be_bytes()
+            } else {
+                count.to_le_bytes()
+            });
+            let identity = ("PerkBook", "", "Assembly-CSharp");
+            let bytes = ui05_asset(identity, [0; 16], payload, be, None);
+            let level = data.join("level0");
+            std::fs::write(&level, &bytes).unwrap();
+            let plugin = crate::unity::UnityPlugin::new();
+            let extract = || {
+                let rows = plugin.extract(dir.path()).unwrap();
+                let rows = rows.into_iter();
+                rows.filter(|row| row.id.contains("monobehaviour/10/"))
+                    .collect::<Vec<_>>()
+            };
+            let old = extract();
+            assert!(old.iter().all(|row| row.source != "Ask it anything"));
+            add_game_scripts(&data);
+            let mut rows = extract();
+            // Rows of saved projects keep their ids.
+            for row in &old {
+                let kept = |r: &StringEntry| r.id == row.id && r.source == row.source;
+                assert!(rows.iter().any(kept));
+            }
+            rows.retain(|row| old.iter().all(|saved| saved.id != row.id));
+            let added: Vec<_> = rows.iter().map(|row| row.source.as_str()).collect();
+            assert_eq!(added, ["Magic conch", "Ask it anything"]);
+            rows[0].translation = Some("Concha".into());
+            rows[1].translation = Some("Pregúntale".into());
+            let report = plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!(report.strings_written, 2);
+            let sf = SerializedFile::parse_path(&level).unwrap();
+            let fields = sf.read_mono_strings(10).unwrap();
+            let texts: Vec<_> = fields.iter().map(|field| field.text.trim_end()).collect();
+            assert!(texts.contains(&"Concha") && texts.contains(&"Pregúntale"));
+        }
     }
 
     /// With a type tree, a custom script's key field is refused the same way.
