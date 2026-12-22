@@ -31,6 +31,21 @@ fn cli_translation_options(
     }
 }
 
+/// Whether each request costs money. A subscription does not, and has no price
+/// that a limit could be checked against.
+fn bills_per_request(provider: &dyn TranslationProvider) -> bool {
+    !provider.is_free() && !matches!(provider.id(), "grok-sub" | "antigravity")
+}
+
+/// The limit of Settings bounds a run with a paid provider that has none of its
+/// own. `--cost-limit inf` lifts it.
+fn effective_cost_limit(option: Option<f64>, settings: Option<f64>, paid: bool) -> Option<f64> {
+    match option {
+        Some(limit) => (limit != f64::INFINITY).then_some(limit),
+        None => settings.filter(|_| paid),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_translate(
     config: AppConfig,
@@ -55,6 +70,27 @@ pub(crate) async fn cmd_translate(
     let db = Arc::new(open_existing_project(&project)?);
     let provider_reg = locust_providers::default_registry(&config);
     let scoped = !files.is_empty() || ids_from.is_some();
+    let chain: Vec<String> = std::iter::once(provider_id.clone())
+        .chain(fallback)
+        .collect();
+    let providers = || chain.iter().filter_map(|id| provider_reg.get(id));
+    let paid = providers().any(|p| bills_per_request(&*p));
+    // One limit covers the whole chain, and it would stop a subscription.
+    let subscription = providers().any(|p| !p.is_free() && !bills_per_request(&*p));
+    if let (true, true, None, Some(limit)) =
+        (paid, subscription, cost_limit, config.default_cost_limit)
+    {
+        eprintln!(
+            "Cost limit from Settings (${limit}) not applied: this chain has a subscription, which has no price per request"
+        );
+    }
+    let paid = paid && !subscription;
+    let cost_limit_usd = effective_cost_limit(cost_limit, config.default_cost_limit, paid);
+    if let (None, Some(limit)) = (cost_limit, cost_limit_usd) {
+        eprintln!(
+            "Cost limit from Settings: ${limit} (--cost-limit <USD> sets another one, --cost-limit inf lifts it)"
+        );
+    }
 
     let opts = TranslationOptions {
         source_lang: source,
@@ -63,7 +99,7 @@ pub(crate) async fn cmd_translate(
         allow_lossy_binary_fit,
         dialogue_window: dialogue_window
             .unwrap_or_else(|| TranslationOptions::default().dialogue_window),
-        cost_limit_usd: cost_limit,
+        cost_limit_usd,
         game_context: context,
         file_paths: (!files.is_empty()).then_some(files),
         entry_ids: ids_from.as_deref().map(read_scope_ids).transpose()?,
@@ -79,7 +115,6 @@ pub(crate) async fn cmd_translate(
     .capture_scope(&db)?;
 
     // Primary then fallbacks — shared chain in locust_core (same as HTTP server).
-    let chain: Vec<String> = std::iter::once(provider_id).chain(fallback).collect();
     let mut resolve_map: std::collections::HashMap<
         String,
         Arc<dyn locust_core::translation::TranslationProvider>,
@@ -440,6 +475,32 @@ mod tests {
         assert!(read_scope_ids(&dir.path().join("missing")).is_err());
         std::fs::write(&path, [0xff]).unwrap();
         assert!(read_scope_ids(&path).is_err());
+    }
+
+    #[test]
+    fn the_cost_limit_of_settings_bounds_paid_runs_without_their_own() {
+        for (option, settings, paid, expected) in [
+            ("", Some(5.0), true, Some(5.0)),
+            ("", Some(5.0), false, None),
+            ("", None, true, None),
+            ("--cost-limit=2", Some(5.0), true, Some(2.0)),
+            ("--cost-limit=0", Some(5.0), true, Some(0.0)),
+            ("--cost-limit=2", Some(5.0), false, Some(2.0)),
+            ("--cost-limit=inf", Some(5.0), true, None),
+        ] {
+            let args = ["locust", "translate", "project.db", "-p", "claude"]
+                .into_iter()
+                .chain((!option.is_empty()).then_some(option));
+            let Commands::Translate { cost_limit, .. } = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected translate")
+            };
+            assert_eq!(
+                effective_cost_limit(cost_limit, settings, paid),
+                expected,
+                "{option} {settings:?} {paid}"
+            );
+        }
     }
 
     #[test]

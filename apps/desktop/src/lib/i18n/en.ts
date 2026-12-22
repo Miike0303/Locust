@@ -54,6 +54,7 @@ export const en = {
   "fastWorkflow.optionsChanged": "These options differ from the saved workflow. Its completed stages cannot be resumed with changed options. Restore them or start a new workflow.",
   "fastWorkflow.contentChanged": "Project content changed. Validation must run again before injection.",
   "fastWorkflow.projectChanged": "The open project differs from the saved workflow. Reopen the original project to resume it.",
+  "fastWorkflow.spendUnknown": "The cost of an earlier step or job is not known, so the cost limit cannot be kept. Remove the limit in Settings to continue.",
   "fastWorkflow.failedTranslation": "The provider did not finish all required translations. Retry this stage before continuing.",
   "fastWorkflow.validationFailed": "Validation found blocking issues. Fix them before resuming injection.",
   "fastWorkflow.validationAdvisory": "{count} QA issues saved for review.",
