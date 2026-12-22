@@ -17,6 +17,56 @@ use super::zipsec::{check_entry_budget, max_zip_total_bytes};
 /// Read chunk size for streaming (1 MiB — balances syscall count vs peak RAM).
 const STREAM_CHUNK: usize = 1024 * 1024;
 
+/// Pauses between the attempts of [`rename_when_free`]; about 0.6 s in all.
+const BUSY_PAUSES_MS: [u64; 5] = [20, 40, 80, 160, 320];
+
+/// Rename a file, waiting a moment for another program to let go of it. On
+/// Windows an antivirus or indexer opens a file as soon as it is written, and a
+/// rename fails while it reads. Other errors are returned at once.
+pub(crate) fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_when_free_if(from, to, || Ok(()))
+}
+
+/// The same, asking `unchanged` again after each pause: whoever held the file
+/// may have written to it, and that must not be overwritten.
+pub(crate) fn rename_when_free_if(
+    from: &Path,
+    to: &Path,
+    mut unchanged: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut waited = false;
+    retry_while_busy(
+        || {
+            if waited {
+                unchanged()?;
+            }
+            waited = true;
+            fs::rename(from, to)
+        },
+        held_by_another,
+        std::thread::sleep,
+    )
+}
+
+/// ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+fn held_by_another(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn retry_while_busy<T>(
+    mut attempt: impl FnMut() -> std::io::Result<T>,
+    busy: impl Fn(&std::io::Error) -> bool,
+    mut wait: impl FnMut(std::time::Duration),
+) -> std::io::Result<T> {
+    for pause in BUSY_PAUSES_MS {
+        match attempt() {
+            Err(error) if busy(&error) => wait(std::time::Duration::from_millis(pause)),
+            result => return result,
+        }
+    }
+    attempt()
+}
+
 /// Result of streaming one zip entry.
 #[derive(Debug, Clone)]
 pub struct StreamedBytes {
@@ -410,6 +460,37 @@ pub fn total_ceiling() -> u64 {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn only_a_busy_file_is_tried_again_and_only_a_few_times() {
+        use std::io::{Error, ErrorKind};
+        let run = |failures: usize, kind: ErrorKind| {
+            let (mut calls, mut waited) = (0, 0);
+            let result = retry_while_busy(
+                || {
+                    calls += 1;
+                    if calls <= failures {
+                        Err(Error::from(kind))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |error| error.kind() == ErrorKind::PermissionDenied,
+                |pause| waited += pause.as_millis(),
+            );
+            (result.map_err(|error| error.kind()), calls, waited)
+        };
+        assert_eq!(run(0, ErrorKind::PermissionDenied), (Ok(()), 1, 0));
+        assert_eq!(run(2, ErrorKind::PermissionDenied), (Ok(()), 3, 60));
+        assert_eq!(
+            run(99, ErrorKind::PermissionDenied),
+            (Err(ErrorKind::PermissionDenied), 6, 620)
+        );
+        assert_eq!(
+            run(99, ErrorKind::NotFound),
+            (Err(ErrorKind::NotFound), 1, 0)
+        );
+    }
 
     #[test]
     fn owned_stage_does_not_claim_creation_collisions() {

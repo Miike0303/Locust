@@ -54,6 +54,32 @@ fn updating_a_durable_marker_never_unpublishes_its_previous_generation() {
 
 #[cfg(windows)]
 #[test]
+fn a_marker_held_for_a_moment_is_still_published() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let store = PatchStore::new(root.path());
+    let marker = store.journal_path();
+    store
+        .write_durable_json(&marker, &serde_json::json!({"generation": "old"}))
+        .unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(&marker)
+        .unwrap();
+    let release = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+    });
+    let published = store.write_durable_json(&marker, &serde_json::json!({"generation": "new"}));
+    release.join().unwrap();
+    published.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+    assert_eq!(value["generation"], "new");
+}
+
+#[cfg(windows)]
+#[test]
 fn denied_marker_replacement_preserves_the_committed_generation_and_foreign_files() {
     use std::os::windows::fs::OpenOptionsExt;
     let root = tempfile::tempdir().unwrap();

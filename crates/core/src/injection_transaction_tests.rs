@@ -2017,3 +2017,93 @@ fn c139_status_restore_undated_generation_uses_recorded_backup_hashes() {
     manager.restore(&report.backup_id).unwrap();
     assert_eq!(badge_status(&root)["applied"], serde_json::json!([]));
 }
+
+/// Keep `path` open for a moment, as an antivirus does with a new file.
+#[cfg(windows)]
+pub(super) fn hold_for_a_moment(path: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2) // no FILE_SHARE_DELETE
+        .open(path)
+        .unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_game_file_held_for_a_moment_is_still_injected_and_recovered() {
+    let outer = fixture();
+    let root = outer.path().join("game");
+    let result = run_with_hook(
+        &root,
+        "fixture",
+        Some("es"),
+        || Ok(()),
+        plugin,
+        |_| Ok(()),
+        &mut |step| match step {
+            Step::PlanPublished => {
+                hold_for_a_moment(&root.join("data/a.bin"));
+                Ok(())
+            }
+            Step::FilesCommitted => Err(error("injected interruption")),
+            _ => Ok(()),
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        fs::read(root.join("data/a.bin")).unwrap(),
+        b"translated payload",
+        "{:?}",
+        result.err()
+    );
+    recover_with_hook(&root, Default::default(), &mut |step| {
+        if step == Step::RecoverySnapshot {
+            hold_for_a_moment(&root.join("data/a.bin"));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        fs::read(root.join("data/a.bin")).unwrap(),
+        b"original payload"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn an_edit_saved_while_the_file_is_held_is_not_overwritten() {
+    use std::{io::Write, os::windows::fs::OpenOptionsExt};
+    let outer = fixture();
+    let root = outer.path().join("game");
+    let target = root.join("data/a.bin");
+    let result = run_with_hook(
+        &root,
+        "fixture",
+        Some("es"),
+        || Ok(()),
+        plugin,
+        |_| Ok(()),
+        &mut |step| {
+            if step == Step::PlanPublished {
+                let mut editor = fs::OpenOptions::new()
+                    .write(true)
+                    .share_mode(1 | 2) // no FILE_SHARE_DELETE
+                    .open(&target)
+                    .unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    editor.write_all(b"edited by a person").unwrap();
+                });
+            }
+            Ok(())
+        },
+    );
+    let message = result.expect_err("the edit must stop the injection");
+    assert!(message.to_string().contains("changed"), "{message}");
+    assert_eq!(fs::read(&target).unwrap(), b"edited by a person");
+}

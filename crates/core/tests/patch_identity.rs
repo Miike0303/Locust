@@ -82,6 +82,21 @@ fn dlsite_path_detection_uses_whole_tokens_nearest_component_and_first_match() {
         ("D:/games/ABRJ123456X/", None),
         ("D:/games/RJ123456789/", None),
         ("D:/games/éRJ123456/", None),
+        // Folder names in Japanese put no space around the code.
+        ("D:/games/RJ01234567体験版/", Some("RJ01234567")),
+        ("D:/games/ゲームrj123456製品版/", Some("RJ123456")),
+        ("D:/games/게임RJ123456/", Some("RJ123456")),
+        // More digits or Latin letters still make it another word.
+        ("D:/games/RJ123456７/", None),
+        ("D:/games/RJ123456Ａ/", None),
+        ("D:/games/体験版XRJ123456/", None),
+        // RG names the circle, so the code of the game goes first.
+        (
+            "D:/games/[RG01234567][RJ07654321] Game/",
+            Some("RJ07654321"),
+        ),
+        ("D:/RJ123456/[RG01234567] Game/", Some("RG01234567")),
+        ("D:/games/[RJ123456] [VJ123456] Game/", Some("RJ123456")),
         ("D:/RJ123456/[vj01234567] Title/", Some("VJ01234567")),
         ("D:/games/[bj123456] [RG01234567]/", Some("BJ123456")),
         (r"D:\games\[RG01234567] Title\game", Some("RG01234567")),

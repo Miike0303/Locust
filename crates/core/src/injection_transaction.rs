@@ -10,6 +10,7 @@ use crate::{
     error::{LocustError, Result},
     extraction::InjectionReport,
     patch::{
+        stream::rename_when_free_if,
         zipsec::{ensure_no_links, safe_stored_rel},
         GameLock, PatchStore,
     },
@@ -1062,6 +1063,18 @@ fn inspect_target(root: &Path, path: &str) -> Result<Option<Fingerprint>> {
     }
 }
 
+/// The check of [`rename_when_free_if`]: the game file is still the one that was inspected.
+fn still(root: &Path, path: &str, expected: &Option<Fingerprint>) -> std::io::Result<()> {
+    match inspect_target(root, path) {
+        Ok(now) if now == *expected => Ok(()),
+        Ok(_) => Err(std::io::Error::other(format!(
+            "game file changed while another program was using it: {path}"
+        ))),
+        Err(LocustError::IoError(error)) => Err(error),
+        Err(error) => Err(std::io::Error::other(error.to_string())),
+    }
+}
+
 impl Operation {
     fn set_phase(&mut self, phase: Phase) -> Result<()> {
         publish(&self.root, &self.directory.join("phase.json"), &phase)?;
@@ -1500,7 +1513,9 @@ fn run_with_mode_hook<B, T>(
                 change.path
             )));
         }
-        fs::rename(staged, destination)?;
+        rename_when_free_if(&staged, &destination, || {
+            still(root, &change.path, &change.original)
+        })?;
         hook(Step::Installed(index))?;
     }
     for change in &plan.files {
@@ -1749,7 +1764,9 @@ fn write_files_with_hook(
                 change.path
             )));
         }
-        fs::rename(&temp, &destination)?;
+        rename_when_free_if(&temp, &destination, || {
+            still(root, &change.path, &change.original)
+        })?;
         sync_directory_best_effort(parent);
         hook(Step::Installed(index))?;
     }
@@ -2180,7 +2197,7 @@ fn recover_locked_root(
                     change.path
                 )));
             }
-            fs::rename(temp, destination)?;
+            rename_when_free_if(&temp, &destination, || still(root, &change.path, &now))?;
             report.restored += 1;
         } else if now.is_some() {
             fs::remove_file(destination)?;
@@ -2276,6 +2293,22 @@ mod prepared_file_tests {
             fs::write(root.join(path), b"original bytes").unwrap();
         }
         (temp, root, files)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_prepared_file_replaces_one_that_is_held_for_a_moment() {
+        let (_temp, root, files) = fixture();
+        write_files_with_hook(&root, &files, "register-language", &mut |step| {
+            if step == Step::PlanPublished {
+                super::tests::hold_for_a_moment(&root.join(&files[0].0));
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (path, bytes) in &files {
+            assert_eq!(&fs::read(root.join(path)).unwrap(), bytes);
+        }
     }
 
     #[test]

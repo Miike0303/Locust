@@ -8,7 +8,7 @@ use crate::database::{sha256_file, sha256_path};
 use crate::error::{LocustError, Result};
 
 use super::manifest::{BackupFileEntry, BackupManifest, Journal, Receipt};
-use super::stream::StagingDir;
+use super::stream::{rename_when_free, StagingDir};
 use super::zipsec::safe_stored_rel;
 
 /// Well-known directory beside the game root.
@@ -172,7 +172,7 @@ impl PatchStore {
         // std::fs::rename replaces existing files on Unix and Windows. The
         // staged file is under this same parent, so no cross-volume copy or
         // dest->aside fallback may turn a committed marker into an absent one.
-        fs::rename(&tmp, path).map_err(|error| {
+        rename_when_free(&tmp, path).map_err(|error| {
             LocustError::PatchError(format!(
                 "publish marker {} -> {}: {error}",
                 tmp.display(),
@@ -207,7 +207,7 @@ impl PatchStore {
             )));
         }
         if !dest.exists() {
-            return fs::rename(tmp, dest).map_err(|e| {
+            return rename_when_free(tmp, dest).map_err(|e| {
                 LocustError::PatchError(format!(
                     "rename {} → {}: {e}",
                     tmp.display(),
@@ -218,7 +218,7 @@ impl PatchStore {
         let mut staging = StagingDir::create_prepared(parent)?;
         let aside = staging.child("previous");
         let original_handle = fs::File::open(dest)?;
-        fs::rename(dest, &aside).map_err(|e| {
+        rename_when_free(dest, &aside).map_err(|e| {
             LocustError::PatchError(format!(
                 "move aside {} → {}: {e}",
                 dest.display(),
@@ -226,8 +226,8 @@ impl PatchStore {
             ))
         })?;
         staging.register_file(&aside, &original_handle)?;
-        if let Err(e) = fs::rename(tmp, dest) {
-            if let Err(restore_error) = fs::rename(&aside, dest) {
+        if let Err(e) = rename_when_free(tmp, dest) {
+            if let Err(restore_error) = rename_when_free(&aside, dest) {
                 staging.disarm();
                 return Err(LocustError::PatchError(format!(
                     "replacement failed: {e}; restoration failed: {restore_error}; previous file retained at {}",

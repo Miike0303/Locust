@@ -353,3 +353,54 @@ fn link_inserted_at_write_boundary_is_rejected_before_asset_mutation() {
     rollback(root, RollbackOptions::default()).unwrap();
     assert_preserved(&keep);
 }
+
+/// Open `path` as an antivirus does: nobody can rename or replace it meanwhile.
+#[cfg(windows)]
+fn hold(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2) // no FILE_SHARE_DELETE
+        .open(path)
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_held_for_a_moment_is_still_replaced() {
+    for held in ["input", "fonts/game.ttf"] {
+        let dir = game();
+        let root = dir.path();
+        let input = root.join("input");
+        fs::write(&input, b"input").unwrap();
+        let scanner = hold(&root.join(held));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(scanner);
+        });
+        let replaced = PatchStore::replace_file(&input, &root.join("fonts/game.ttf"));
+        release.join().unwrap();
+        replaced.unwrap_or_else(|error| panic!("{held}: {error}"));
+        assert_eq!(fs::read(root.join("fonts/game.ttf")).unwrap(), b"input");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_that_stays_held_fails_and_keeps_both_files() {
+    for held in ["input", "fonts/game.ttf"] {
+        let dir = game();
+        let root = dir.path();
+        let input = root.join("input");
+        fs::write(&input, b"input").unwrap();
+        let scanner = hold(&root.join(held));
+        assert!(PatchStore::replace_file(&input, &root.join("fonts/game.ttf")).is_err());
+        drop(scanner);
+        assert_eq!(fs::read(&input).unwrap(), b"input", "{held}");
+        assert_eq!(
+            fs::read(root.join("fonts/game.ttf")).unwrap(),
+            b"orig",
+            "{held}"
+        );
+    }
+}
