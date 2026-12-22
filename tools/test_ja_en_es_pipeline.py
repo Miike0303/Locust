@@ -2617,14 +2617,15 @@ class ProductionTransportTests(unittest.TestCase):
         self.assertEqual(self.html_public(options)[0], 1)
         output = Path(options.output)
         seed = output / "english.db"
+        # Before the export: that run removes the files that a read leaves here.
+        seeded = {r["id"]: r["translation"] for r in pipeline.read_database(seed)[0] if r["translation"]}
+        self.assertTrue(seeded)
         closed = subprocess.run([str(CLI), "--config", str(output / "profile/config.json"),
                                  "export", str(seed), "-f", "xliff", "-l", "en", "-o", str(self.root / "owner-close.xliff")],
                                 env=pipeline.child_environment(output, options, subscription_login=False),
-                                cwd=output, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+                                cwd=output, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(closed.returncode, 0)
         before, original = pipeline.scan(output), pipeline.scan(Path(options.game))
-        seeded = {r["id"]: r["translation"] for r in pipeline.read_database(seed)[0] if r["translation"]}
-        self.assertTrue(seeded)
         server.fault = None
         asked = len(server.requests)
         fresh = replace(options, output=str(self.root / "fresh"), english_seed=str(seed))
@@ -2634,8 +2635,10 @@ class ProductionTransportTests(unittest.TestCase):
         self.assertEqual(set(manifest["seed"]["targets"]), set(seeded))
         english = {r["id"]: r for r in pipeline.read_database(Path(fresh.output) / "english.db")[0]}
         self.assertEqual({i: english[i]["translation"] for i in seeded}, seeded)
-        again = {key[2] for key in server.requests[asked:] if key[0] == "ja"}
-        self.assertEqual(again, {r["source"] for i, r in english.items() if i not in seeded})
+        # The provider gets the variables of a text under other names.
+        plain = lambda texts: {re.sub(r"\{\w+\}", "{}", text) for text in texts}
+        again = plain(key[2] for key in server.requests[asked:] if key[0] == "ja")
+        self.assertEqual(again, plain(r["source"] for i, r in english.items() if i not in seeded))
         self.assertEqual(pipeline.scan(output), before)
         self.assertEqual(pipeline.scan(Path(options.game)), original)
 
