@@ -69,7 +69,12 @@ pub(crate) fn cmd_glossary(action: GlossaryCommands) -> anyhow::Result<()> {
         } => {
             let db = Arc::new(open_existing_project(&project)?);
             let glossary = Glossary::new(db);
-            glossary.delete(&term, &lang_pair)?;
+            if !glossary.delete(&term, &lang_pair)? {
+                anyhow::bail!(
+                    "no glossary term '{term}' for {lang_pair}; `locust glossary list` shows the \
+                     exact terms"
+                );
+            }
             println!("Deleted: {} ({})", term, lang_pair);
         }
         GlossaryCommands::Copy {

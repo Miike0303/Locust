@@ -156,13 +156,14 @@ impl Database {
         Ok(entries)
     }
 
-    pub fn delete_glossary_entry(&self, term: &str, lang_pair: &str) -> Result<()> {
+    /// False when no such term exists.
+    pub fn delete_glossary_entry(&self, term: &str, lang_pair: &str) -> Result<bool> {
         let conn = lock_connection(&self.conn);
-        conn.execute(
+        let deleted = conn.execute(
             "DELETE FROM glossary WHERE term = ?1 AND lang_pair = ?2",
             params![term, lang_pair],
         )?;
-        Ok(())
+        Ok(deleted > 0)
     }
 }
 

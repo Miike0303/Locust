@@ -127,6 +127,13 @@ pub(crate) async fn cmd_translate(
             None => eprintln!("provider '{id}' not found, will skip"),
         }
     }
+    if resolve_map.is_empty() {
+        anyhow::bail!(
+            "provider '{}' is not available. `locust providers` lists the available ones; those \
+             that need an API key appear once it is configured.",
+            chain.join("', '")
+        );
+    }
     let resolve_map = Arc::new(resolve_map);
 
     run_translation(

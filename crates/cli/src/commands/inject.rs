@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use comfy_table::Table;
 use locust_core::backup::BackupManager;
-use locust_core::database::{Database, EntryFilter};
+use locust_core::database::EntryFilter;
 use locust_core::models::{OutputMode, StringEntry};
 use locust_core::validation::count_binary_slot_oversize;
 use tokio::sync::mpsc;
@@ -417,7 +417,7 @@ pub(crate) fn cmd_register_lang(
     lang: String,
     label: String,
 ) -> anyhow::Result<()> {
-    let db = project.as_deref().map(Database::open).transpose()?;
+    let db = project.as_deref().map(open_existing_project).transpose()?;
     let report = locust_formats::rpgmaker_lang::register_language_with_db(
         &game_path,
         &lang,
@@ -452,6 +452,7 @@ pub(crate) fn cmd_register_lang(
 mod tests {
     use super::*;
     use crate::test_support::{patch_test_tempdir, save_translated, TestProfile};
+    use locust_core::database::Database;
     use locust_core::models::StringStatus;
     use std::fs;
 
