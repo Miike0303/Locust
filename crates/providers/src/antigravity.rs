@@ -248,9 +248,7 @@ impl AntigravityProvider {
                     }
                 }));
             } else {
-                // Only reached when stdout did not parse as the expected array,
-                // so a login notice there is not a translated line.
-                if auth_message(&output.stderr) || auth_message(&output.stdout) {
+                if auth_message(&output.stderr) || login_notice(&output.stdout) {
                     return Err(LocustError::ProviderError(
                         "Antigravity unauthorized; log in to Antigravity CLI again".into(),
                     ));
@@ -265,6 +263,13 @@ impl AntigravityProvider {
         }
         Ok(results)
     }
+}
+
+/// A login notice on stdout is plain text. An answer that holds an array, even a
+/// broken one, carries game text, where "login" or "401" is an ordinary word.
+fn login_notice(stdout: &str) -> bool {
+    let compact: String = stdout.split_whitespace().collect();
+    !compact.contains("[\"") && !compact.contains("[{") && auth_message(stdout)
 }
 
 fn auth_message(text: &str) -> bool {
@@ -298,7 +303,7 @@ fn process_error(output: &ProcessOutput) -> LocustError {
     let lower = output.stderr.to_ascii_lowercase();
     // Classify BEFORE taking the tail: a long stack trace can hide the reason.
     // Keep the marker visible to core's is_retryable, with auth taking priority.
-    let reason = if auth_message(&output.stderr) || auth_message(&output.stdout) {
+    let reason = if auth_message(&output.stderr) || login_notice(&output.stdout) {
         "unauthorized; log in to Antigravity CLI"
     } else {
         [
@@ -863,6 +868,35 @@ mod tests {
             assert!(!is_retryable(&error));
             assert!(error.to_string().contains("unauthorized"));
             assert_eq!(runner.calls.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn game_words_in_a_broken_answer_are_not_a_login_failure() {
+        for broken in [
+            "[\"Login\", \"Enter your credentials\"",
+            "```json\n[\n  \"Forbidden\", \"401\"]\n```",
+            "[{\"translation\": \"Sign in\"}]",
+        ] {
+            let (provider, runner) = fake(move |args| {
+                // Only the whole batch gets the broken answer; each half works.
+                if args
+                    .iter()
+                    .any(|arg| arg.contains("source 0") && arg.contains("source 3"))
+                {
+                    output(broken)
+                } else {
+                    output("[\"uno\", \"dos\"]")
+                }
+            });
+            let mut input = requests(4);
+            for (index, request) in input.iter_mut().enumerate() {
+                request.source = format!("source {index}");
+            }
+            let results = provider.translate(&input).await.unwrap();
+            let translations: Vec<_> = results.iter().map(|r| r.translation.as_str()).collect();
+            assert_eq!(translations, ["uno", "dos", "uno", "dos"], "{broken}");
+            assert_eq!(runner.calls.lock().unwrap().len(), 3);
         }
     }
 
