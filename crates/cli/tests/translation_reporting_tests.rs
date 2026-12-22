@@ -83,6 +83,70 @@ fn validate_accepts_translated_nameboxes_including_pivot_baseline() {
 }
 
 #[test]
+fn translate_respects_the_cost_limit_of_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("limit.db");
+    let db = Database::open(&project).unwrap();
+    db.save_entries(&[StringEntry::new("line", "Hello", "Map001.json".into())])
+        .unwrap();
+    drop(db);
+    // Nothing listens there: a request would fail with another error.
+    let config = dir.path().join("config.json");
+    let settings = serde_json::json!({
+        "default_cost_limit": 0.0,
+        "providers": {"claude": {"api_key": "test-key", "base_url": "http://127.0.0.1:9"}}
+    });
+    std::fs::write(&config, settings.to_string()).unwrap();
+    let assertion = locust()
+        .env("LOCUST_CONFIG", &config)
+        .args(["translate", project.to_str().unwrap()])
+        .args(["--provider", "claude", "--no-memory"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&assertion.get_output().stderr);
+    assert!(stderr.contains("cost limit exceeded"), "{stderr}");
+    assert!(
+        stderr.contains("Cost limit from Settings: $0 (--cost-limit"),
+        "{stderr}"
+    );
+}
+
+/// A subscription has no price per request, so a limit would stop it at once.
+#[test]
+fn the_cost_limit_of_settings_does_not_stop_a_subscription_in_a_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("chain.db");
+    let db = Database::open(&project).unwrap();
+    db.save_entries(&[StringEntry::new("line", "Hello", "Map001.json".into())])
+        .unwrap();
+    drop(db);
+    // It is found, but it cannot run.
+    let agy = dir.path().join("agy");
+    std::fs::write(&agy, "").unwrap();
+    let config = dir.path().join("config.json");
+    let settings = serde_json::json!({
+        "default_cost_limit": 0.0,
+        "providers": {
+            "claude": {"api_key": "test-key", "base_url": "http://127.0.0.1:9"},
+            "antigravity": {"extra": {"agy_path": agy}}
+        }
+    });
+    std::fs::write(&config, settings.to_string()).unwrap();
+    let assertion = locust()
+        .env("LOCUST_CONFIG", &config)
+        .args(["translate", project.to_str().unwrap(), "--no-memory"])
+        .args(["--provider", "antigravity", "--fallback", "claude"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&assertion.get_output().stderr);
+    assert!(
+        stderr.contains("not applied: this chain has a subscription"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cannot enforce a cost limit"), "{stderr}");
+}
+
+#[test]
 fn translate_all_rows_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("success.db");

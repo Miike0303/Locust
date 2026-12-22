@@ -56,6 +56,7 @@ export const es: Record<keyof typeof en, string> = {
   "fastWorkflow.optionsChanged": "Estas opciones son diferentes de las del flujo guardado. No se pueden reanudar sus etapas completadas con otras opciones. Restáurelas o inicie un flujo nuevo.",
   "fastWorkflow.contentChanged": "El contenido del proyecto cambió. Hay que repetir la validación antes de inyectar.",
   "fastWorkflow.projectChanged": "El proyecto abierto es diferente del flujo guardado. Abra el proyecto original para reanudarlo.",
+  "fastWorkflow.spendUnknown": "No se conoce el coste de un paso o trabajo anterior, así que no se puede respetar el límite de coste. Quite el límite en Ajustes para continuar.",
   "fastWorkflow.failedTranslation": "El proveedor no terminó todas las traducciones necesarias. Reintente esta etapa antes de continuar.",
   "fastWorkflow.validationFailed": "La validación encontró problemas que impiden continuar. Corríjalos antes de reanudar la inyección.",
   "fastWorkflow.validationAdvisory": "Se guardaron {count} incidencias de calidad para revisión.",

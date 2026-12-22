@@ -2243,7 +2243,7 @@ class ProductionTransportTests(unittest.TestCase):
         original_owner = pipeline.read_json_file(owner_path)
         actual_read, actual_run = pipeline.read_database, subprocess.run
         variants = ("foreign-file", "foreign-id", "source", "context", "metadata", "stale", "format", "warning",
-                    "root", "pivot", "blank-ready", "provider", "shrink", "created")
+                    "root", "pivot", "blank-ready", "provider", "shrink", "created", "recorded-format", "unknown-key")
         for fault in variants:
             with self.subTest(fault=fault):
                 changed = copy.deepcopy(seed_rows)
@@ -2263,6 +2263,8 @@ class ProductionTransportTests(unittest.TestCase):
                 elif fault == "provider": ready["provider_used"] = "import"
                 elif fault == "shrink": changed.pop()
                 elif fault == "created": ready["created_at"] = None
+                elif fault == "recorded-format": metadata["extracted_format"] = "kirikiri"
+                elif fault == "unknown-key": metadata["unknown"] = True
                 owner = copy.deepcopy(original_owner)
                 # Coordinated data forgery cannot authorize another source or
                 # defeat comparison against a NEW actual CLI extraction.
@@ -2367,7 +2369,7 @@ class ProductionTransportTests(unittest.TestCase):
     def test_damaged_catalog_and_ready_controls_cannot_seed_or_advance(self):
         options, primary, seed, before, _, _ = self.closed_seed()
         actual = subprocess.run
-        for fault in ("language", "source", "target", "incomplete", "unknown-control"):
+        for fault in ("language", "source", "target", "incomplete", "space", "unknown-control"):
             with self.subTest(fault=fault):
                 fresh = replace(options, output=str(self.root / ("bad-cat-" + fault)), english_seed=str(seed))
                 imported = False
@@ -2381,6 +2383,7 @@ class ProductionTransportTests(unittest.TestCase):
                         elif fault == "source": text = text.replace("こんにちは", "違う")
                         elif fault == "target": text = text.replace("Hello", "Forged")
                         elif fault == "incomplete": text = re.sub(r"<trans-unit.*?</trans-unit>", "", text, count=1, flags=re.S)
+                        elif fault == "space": text = text.replace('xml:space="preserve"', 'xml:space="default"')
                         if fault != "unknown-control": path.write_text(text, encoding="utf-8")
                     if argv[3] == "import": imported = True
                     if fault == "unknown-control" and argv[3] == "validate":
@@ -2427,7 +2430,7 @@ class ProductionTransportTests(unittest.TestCase):
                         # independent production validator must still refuse
                         # newly invented controls after import into the NEW DB.
                         escaped_id = chosen["id"].replace("&", "&amp;").replace('"', "&quot;")
-                        pattern = r'(<trans-unit id="' + re.escape(escaped_id) + r'">.*?<target>).*?(</target>)'
+                        pattern = r'(<trans-unit id="' + re.escape(escaped_id) + r'"[^>]*>.*?<target>).*?(</target>)'
                         text, count = re.subn(pattern, r'\g<1>Invalid [unknown]\g<2>', text, flags=re.S)
                         self.assertEqual(count, 1)
                         path.write_text(text, encoding="utf-8")

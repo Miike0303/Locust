@@ -37,6 +37,7 @@ OWNER = "locust-ja-en-es-pipeline"
 PROVIDER = "pipeline-scripted"
 FALLBACK_TEST_PROVIDER = "pipeline-google-scripted"
 READY = {"translated", "reviewed", "approved"}
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 DUMMY_KEY = "pipeline-dummy-not-a-credential"
 MODEL = "scripted-fixture"
 RESERVED = {".locust", ".locust-injections"}
@@ -1430,7 +1431,8 @@ def verify_seed_catalog(path, targets):
             "Seed catalog language/structure mismatch")
     found = {}
     for unit in file[0]:
-        require(unit.tag == namespace + "trans-unit" and set(unit.attrib) == {"id"} and len(unit) == 2,
+        require(unit.tag == namespace + "trans-unit" and set(unit.attrib) - {XML_SPACE} == {"id"}
+                and unit.attrib.get(XML_SPACE, "preserve") == "preserve" and len(unit) == 2,
                 "Malformed seed catalog unit")
         identifier = unit.attrib["id"]
         require(identifier in targets and identifier not in found, "Unknown/duplicate seed catalog ID")
@@ -1442,6 +1444,14 @@ def verify_seed_catalog(path, targets):
         found[identifier] = target.text
     require(found.keys() == targets.keys(), "Incomplete seed catalog")
     return file_hash(path)
+
+
+def seed_metadata(metadata, old_root, format_id):
+    """Only known keys. Projects of older versions do not record their format."""
+    require(set(metadata) - {"extracted_format"} == {"game_root", "extraction_warnings"}
+            and metadata["extraction_warnings"] == []
+            and metadata.get("extracted_format", format_id) == format_id
+            and norm(metadata["game_root"]) == norm(old_root), "Seed root/metadata/pivot mismatch")
 
 
 def seed_logical(snapshot, rows, metadata, settings):
@@ -1849,8 +1859,7 @@ class Pipeline:
         require(file_hash(snapshot) == {k: identity[k] for k in ("sha256", "size")}, "Seed snapshot hash mismatch")
         rows, metadata = read_database(snapshot)
         old_root = path.parent / "work-game"
-        require(set(metadata) == {"game_root", "extraction_warnings"} and metadata["extraction_warnings"] == []
-                and norm(metadata["game_root"]) == norm(old_root), "Seed root/metadata/pivot mismatch")
+        seed_metadata(metadata, old_root, self.options.format)
         require(remapped_inventory(rows, old_root, self.work, self.options.format) == self.manifest["japanese_inventory"]
                 and inventory(rows, old_root, self.options.format) == owner["japanese_inventory"]
                 and seed_logical(snapshot, rows, metadata, owner["settings"]) == owner["databases"]["english.db"]["logical_sha256"]
@@ -1921,13 +1930,13 @@ class Pipeline:
                 "Resume seed artifact hash drift")
         rows, metadata = read_database(snapshot)
         source_settings = {"glossary": evidence["source_glossary"]} if "source_glossary" in evidence else {}
-        require(seed_logical(snapshot, rows, metadata, source_settings) == evidence["snapshot_logical_sha256"]
-                and set(metadata) == {"game_root", "extraction_warnings"}, "Resume seed snapshot drift")
+        require(seed_logical(snapshot, rows, metadata, source_settings) == evidence["snapshot_logical_sha256"],
+                "Resume seed snapshot drift")
         # Historical seed path is only a root-normalization datum. Never open
         # the old input/manifest/config/executable or re-export/re-import it.
         old_root = Path(candidate["settings"]["english_seed"]).parent / "work-game"
-        require(norm(metadata["game_root"]) == norm(old_root)
-                and remapped_inventory(rows, old_root, self.work, self.options.format) == candidate["japanese_inventory"],
+        seed_metadata(metadata, old_root, self.options.format)
+        require(remapped_inventory(rows, old_root, self.work, self.options.format) == candidate["japanese_inventory"],
                 "Resume seed full Japanese inventory drift")
         complete = {r["id"]: r for r in rows if r["status"] in READY}
         require(verify_seed_catalog(catalog, complete) == evidence["catalog"], "Resume complete seed catalog drift")
