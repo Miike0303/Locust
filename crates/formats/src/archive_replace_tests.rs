@@ -69,6 +69,66 @@ fn c121_asar_direct_revisions_exclude_private_backups() {
     direct_archive_revisions(root.path(), &archive, "tyrano");
 }
 
+/// The selected game keeps its archive, so a second one in the translated copy
+/// only doubles the size of what people share.
+#[tokio::test]
+async fn a_translated_copy_does_not_keep_the_previous_archive() {
+    use locust_core::{
+        backup::BackupManager, database::Database, extraction::MultiLangInjector,
+        models::OutputMode,
+    };
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    let archive = game.join("resources").join("app.asar");
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    // A folder of the game with a similar name is not ours.
+    let foreign = format!(
+        "resources/.locust-stage-{}/previous",
+        "0b0f2c52-5c1e-4a53-9a55-0a3f3f1f8b11"
+    );
+    fs::create_dir(game.join(&foreign).parent().unwrap()).unwrap();
+    fs::write(game.join(&foreign), b"of the game").unwrap();
+    let script = b"Hello original.[p]\n".to_vec();
+    let original = crate::tyrano_asar::write_asar(&[("data/scenario/main.ks".into(), script)]);
+    fs::write(&archive, original.unwrap()).unwrap();
+    let registry = Arc::new(crate::default_registry());
+    let plugin = registry.get("tyrano").unwrap();
+    let mut rows = plugin.extract(&game).unwrap();
+    rows[0].translation = Some("Hola.[p]".into());
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    db.save_entries(&rows).unwrap();
+    let manager = Arc::new(BackupManager::new(temp.path().join("backups")));
+    let output = temp.path().join("out");
+    let (tx, _rx) = tokio::sync::mpsc::channel(20);
+    let report = MultiLangInjector::new(registry.clone(), db, manager)
+        .inject(
+            &game,
+            "tyrano",
+            OutputMode::Replace,
+            vec!["es".into()],
+            Some(output.clone()),
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.reports["es"].strings_written, 1, "{report:?}");
+    assert!(report.reports["es"].warnings.is_empty(), "{report:?}");
+    let copy = output.join("game-es");
+    let mut files: Vec<_> = walkdir::WalkDir::new(copy.join("resources"))
+        .into_iter()
+        .map(|entry| entry.unwrap().into_path())
+        .filter(|path| path.is_file())
+        .map(|path| path.strip_prefix(&copy).unwrap().to_path_buf())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [PathBuf::from(&foreign), "resources/app.asar".into()]
+    );
+    assert_eq!(plugin.extract(&copy).unwrap()[0].source, "Hola.[p]");
+}
+
 #[test]
 fn c121_nw_direct_revisions_exclude_private_backups() {
     let root = tempfile::tempdir().unwrap();
