@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::database::sha256_file;
 use crate::error::{LocustError, Result};
+use crate::patch::stream::rename_when_free;
 use crate::patch::GameLock;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -999,7 +1000,7 @@ impl BackupManager {
             tracing::warn!(%error, backup = %id, "Backup created without authoritative reference index");
             BackupReferenceIndex::mark_unverified(&self.backup_root, &BTreeSet::from([id.clone()]));
         }
-        fs::rename(path.join("manifest.pending"), path.join("manifest.json"))?;
+        rename_when_free(&path.join("manifest.pending"), &path.join("manifest.json"))?;
         unfinished.finished();
         Ok(BackupEntry {
             id,
@@ -1382,7 +1383,7 @@ impl BackupManager {
                         }
                         checked_absolute(&dest)?;
                         fs::set_permissions(&staged, permissions)?;
-                        fs::rename(&staged, &dest)?;
+                        rename_when_free(&staged, &dest)?;
                         Ok(())
                     })();
                     if result.is_err() {
@@ -3874,6 +3875,32 @@ mod tests {
             fs::read(backup.path.join("payload/file")).unwrap(),
             b"original"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restore_waits_for_a_file_that_is_held_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("story.txt"), b"original").unwrap();
+        let manager = BackupManager::new(temp.path().join("backups"));
+        let backup = manager.create_backup(&game).unwrap();
+        fs::write(game.join("story.txt"), b"translated").unwrap();
+        let scanner = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2) // no FILE_SHARE_DELETE
+            .open(game.join("story.txt"))
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(scanner);
+        });
+        let restored = manager.restore(&backup.id);
+        release.join().unwrap();
+        restored.unwrap();
+        assert_eq!(fs::read(game.join("story.txt")).unwrap(), b"original");
     }
 
     #[test]

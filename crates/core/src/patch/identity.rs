@@ -20,14 +20,23 @@ pub fn normalize_dlsite_code(code: &str) -> Result<String> {
     }
 }
 
+/// Whether a character cannot belong to the same word as a DLsite code. Letters
+/// without case (kana, kanji, hangul) are written against a code with no space,
+/// so they end it as punctuation does; `é` or a full-width digit do not.
+fn ends_code_token(c: char) -> bool {
+    !c.is_alphanumeric() || (c.is_alphabetic() && !c.is_lowercase() && !c.is_uppercase())
+}
+
 /// Find the first whole alphanumeric token that is a DLsite code, searching the
 /// game folder before its ancestors. Both path separators work on every platform.
+/// An RG code names the circle, so another code of the same folder goes before it.
 pub fn detect_dlsite_code(path: &Path) -> Option<String> {
     let path = path.to_string_lossy();
     path.rsplit(['/', '\\']).find_map(|component| {
         component
-            .split(|c: char| !c.is_alphanumeric())
-            .find_map(|token| normalize_dlsite_code(token).ok())
+            .split(ends_code_token)
+            .filter_map(|token| normalize_dlsite_code(token).ok())
+            .min_by_key(|code| code.starts_with("RG"))
     })
 }
 
