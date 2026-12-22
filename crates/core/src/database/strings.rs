@@ -1330,6 +1330,7 @@ impl Database {
             incoming.retain(|id, _| existing.contains_key(id));
         }
         let mut format_to_record = None;
+        let mut other_format_left_rows = false;
         if let Some((format, force)) = extracted_as {
             let recorded: Option<String> = tx
                 .query_row(
@@ -1366,6 +1367,8 @@ impl Database {
                 }
                 if same_work || !preserve_missing {
                     format_to_record = Some(format);
+                    // This format never extracts them again. A pivot only keeps its rows.
+                    other_format_left_rows = recorded.is_some() && !database_is_pivoted;
                 }
             }
         }
@@ -1380,6 +1383,11 @@ impl Database {
 
         {
             let mut delete = tx.prepare_cached("DELETE FROM strings WHERE id = ?1")?;
+            // A cleared translation still has its history.
+            let mut delete_unused = tx.prepare_cached(
+                "DELETE FROM strings WHERE id = ?1 AND translation IS NULL AND status = 'pending'
+                 AND NOT EXISTS (SELECT 1 FROM string_revisions WHERE entry_id = ?1)",
+            )?;
             for (id, stored) in &existing {
                 if !skipped_saved_ids.contains(id)
                     && (replaced_ids.contains(id)
@@ -1390,6 +1398,11 @@ impl Database {
                     if has_saved_translation(&stored.translation) {
                         stats.lost_translations += 1;
                     }
+                } else if other_format_left_rows
+                    && !incoming.contains_key(id)
+                    && !skipped_saved_ids.contains(id)
+                {
+                    stats.removed += delete_unused.execute(params![id])?;
                 }
             }
         }

@@ -38,6 +38,7 @@ impl std::error::Error for OtherFormat {}
 
 fn merge_extracted(
     db: &Database,
+    db_path: &Path,
     game_root: &Path,
     format: &str,
     entries: &[StringEntry],
@@ -47,16 +48,21 @@ fn merge_extracted(
     // Both real extracts and scratch previews must check before merging: a
     // complete merge removes entries absent from the selected game's sources.
     if !force {
-        if let Some(value) = db.get_project_metadata("game_root")? {
-            let recorded_root: PathBuf = serde_json::from_value(value)?;
-            if !locust_core::database::paths_identical(&recorded_root, game_root) {
-                anyhow::bail!(
-                    "The project database belongs to the game at \"{}\", but \"{}\" is being extracted. \
-                     Pass `-o <other.db>` to use another database, or `--force` to merge anyway.",
-                    recorded_root.display(),
-                    game_root.display()
-                );
+        let owner = match db.get_project_metadata("game_root")? {
+            Some(value) => {
+                let root: PathBuf = serde_json::from_value(value)?;
+                (!locust_core::database::paths_identical(&root, game_root))
+                    .then(|| root.display().to_string())
             }
+            None => locust_core::project::other_game_of_project(db, db_path, game_root)?,
+        };
+        if let Some(owner) = owner {
+            anyhow::bail!(
+                "The project database belongs to the game at \"{owner}\", but \"{}\" is being \
+                 extracted. Pass `-o <other.db>` to use another database, or `--force` to merge \
+                 anyway.",
+                game_root.display()
+            );
         }
     }
     let merge = match db.merge_extraction(format, entries, !preserve_missing, force)? {
@@ -107,6 +113,7 @@ fn preview_extract_merge_in(
     let merge = |force| {
         merge_extracted(
             &scratch,
+            db_path,
             game_root,
             format,
             entries,
@@ -266,6 +273,7 @@ fn cmd_extract_with_registry(
         let db = Database::open(&db_path)?;
         let merge = merge_extracted(
             &db,
+            &db_path,
             &game_root,
             plugin.id(),
             &entries,
@@ -495,7 +503,15 @@ mod tests {
                 .unwrap();
             let before = serde_json::to_value(db.get_entry("a").unwrap()).unwrap();
             let entries = [StringEntry::new("b", "Welcome!", "b.rpy".into())];
-            let result = merge_extracted(&db, &b, "renpy", &entries, preserve_missing, false);
+            let result = merge_extracted(
+                &db,
+                Path::new("p.db"),
+                &b,
+                "renpy",
+                &entries,
+                preserve_missing,
+                false,
+            );
             assert!(result.is_err(), "foreign extraction unexpectedly merged");
             let error = result.unwrap_err().to_string();
             for root in [&a, &b] {
@@ -546,8 +562,16 @@ mod tests {
             }
             let before = db.get_entries(&EntryFilter::default()).unwrap();
             let root = a.canonicalize().unwrap();
-            let merge =
-                merge_extracted(&db, &root, "renpy", &before, false, kind == "force").unwrap();
+            let merge = merge_extracted(
+                &db,
+                Path::new("p.db"),
+                &root,
+                "renpy",
+                &before,
+                false,
+                kind == "force",
+            )
+            .unwrap();
             assert_eq!(merge.preserved_translations, 1, "{kind}");
             assert_eq!(
                 serde_json::to_value(db.get_entries(&EntryFilter::default()).unwrap()).unwrap(),

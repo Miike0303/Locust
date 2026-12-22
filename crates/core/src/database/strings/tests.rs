@@ -1109,14 +1109,12 @@ async fn a_partial_extraction_also_says_which_format_made_the_rows() {
     let rows = [make_entry("hero", "Hello"), make_entry("mage", "Spell")];
     let menu = [make_entry("menu", "Start")];
 
-    // The wrong format was opened first and left its untranslated rows behind.
-    // They must not let it delete what the right one translated since.
+    // The wrong format was opened first. It must not delete what the right one
+    // translated since.
     let db = Database::open_in_memory().unwrap();
     merged(db.merge_extraction("wrong", &rows, true, false).unwrap());
-    assert_eq!(
-        merged(db.merge_extraction("right", &menu, false, false).unwrap()).added,
-        1
-    );
+    let stats = merged(db.merge_extraction("right", &menu, false, false).unwrap());
+    assert_eq!((stats.added, stats.removed), (1, 2));
     assert!(db.save_translation("menu", "Inicio", "mock").await.unwrap());
     assert_eq!(
         db.merge_extraction("wrong", &rows, true, false).unwrap(),
@@ -1125,12 +1123,11 @@ async fn a_partial_extraction_also_says_which_format_made_the_rows() {
             recorded: Some("right".into())
         }
     );
-    assert_eq!(db.get_stats().unwrap().total, 3);
-    // The right one still removes the leftovers once it reads every file, also
-    // when that leaves nothing.
+    assert_eq!(db.get_stats().unwrap().total, 1);
+    // A partial extraction of the same format removes nothing.
     assert_eq!(
-        merged(db.merge_extraction("right", &menu, true, false).unwrap()).removed,
-        2
+        merged(db.merge_extraction("right", &[], false, false).unwrap()).removed,
+        0
     );
     assert_eq!(
         merged(db.merge_extraction("right", &[], true, false).unwrap()).lost_translations,
@@ -1224,6 +1221,54 @@ async fn another_unity_game_does_not_replace_the_saved_one() {
         (stats.preserved_translations, stats.stale_source_reset),
         (2, 1)
     );
+}
+
+/// A cleared translation is only in the history of its row.
+#[tokio::test]
+async fn a_partial_extraction_of_another_format_keeps_rows_with_history() {
+    let db = Database::open_in_memory().unwrap();
+    let rows = [make_entry("hero", "Hello"), make_entry("menu", "Start")];
+    db.merge_extraction("right", &rows, true, false).unwrap();
+    assert!(db.save_translation("hero", "Hola", "mock").await.unwrap());
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE strings SET translation = NULL, status = 'pending' WHERE id = 'hero'",
+            [],
+        )
+        .unwrap();
+    let other = [make_entry("mage", "Spell")];
+    let merge = db.merge_extraction("wrong", &other, false, false).unwrap();
+    let GuardedMerge::Merged(stats) = merge else {
+        panic!("{merge:?}")
+    };
+    assert_eq!((stats.added, stats.removed), (1, 1));
+    assert!(db.get_entry("hero").unwrap().is_some());
+    assert!(db.get_entry("menu").unwrap().is_none());
+}
+
+/// Two formats can give some rows the same id. The others still hold work.
+#[tokio::test]
+async fn another_format_is_refused_when_it_has_only_some_of_the_translated_rows() {
+    let rows = [make_entry("hero", "Hello"), make_entry("menu", "Start")];
+    let db = Database::open_in_memory().unwrap();
+    db.merge_extraction("right", &rows, true, false).unwrap();
+    for (id, text) in [("hero", "Hola"), ("menu", "Inicio")] {
+        assert!(db.save_translation(id, text, "mock").await.unwrap());
+    }
+    let other = [make_entry("hero", "Hello"), make_entry("mage", "Spell")];
+    for complete in [true, false] {
+        assert_eq!(
+            db.merge_extraction("wrong", &other, complete, false)
+                .unwrap(),
+            GuardedMerge::Refused {
+                translations: 1,
+                recorded: Some("right".into())
+            }
+        );
+    }
+    assert_eq!(db.get_stats().unwrap().total, 2);
 }
 
 #[tokio::test]
