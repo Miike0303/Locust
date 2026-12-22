@@ -218,7 +218,7 @@ pub(crate) async fn register_lang(
     .map_err(|e| {
         // Invalid lang/label is a client error; other failures stay 500.
         let msg = e.to_string();
-        if msg.contains("invalid language") || msg.contains("label must not be empty") {
+        if msg.contains("invalid language") || msg.contains("label must not") {
             err(StatusCode::BAD_REQUEST, msg)
         } else {
             err(StatusCode::INTERNAL_SERVER_ERROR, msg)

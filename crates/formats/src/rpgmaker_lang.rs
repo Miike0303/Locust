@@ -69,13 +69,22 @@ pub fn register_language_with_db(
         });
     }
 
+    if label.chars().any(char::is_control) {
+        return Err(LocustError::ParseError {
+            file: game_root.display().to_string(),
+            message: "language label must not hold a line break or a tab".to_string(),
+        });
+    }
     let lock = GameLock::acquire(game_root)?;
     ensure_no_pending_under_lock(&lock)?;
 
     let mut report = RegisterLanguageReport::default();
     let mut planned = Vec::new();
 
-    let plugins = game_root.join("js").join("plugins.js");
+    // Deployed MV games keep both folders under `www/`.
+    let data_dir =
+        RpgMakerMvPlugin::find_data_dir(game_root).unwrap_or_else(|| game_root.join("data"));
+    let plugins = data_dir.with_file_name("js").join("plugins.js");
     if plugins.is_file() {
         let (file, iavra, visu) = patch_plugins_js(&plugins, lang, label)?;
         // Keep the existing plugins.js backup/report behavior even on a no-op.
@@ -94,8 +103,6 @@ pub fn register_language_with_db(
             .push("js/plugins.js not found — skipped Iavra/VisuMZ patch".into());
     }
 
-    let data_dir =
-        RpgMakerMvPlugin::find_data_dir(game_root).unwrap_or_else(|| game_root.join("data"));
     if data_dir.is_dir() {
         let maps = patch_language_choice_maps(&data_dir, lang, label)?;
         for file in maps {
@@ -287,6 +294,15 @@ fn backup_file(path: &Path, created_backups: &mut Vec<PathBuf>) -> Result<PathBu
 fn patch_plugins_js(path: &Path, lang: &str, label: &str) -> Result<(PlannedFile, bool, bool)> {
     let mut raw = std::fs::read_to_string(path)?;
     let original = raw.as_bytes().to_vec();
+    let added = "const fx4 = rect.x + halfWidth + (segment * 3);";
+    if raw.matches(added).count() > 1 {
+        return Err(LocustError::InjectionError(
+            "an older Locust version registered two languages in this game and broke its options \
+             menu. Restore js/plugins.js from js/plugins.js.bak-locust, then register each \
+             language again"
+                .into(),
+        ));
+    }
     let mut iavra = false;
     let mut visu = false;
 
@@ -386,13 +402,31 @@ fn patch_iavra_labels_param(raw: &str, lang: &str, label: &str) -> Option<String
     // "Language Labels":"en:English, jp:日本語, zh:中文"
     let key = "\"Language Labels\":\"";
     let start = raw.find(key)? + key.len();
-    let end = raw[start..].find('"')? + start;
+    let end = skip_quoted_payload(raw, start, b'"')?;
     let list = &raw[start..end];
-    if list
-        .split(',')
-        .any(|p| p.trim().starts_with(&format!("{lang}:")))
+    // A part without ':' belongs to a label that holds a comma.
+    let mut items: Vec<String> = Vec::new();
+    for part in list.split(',') {
+        match items.last_mut() {
+            Some(item) if !part.contains(':') => {
+                item.push(',');
+                item.push_str(part);
+            }
+            _ => items.push(part.to_string()),
+        }
+    }
+    let item = format!("{lang}:{}", js_json_string_escape(label));
+    if let Some(current) = items
+        .iter_mut()
+        .find(|current| current.trim().starts_with(&format!("{lang}:")))
     {
-        return None;
+        if current.trim() == item {
+            return None;
+        }
+        let indent = current.len() - current.trim_start().len();
+        current.replace_range(indent.., &item);
+        let labels = items.join(",");
+        return Some(format!("{}{labels}{}", &raw[..start], &raw[end..]));
     }
     let mut new_list = list.to_string();
     if !new_list.is_empty() {
@@ -400,7 +434,7 @@ fn patch_iavra_labels_param(raw: &str, lang: &str, label: &str) -> Option<String
         // separator style the existing list used.
         new_list.push_str(", ");
     }
-    new_list.push_str(&format!("{lang}:{}", js_json_string_escape(label)));
+    new_list.push_str(&item);
     Some(format!("{}{}{}", &raw[..start], new_list, &raw[end..]))
 }
 
@@ -533,7 +567,30 @@ fn extend_fontfaces_array(raw: &str, lang: &str) -> Option<String> {
     Some(new_raw)
 }
 
-fn append_language_draw_label(raw: &str, _lang: &str, label: &str) -> Option<String> {
+/// Position of `lang` in `langs = ['jp', 'en', 'zh']`: the option's value.
+fn language_index(raw: &str, lang: &str) -> Option<usize> {
+    let list = &raw[raw.find("langs = [")? + "langs = [".len()..];
+    list[..list.find(']')?]
+        .split(',')
+        .position(|item| item.trim().trim_matches(['\\', '\'', '"']) == lang)
+}
+
+/// `text` as a JavaScript string in the quotes of `call`, which sits `depth`
+/// strings deep in the plugin's parameters: each of them escapes it once more.
+fn nested_js_string(call: &str, depth: u32, text: &str) -> String {
+    let quote = if call.contains('\'') { '\'' } else { '"' };
+    let text = text.replace('\\', "\\\\");
+    let mut literal = format!(
+        "{quote}{}{quote}",
+        text.replace(quote, &format!("\\{quote}"))
+    );
+    for _ in 0..depth {
+        literal = js_json_string_escape(&literal);
+    }
+    literal
+}
+
+fn append_language_draw_label(raw: &str, lang: &str, label: &str) -> Option<String> {
     // Look for drawText('中文' ... ) as last of the common trio; append Español-style draw.
     // Also accept drawText("中文"
     let markers = ["drawText('中文'", "drawText(\"中文\"", "drawText('中文'"];
@@ -545,93 +602,94 @@ fn append_language_draw_label(raw: &str, _lang: &str, label: &str) -> Option<Str
         }
     }
     let (zi, _m) = hit?;
-    if raw.contains(&format!("drawText('{label}'"))
-        || raw.contains(&format!("drawText(\"{label}\""))
-    {
+    // Find end of this drawText call — first ')' after zi that closes it (simple scan)
+    let end = call_end(raw, zi, None)?;
+    // How many strings hold this code: the first one writes `"` as `\"` and each
+    // further one doubles the backslashes and adds one.
+    let call = &raw[zi..end];
+    let before = &raw[floor_char_boundary(raw, zi.saturating_sub(200))..zi];
+    let backslashes = |text: &str| text.len() - text.trim_end_matches('\\').len();
+    let depth = match call.find('"') {
+        Some(quote) => (backslashes(&call[..quote]) + 1).ilog2(),
+        // Without a quote, the line breaks tell: `\n`, `\\n`, four, eight...
+        None => before
+            .match_indices('n')
+            .map(|(at, _)| backslashes(&before[..at]))
+            .max()
+            .filter(|&run| run > 0)
+            .map_or(0, |run| run.ilog2() + 1),
+    };
+    let nl = "\\".repeat(1 << depth.saturating_sub(1)) + "n";
+    let center_q = nested_js_string("", depth, "center");
+    let label_lit = nested_js_string(call, depth, label);
+    if raw.contains(&format!("drawText({label_lit}")) {
         return None;
     }
-    // Find end of this drawText call — first ')' after zi that closes it (simple scan)
-    let slice = &raw[zi..];
-    let mut depth = 0i32;
-    let mut end = None;
-    for (i, ch) in slice.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(zi + i + 1);
-                    break;
-                }
-            }
-            _ => {}
-        }
+
+    // The game draws three languages; each added one is `fx4`, `fx5`...
+    let mut free = 4;
+    while raw.contains(&format!("const fx{free} = ")) {
+        free += 1;
     }
-    let end = end?;
-    // Newline sequence before this drawText
-    let before = &raw[floor_char_boundary(raw, zi.saturating_sub(40))..zi];
-    let nl = if before.contains("\\\\\\\\\\\\\\\\n") {
-        // keep short relative escape — copy last backslash-n run
-        let mut run = "\\n";
-        if let Some(idx) = before.rfind('n') {
-            let mut s = idx;
-            while s > 0 && before.as_bytes()[s - 1] == b'\\' {
-                s -= 1;
-            }
-            run = &before[s..=idx];
-        }
-        run
-    } else {
-        "\\n"
-    };
-
-    // Quote style for center from the 中文 call
-    let center_q = if raw[zi..end].contains("\\\"center\\\"") {
-        "\\\"center\\\""
-    } else {
-        "\"center\""
-    };
-    let label_lit = if raw[zi..end].contains('\'') {
-        format!("'{}'", label.replace('\\', "\\\\").replace('\'', "\\'"))
-    } else {
-        format!("\"{}\"", label.replace('\\', "\\\\").replace('"', "\\\""))
-    };
-
-    let insert = format!(
-        "{nl}this.changePaintOpacity((value==3));{nl}const fx4 = rect.x + halfWidth + (segment * 3);{nl}this.drawText({label_lit}, fx4, rect.y, segment, {center_q})"
-    );
-
-    // Also ensure segment uses / 4 if still / 3 near Language draw
+    let slot = language_index(raw, lang).map_or(free, |index| free.min(index + 1));
+    if slot < 4 {
+        return None; // One of the game's own labels.
+    }
     let mut new_raw = raw.to_string();
-    // Prefer local halfWidth / 3 → / 4 once
-    if let Some(hw) = new_raw.find("halfWidth / 3") {
+    if slot < free {
+        // This language is there already: correct its label.
+        let label_end = raw.find(&format!(", fx{slot}, rect.y"))?;
+        let label_start = raw[..label_end].rfind("drawText(")? + "drawText(".len();
+        new_raw.replace_range(label_start..label_end, &label_lit);
+        return Some(new_raw);
+    }
+    let index = slot - 1;
+    let insert = format!(
+        "{nl}this.changePaintOpacity((value=={index}));{nl}const fx{slot} = rect.x + halfWidth + (segment * {index});{nl}this.drawText({label_lit}, fx{slot}, rect.y, segment, {center_q})"
+    );
+    let last = match raw.find(&format!(", fx{index}, rect.y")) {
+        Some(position) if slot > 4 => raw[..position].rfind("drawText(")?,
+        _ => zi,
+    };
+    new_raw.insert_str(call_end(raw, last, Some(depth))?, &insert);
+    // Make room: the segments of the languages before it get narrower.
+    let width = format!("halfWidth / {index}");
+    if let Some(hw) = raw.find(&width) {
         if hw + 200 > zi || zi.saturating_sub(hw) < 2000 {
-            new_raw.replace_range(hw..hw + "halfWidth / 3".len(), "halfWidth / 4");
+            let hw = if hw < last { hw } else { hw + insert.len() };
+            new_raw.replace_range(hw..hw + width.len(), &format!("halfWidth / {slot}"));
         }
     }
-    // Recompute end after possible length change — re-find marker
-    let zi2 = new_raw
-        .find("drawText('中文'")
-        .or_else(|| new_raw.find("drawText(\"中文\""))?;
-    let slice2 = &new_raw[zi2..];
-    let mut depth = 0i32;
-    let mut end2 = None;
-    for (i, ch) in slice2.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end2 = Some(zi2 + i + 1);
-                    break;
+    Some(new_raw)
+}
+
+/// Where the call that starts at `start` ends: after its closing parenthesis.
+/// With the `depth` of the code (see [`nested_js_string`]), parentheses inside
+/// its strings do not count.
+fn call_end(raw: &str, start: usize, depth: Option<u32>) -> Option<usize> {
+    let mut open = 0i32;
+    let mut backslashes = 0usize;
+    let mut string = None;
+    for (i, ch) in raw[start..].char_indices() {
+        match (ch, depth) {
+            // Each level doubles the backslashes, and adds one before a `"`.
+            ('\'' | '"', Some(depth)) if (backslashes >> depth).is_multiple_of(2) => match string {
+                None => string = Some(ch),
+                Some(quote) if quote == ch => string = None,
+                Some(_) => {}
+            },
+            ('(', _) if string.is_none() => open += 1,
+            (')', _) if string.is_none() => {
+                open -= 1;
+                if open == 0 {
+                    return Some(start + i + 1);
                 }
             }
             _ => {}
         }
+        backslashes = if ch == '\\' { backslashes + 1 } else { 0 };
     }
-    let end2 = end2?;
-    new_raw.insert_str(end2, &insert);
-    Some(new_raw)
+    None
 }
 
 fn patch_language_choice_maps(
@@ -876,6 +934,22 @@ fn clone_usable_lang_branch(
     }
 }
 
+/// Whether a choice branch, its 402 command included, already selects `lang`.
+fn branch_selects_language(branch: &[serde_json::Value], lang: &str) -> bool {
+    let Some(index) = branch[0]["parameters"][0].as_i64() else {
+        return false;
+    };
+    branch.iter().any(|cmd| {
+        let Some(script) = cmd["parameters"][0].as_str() else {
+            return false;
+        };
+        let same = LangScriptRewrite::Rewritten(script.to_string());
+        matches!(event_code(cmd), 355 | 655)
+            && rewrite_lang_script(script, lang, index as i32) == same
+            && rewrite_lang_script(script, "", index as i32) != same
+    })
+}
+
 fn patch_event_list(list: &mut Vec<serde_json::Value>, lang: &str, label: &str) -> bool {
     let mut changed = false;
     let mut i = 0;
@@ -911,6 +985,22 @@ fn patch_event_list(list: &mut Vec<serde_json::Value>, lang: &str, label: &str) 
 
         let new_index = choice_strs.len() as i64;
         let (branches, end404) = collect_choice_branches(list, i);
+        let existing = branches
+            .iter()
+            .find(|(start, end)| branch_selects_language(&list[*start..*end], lang));
+        if let Some(&(branch, _)) = existing {
+            // Only the label is new.
+            let index = list[branch]["parameters"][0].as_u64().unwrap_or(0) as usize;
+            if let Some(choice) = list[i]["parameters"][0].get_mut(index) {
+                *choice = serde_json::json!(label);
+                changed = true;
+            }
+            if let Some(name) = list[branch]["parameters"].get_mut(1) {
+                *name = serde_json::json!(label);
+            }
+            i += 1;
+            continue;
+        }
         let Some(insert_at) = end404 else {
             i += 1;
             continue;

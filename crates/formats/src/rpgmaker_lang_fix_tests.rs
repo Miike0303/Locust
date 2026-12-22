@@ -648,6 +648,154 @@ fn test_backup_original_bytes_before_write_and_multiple_languages() {
     assert_eq!(jsono_bak, original_jsono);
 }
 
+/// The language option of a VisuStella menu, as a game ships it.
+const LANGUAGE_MENU: &str = r#"var $plugins = [{"name":"Iavra","parameters":{"Languages":"jp, en, zh","Language Labels":"en:English, jp:日本語, zh:中文"}}];
+const langs = ['jp', 'en', 'zh'];
+const segment = halfWidth / 3;
+this.drawText('中文', fx3, rect.y, segment, "center")
+"#;
+
+#[test]
+fn a_second_language_gets_its_own_place_in_the_options_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let map = map_json_from_list(language_choice_list());
+    write_game_with_map(dir.path(), "Map001.json", &map, Some(LANGUAGE_MENU));
+    register_language(dir.path(), "es", "Español (LA)").unwrap();
+    register_language(dir.path(), "fr", "Français").unwrap();
+    let plugins = fs::read_to_string(dir.path().join("js/plugins.js")).unwrap();
+    for expected in [
+        r#""Languages":"jp, en, zh, es, fr""#,
+        r#"zh:中文, es:Español (LA), fr:Français""#,
+        "langs = ['jp', 'en', 'zh', 'es', 'fr']",
+        "halfWidth / 5;",
+        r#"(value==3));\nconst fx4 = rect.x + halfWidth + (segment * 3);\nthis.drawText('Español (LA)', fx4,"#,
+        r#"(value==4));\nconst fx5 = rect.x + halfWidth + (segment * 4);\nthis.drawText('Français', fx5,"#,
+    ] {
+        assert!(plugins.contains(expected), "{expected}\n{plugins}");
+    }
+    // Declaring a constant twice is an error that stops the whole menu.
+    assert_eq!(plugins.matches("const fx4 = ").count(), 1, "{plugins}");
+}
+
+#[test]
+fn registering_again_with_another_label_corrects_it() {
+    let once = tempfile::tempdir().unwrap();
+    let twice = tempfile::tempdir().unwrap();
+    let map = map_json_from_list(language_choice_list());
+    for dir in [&once, &twice] {
+        write_game_with_map(dir.path(), "Map001.json", &map, Some(LANGUAGE_MENU));
+    }
+    register_language(once.path(), "es", "Español").unwrap();
+    register_language(twice.path(), "es", "Espanol, LA").unwrap();
+    register_language(twice.path(), "fr", "Français").unwrap();
+    register_language(once.path(), "fr", "Français").unwrap();
+    let report = register_language(twice.path(), "es", "Español").unwrap();
+    assert!(report.plugins_js && report.maps_patched.len() == 1);
+    for file in ["js/plugins.js", "data/Map001.json"] {
+        let read = |dir: &tempfile::TempDir| fs::read_to_string(dir.path().join(file)).unwrap();
+        assert_eq!(read(&twice), read(&once), "{file}");
+    }
+    // Nothing is left to change.
+    let report = register_language(twice.path(), "es", "Español").unwrap();
+    assert!(!report.plugins_js && report.maps_patched.is_empty());
+}
+
+#[test]
+fn a_label_with_a_line_break_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let map = map_json_from_list(language_choice_list());
+    write_game_with_map(dir.path(), "Map001.json", &map, Some(LANGUAGE_MENU));
+    let error = register_language(dir.path(), "es", "Español\nLA").unwrap_err();
+    assert!(error.to_string().contains("line break"), "{error}");
+    let plugins = fs::read_to_string(dir.path().join("js/plugins.js")).unwrap();
+    assert_eq!(plugins, LANGUAGE_MENU);
+}
+
+#[test]
+fn a_label_with_quotes_does_not_end_the_list_of_labels() {
+    let quoted = patch_iavra_labels_param(LANGUAGE_MENU, "es", r#"Español "ES""#).unwrap();
+    let added = patch_iavra_labels_param(&quoted, "fr", "Français").unwrap();
+    let expected = r#"zh:中文, es:Español \"ES\", fr:Français""#;
+    assert!(added.contains(expected), "{added}");
+    let corrected = patch_iavra_labels_param(&added, "es", "Español").unwrap();
+    assert!(corrected.contains(r#"zh:中文, es:Español, fr:Français""#));
+}
+
+/// VisuStella keeps its functions as text inside the plugin's parameters.
+#[test]
+fn a_menu_label_with_quotes_stays_one_string() {
+    let code = "const fx3 = 1;\nthis.drawText('中文', fx3, rect.y, segment, 'center')";
+    let double = code.replace("'center'", "\"center\"");
+    for (code, label) in [
+        (code, r#"Español "ES""#),
+        (code, "O'zbek"),
+        (double.as_str(), r#"Español "ES""#),
+        (double.as_str(), "O'zbek"),
+        (code, "Español :)"),
+        (double.as_str(), "Español (LA"),
+        (code, r#"O'zbek) "(""#),
+    ] {
+        let mut menu = code.to_string();
+        for depth in 0..5 {
+            let patched = append_language_draw_label(&menu, "es", label).unwrap();
+            let third = append_language_draw_label(&patched, "fr", "Français").unwrap();
+            let decode = |mut text: String| {
+                for _ in 0..depth {
+                    text = serde_json::from_str(&format!("\"{text}\"")).unwrap();
+                }
+                text
+            };
+            let read = decode(patched);
+            let third = decode(third);
+            let after = third.strip_prefix(&read).expect(&third);
+            // Outside any string, the line break stays an escape.
+            let line = if depth == 0 { "\\n" } else { "\n" };
+            let expected = format!("{line}this.changePaintOpacity(");
+            assert!(after.starts_with(&expected), "{after}");
+            let expected = format!(
+                r#"this.drawText('{}', fx4, rect.y, segment, "center")"#,
+                label.replace('\'', "\\'")
+            );
+            assert!(read.ends_with(&expected), "{depth}: {read}");
+            assert!(append_language_draw_label(&read, "es", label).is_none());
+            menu = js_json_string_escape(&menu);
+        }
+    }
+}
+
+/// Locust 0.3 gave every added language the same constant, and the menu stopped.
+#[test]
+fn a_menu_that_an_older_version_broke_is_explained_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let map = map_json_from_list(language_choice_list());
+    let added = "const fx4 = rect.x + halfWidth + (segment * 3);";
+    let broken = format!("{LANGUAGE_MENU}{added}{added}");
+    write_game_with_map(dir.path(), "Map001.json", &map, Some(&broken));
+    let error = register_language(dir.path(), "de", "Deutsch").unwrap_err();
+    assert!(
+        error.to_string().contains("plugins.js.bak-locust"),
+        "{error}"
+    );
+    let plugins = fs::read_to_string(dir.path().join("js/plugins.js")).unwrap();
+    assert_eq!(plugins, broken);
+}
+
+#[test]
+fn deployed_mv_games_keep_their_plugins_under_www() {
+    let dir = tempfile::tempdir().unwrap();
+    let map = map_json_from_list(language_choice_list());
+    write_game_with_map(
+        &dir.path().join("www"),
+        "Map001.json",
+        &map,
+        Some(LANGUAGE_MENU),
+    );
+    let report = register_language(dir.path(), "es", "Español").unwrap();
+    assert!(report.plugins_js, "{report:?}");
+    let plugins = fs::read_to_string(dir.path().join("www/js/plugins.js")).unwrap();
+    assert!(plugins.contains("zh:中文, es:Español"), "{plugins}");
+}
+
 #[test]
 fn test_json_jsono_unchanged_on_noop() {
     let noop_list = vec![
