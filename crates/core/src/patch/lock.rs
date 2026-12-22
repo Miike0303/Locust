@@ -1,6 +1,8 @@
 //! Cross-process exclusion for a canonical game directory. The persistent lock
 //! file contains no state; kernel handle lifetime owns the lock, including crash
 //! recovery. Never unlink it: replacing the inode would create two lock domains.
+//! (`tools/cleanup-scratch.ps1` may, on Windows only: a lock in use is opened
+//! without FILE_SHARE_DELETE, so it cannot be deleted. Keep that share mode.)
 //!
 //! A stable per-user OS data directory deliberately ignores Locust profiles and
 //! temporary-directory overrides. All cooperating patch clients use this layer.

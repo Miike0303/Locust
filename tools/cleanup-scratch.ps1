@@ -11,6 +11,9 @@
   The checkout's target is deleted when it exceeds -RepoTargetCapGB (default 30 GB).
   Direct target-* folders with CACHEDIR.TAG are removed after -MinAgeHours; links
   are skipped. All cargo target cleanup is skipped while cargo or rustc is running.
+  Aged game locks in %LOCALAPPDATA%\locust-patch-locks-v1 are removed too: each test
+  run leaves thousands. They are empty, Windows refuses to delete one that is in use,
+  and Locust creates it again when the game is next patched.
   Dry run by default; pass -Apply to delete. Ends with `git worktree prune --dry-run --verbose`
   in preview mode, or `git worktree prune` with -Apply.
 
@@ -86,6 +89,21 @@ Get-ChildItem -LiteralPath $testTemp -Force -ErrorAction SilentlyContinue |
 Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'locust_*' -ErrorAction SilentlyContinue |
   Where-Object { $_.Name -ne 'locust_bak' -and $_.Name -match $legacySuffix -and $_.Name -notlike "$Prefix*" } |
   ForEach-Object { Remove-TestEntry $_ $env:TEMP }
+
+$locks = Join-Path $env:LOCALAPPDATA 'locust-patch-locks-v1'
+$lockFolder = Get-Item -LiteralPath $locks -Force -ErrorAction SilentlyContinue
+if ($lockFolder -and -not ($lockFolder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+  'checking game locks (a first run may take minutes)'
+  $aged = 0; $kept = 0
+  foreach ($lock in ([IO.DirectoryInfo]$locks).EnumerateFiles('*.lock')) {
+    if ($lock.Name -notmatch '^[0-9a-f]{64}\.lock$' -or $lock.Length -ne 0 -or $lock.LastWriteTime -gt $cutoff) { $kept++; continue }
+    if ($Apply) {
+      try { $lock.Delete() } catch { $kept++; continue }
+    }
+    $aged++
+  }
+  "game locks: $(if ($Apply) { 'removed' } else { 'would remove' }) $aged, kept $kept"
+}
 
 if (Get-Process -Name cargo, rustc -ErrorAction SilentlyContinue) {
   'skip targets (cargo running)'
