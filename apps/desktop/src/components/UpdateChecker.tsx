@@ -26,11 +26,11 @@ function updateFailure(error: unknown, messageKey: UpdateFailureKey, retry: Upda
 
 const FOCUS_RING = "focus:outline-none focus:ring-2 focus:ring-accent-fg";
 
-/** Installing relaunches Locust, which would cut a running translation or patch short. */
+/** Installing relaunches Locust, which would cut running work short. */
 async function jobIsRunning(): Promise<boolean> {
   try {
     const jobs = await getActiveJobs();
-    return jobs.translation !== null || jobs.patches.length > 0;
+    return jobs.translation !== null || jobs.patches.length > 0 || jobs.project;
   } catch {
     // An unreachable backend has no job of its own to interrupt.
     return false;

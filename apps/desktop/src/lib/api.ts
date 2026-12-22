@@ -1019,6 +1019,8 @@ export const updateConfig = (partial: ConfigUpdate): Promise<AppConfig> => {
 export interface ActiveJobs {
   translation: string | null;
   patches: string[];
+  /** Injecting, restoring and the like have no job of their own. */
+  project: boolean;
 }
 
 export const getActiveJobs = (): Promise<ActiveJobs> => request<ActiveJobs>("/jobs/active");

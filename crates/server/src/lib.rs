@@ -199,6 +199,9 @@ pub struct ActiveJobs {
     pub translation: Option<String>,
     /// Ids of unfinished patch-apply jobs, for any game folder.
     pub patches: Vec<String>,
+    /// Whether an operation with no job of its own (injecting, restoring,
+    /// opening, importing, rolling a patch back) is running.
+    pub project: bool,
 }
 
 /// UI status query with the same "unfinished" rule as the per-kind helpers above.
@@ -219,6 +222,8 @@ pub fn active_jobs(state: &AppState) -> ActiveJobs {
     ActiveJobs {
         translation: active_translation_job(state),
         patches,
+        project: state.project_exclusive.load(Ordering::SeqCst) > 0
+            || state.rollbacks.load(Ordering::SeqCst) > 0,
     }
 }
 
@@ -442,6 +447,8 @@ pub struct AppState {
     pub current_project: Arc<RwLock<Option<ProjectInfo>>>,
     /// Atomic live-project admission shared by HTTP and desktop operations.
     pub project_exclusive: Arc<AtomicUsize>,
+    /// Patch rollbacks that are running, in any game folder.
+    pub rollbacks: Arc<AtomicUsize>,
     /// Test fixture owners drop after the database and other state fields.
     #[allow(dead_code)] // Read by unit tests; production states keep this empty.
     test_temp_dirs: std::sync::Mutex<Vec<tempfile::TempDir>>,
@@ -577,6 +584,7 @@ fn create_app_state_in(data_dir: &Path) -> Result<Arc<AppState>, StartupError> {
         xai_token_url: Arc::new(RwLock::new(None)),
         current_project: Arc::new(RwLock::new(None)),
         project_exclusive: Arc::new(AtomicUsize::new(0)),
+        rollbacks: Arc::new(AtomicUsize::new(0)),
         test_temp_dirs: std::sync::Mutex::new(Vec::new()),
     }))
 }
@@ -622,6 +630,7 @@ fn create_test_state_inner(db: Arc<Database>) -> Arc<AppState> {
         xai_token_url: Arc::new(RwLock::new(None)),
         current_project: Arc::new(RwLock::new(None)),
         project_exclusive: Arc::new(AtomicUsize::new(0)),
+        rollbacks: Arc::new(AtomicUsize::new(0)),
         test_temp_dirs: std::sync::Mutex::new(vec![backup_root_guard]),
     })
 }
@@ -1216,7 +1225,8 @@ mod tests {
             active_jobs(&state),
             ActiveJobs {
                 translation: None,
-                patches: vec![]
+                patches: vec![],
+                project: false
             }
         );
         park_job_with_patch_key(
@@ -1237,7 +1247,8 @@ mod tests {
             active_jobs(&state),
             ActiveJobs {
                 translation: None,
-                patches: vec![]
+                patches: vec![],
+                project: false
             }
         );
         park_job_with_patch_key(&state, "t-live", JobKind::Translate, None, None);
@@ -1247,9 +1258,21 @@ mod tests {
             active_jobs(&state),
             ActiveJobs {
                 translation: Some("t-live".into()),
-                patches: vec!["p-live-a".into(), "p-live-b".into()]
+                patches: vec!["p-live-a".into(), "p-live-b".into()],
+                project: false
             }
         );
+        // Injecting and restoring are no jobs: they only hold the project.
+        let injecting = ProjectExclusiveGuard::try_enter(&state.project_exclusive).unwrap();
+        assert!(active_jobs(&state).project);
+        drop(injecting);
+        assert!(!active_jobs(&state).project);
+        // A rollback does not stop work on the open project.
+        let rollback = ProjectExclusiveGuard::enter(&state.rollbacks);
+        assert!(active_jobs(&state).project);
+        assert!(ProjectExclusiveGuard::try_enter(&state.project_exclusive).is_ok());
+        drop(rollback);
+        assert!(!active_jobs(&state).project);
     }
 
     #[tokio::test]
@@ -1266,7 +1289,7 @@ mod tests {
         server.shutdown().await;
         assert_eq!(
             json,
-            serde_json::json!({ "translation": "t-live", "patches": [] })
+            serde_json::json!({ "translation": "t-live", "patches": [], "project": false })
         );
     }
 

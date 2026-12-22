@@ -271,8 +271,8 @@ for (const locale of ["en", "es"] as const) {
     await button(tree, t("update.download")).props.onClick();
     const held = render();
     const guidance = locale === "es"
-      ? "Hay una traducción o un parche en curso. Termínelo o cancélelo y luego instale la actualización."
-      : "A translation or patch job is running. Finish or cancel it, then install the update.";
+      ? "Locust está traduciendo, inyectando, restaurando o aplicando un parche. Espere a que termine, o cancélelo si es posible, y luego instale la actualización."
+      : "Locust is translating, injecting, restoring or patching. Wait until it finishes, or cancel it if you can, then install the update.";
     assert.ok(text(held).includes(guidance));
     assert.ok(text(held).includes(t("update.waiting" as any)));
     assert.equal(h.checks, 1, "only the mount check ran; nothing was downloaded");
@@ -297,6 +297,14 @@ test("a running patch job holds a restart retry without reinstalling", async () 
   await button(render(), t("update.restart" as any)).props.onClick();
   assert.equal(h.downloads, 1);
   assert.equal(h.relaunches, 2);
+});
+
+test("an injection or a restore holds the install", async () => {
+  h.jobs = async () => ({ translation: null, patches: [], project: true });
+  await button(await available(), t("update.download")).props.onClick();
+  assert.ok(text(render()).includes(t("update.jobRunning" as any)));
+  assert.equal(h.downloads, 0);
+  assert.equal(h.relaunches, 0);
 });
 
 test("a job that starts during the download holds the install and nothing is installed", async () => {
