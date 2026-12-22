@@ -17,6 +17,7 @@ pub mod sugarcube;
 pub mod unity;
 pub mod unity_fs;
 pub mod unity_serialized;
+mod unity_types;
 pub mod unreal;
 pub mod unreal_iostore;
 pub mod unreal_iostore_native;

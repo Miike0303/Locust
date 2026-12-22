@@ -33,10 +33,12 @@
 //!
 //! MonoBehaviour object body (release, v≥14 path IDs): PPtr `m_GameObject`,
 //! u8 `m_Enabled` + align4, PPtr `m_Script`, aligned string `m_Name`, then
-//! script-defined fields. UI fields use complete in-file trees or verified
-//! MonoScript properties-hash layouts; unknown stripped classes retain the
-//! conservative sequential-string fallback.
+//! script-defined fields. UI fields use complete in-file trees, verified
+//! MonoScript properties-hash layouts or the declarations in the game's own
+//! assemblies; unknown stripped classes retain the conservative
+//! sequential-string fallback.
 
+use crate::unity_types::GameScripts;
 use std::borrow::Cow;
 use std::path::Path;
 use std::{
@@ -194,11 +196,12 @@ pub struct SerializedFile<'a> {
     pub objects: Vec<ObjectInfo>,
     /// Full file bytes, borrowed for reads or moved in by an owning caller.
     pub data: Cow<'a, [u8]>,
-    type_layouts: Vec<Option<Vec<LayoutOp>>>,
+    type_layouts: Vec<Option<Arc<Vec<LayoutOp>>>>,
     has_type_tree: bool,
     externals: Vec<String>,
     local_scripts: OnceLock<HashMap<i64, MonoScriptIdentity>>,
     external_scripts: Vec<OnceLock<Arc<HashMap<i64, MonoScriptIdentity>>>>,
+    game_scripts: OnceLock<Option<Arc<GameScripts>>>,
 }
 
 #[derive(Debug)]
@@ -514,7 +517,7 @@ impl<'a> SerializedFile<'a> {
                 is_stripped,
                 script_type_index,
             });
-            type_layouts.push(layout);
+            type_layouts.push(layout.map(Arc::new));
         }
 
         // Object table (v >= 14 uses i64 path_id; v >= 16 type_id is type index)
@@ -586,7 +589,23 @@ impl<'a> SerializedFile<'a> {
             externals,
             local_scripts: OnceLock::new(),
             external_scripts,
+            game_scripts: OnceLock::new(),
         })
+    }
+
+    /// The layout of a script class in a file without type trees, as the
+    /// game's own assemblies declare it.
+    fn declared_layout(&self, script: &MonoScriptIdentity) -> Option<Arc<Vec<LayoutOp>>> {
+        self.game_scripts
+            .get_or_init(|| GameScripts::beside(&self.path, &self.unity_version))
+            .as_ref()?
+            .layout(&script.assembly, &script.namespace, &script.class)
+    }
+
+    /// The layout of a text component: a verified one, or the declared one.
+    fn component_layout(&self, script: &MonoScriptIdentity) -> Option<Arc<Vec<LayoutOp>>> {
+        script.ui_kind()?;
+        stripped_layout(script).or_else(|| self.declared_layout(script))
     }
 
     fn script_identity(
@@ -1012,14 +1031,13 @@ impl<'a> SerializedFile<'a> {
         let layout = if self.has_type_tree {
             self.type_layouts
                 .get(obj.type_index as usize)
-                .and_then(Option::as_deref)
+                .cloned()
+                .flatten()
         } else {
-            script
-                .filter(|s| s.ui_kind().is_some())
-                .and_then(stripped_layout)
+            script.and_then(|script| self.component_layout(script))
         };
         if self.has_type_tree || kind.is_some() {
-            if let Some(layout) = layout {
+            if let Some(layout) = &layout {
                 let fields =
                     read_layout_strings(&self.data, obj, self.header.endian, &label, layout);
                 if let Ok(fields) = fields {
@@ -1443,8 +1461,8 @@ enum UiKind {
     Tooltip,
 }
 
-#[derive(Debug, Clone)]
-enum LayoutOp {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LayoutOp {
     Bytes(usize),
     Align,
     String(String),
@@ -1461,7 +1479,7 @@ struct LayoutString {
 // This small schema notation is internal, immutable data: byte widths, align4,
 // named strings, and repeated element layouts. Both tree and stripped readers
 // execute the same bounded operations and require complete object consumption.
-fn parse_layout_schema(schema: &str) -> Vec<LayoutOp> {
+pub(crate) fn parse_layout_schema(schema: &str) -> Vec<LayoutOp> {
     fn parse(tokens: &mut std::str::SplitWhitespace<'_>) -> Vec<LayoutOp> {
         let mut out = Vec::new();
         while let Some(token) = tokens.next() {
@@ -1763,8 +1781,8 @@ fn read_type_tree_layout(
 
 // Verified release layouts from shipped MonoScript properties hashes and DLL field trees.
 // A hash binds the complete schema, not just the offset of a promising string.
-fn stripped_layout(script: &MonoScriptIdentity) -> Option<&'static [LayoutOp]> {
-    type Profiles = HashMap<(UiKind, [u8; 16]), Vec<LayoutOp>>;
+fn stripped_layout(script: &MonoScriptIdentity) -> Option<Arc<Vec<LayoutOp>>> {
+    type Profiles = HashMap<(UiKind, [u8; 16]), Arc<Vec<LayoutOp>>>;
     static PROFILES: OnceLock<Profiles> = OnceLock::new();
     let profiles = PROFILES.get_or_init(|| {
         [
@@ -1801,11 +1819,11 @@ fn stripped_layout(script: &MonoScriptIdentity) -> Option<&'static [LayoutOp]> {
             // es/BOXMAN_v0.5.02_x64/TextMeshProUGUI: TMPro.TextMeshProUGUI (Unity.TextMeshPro.dll).
             ((UiKind::Tmp, [0x69, 0x39, 0x77, 0x2c, 0xb3, 0xce, 0x77, 0x5a, 0x8e, 0x8d, 0x99, 0xf3, 0x32, 0x53, 0x44, 0x91]),
              "12 a 1 a 12 a s:m_Name a 29 a 1 a [ 12 s:m_OnCullStateChanged.m_PersistentCalls.m_Calls[].m_MethodName 16 s:m_OnCullStateChanged.m_PersistentCalls.m_Calls[].m_Arguments.m_ObjectArgumentAssemblyTypeName 8 s:m_OnCullStateChanged.m_PersistentCalls.m_Calls[].m_Arguments.m_StringArgument 1 a 4 ] a s:m_text 1 a 24 [ 12 ] a 12 [ 12 ] a 21 a 93 a 17 a 17 a 49 a 33 a 1 a 1 a 1 a 1 a 1 a 1 a 17 a 1 a 1 a 21 a 1 a 1 a 28"),
-        ].into_iter().map(|(hash, schema)| (hash, parse_layout_schema(schema))).collect()
+        ].into_iter().map(|(hash, schema)| (hash, Arc::new(parse_layout_schema(schema)))).collect()
     });
     profiles
         .get(&(script.ui_kind()?, script.properties_hash))
-        .map(Vec::as_slice)
+        .cloned()
 }
 
 fn read_external_paths(r: &mut R<'_>) -> Result<Vec<String>, SerializedError> {
@@ -2386,12 +2404,13 @@ pub fn rewrite_text_asset_script_inplace(
                     let layout = if sf.has_type_tree {
                         sf.type_layouts
                             .get(obj.type_index as usize)
-                            .and_then(Option::as_deref)
+                            .cloned()
+                            .flatten()
                     } else {
-                        script.and_then(stripped_layout)
+                        script.and_then(|script| sf.component_layout(script))
                     };
                     let fields = layout.and_then(|layout| {
-                        read_layout_strings(file_bytes, obj, sf.header.endian, file_label, layout)
+                        read_layout_strings(file_bytes, obj, sf.header.endian, file_label, &layout)
                             .ok()
                     });
                     if !fields.is_some_and(|fields| {
@@ -2928,6 +2947,54 @@ mod tests {
         )
         .unwrap();
         assert!(sf.read_mono_strings(10).unwrap().is_empty());
+    }
+    fn add_game_scripts(data: &Path) {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unity-scripts");
+        let managed = data.join("Managed");
+        std::fs::create_dir_all(&managed).unwrap();
+        for name in std::fs::read_dir(fixtures).unwrap().flatten() {
+            std::fs::copy(name.path(), managed.join(name.file_name())).unwrap();
+        }
+    }
+
+    /// A TextMesh Pro version without a verified layout: the assemblies of the
+    /// game tell which field is the label. Without them nothing is guessed.
+    #[test]
+    fn ui05_text_component_of_any_version_is_read_with_the_game_scripts() {
+        use locust_core::extraction::FormatPlugin;
+        for be in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("Game_Data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(dir.path().join("UnityPlayer.dll"), b"fake").unwrap();
+            let payload = ui05_payload(
+                "12 a 1 a 12 a s:m_Name a s:m_text 1 a 12 1 a 8",
+                be,
+                &[("m_Name", "Label"), ("m_text", "MENU")],
+                &[],
+            );
+            let identity = ("TextMeshProUGUI", "TMPro", "Unity.TextMeshPro");
+            let bytes = ui05_asset(identity, [9; 16], payload, be, None);
+            let level = data.join("level0");
+            std::fs::write(&level, &bytes).unwrap();
+            let plugin = crate::unity::UnityPlugin::new();
+            let labels = || {
+                let rows = plugin.extract(dir.path()).unwrap();
+                let labels = rows.into_iter().filter(|row| row.source == "MENU");
+                labels.collect::<Vec<_>>()
+            };
+            assert!(labels().is_empty());
+            add_game_scripts(&data);
+            let mut rows = labels();
+            assert_eq!(rows.len(), 2, "one row per object");
+            rows[0].translation = Some("ATR".into());
+            let report = plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!(report.strings_written, 1);
+            let mut expected = bytes.clone();
+            let at = bytes.windows(4).position(|text| text == b"MENU").unwrap();
+            expected[at..at + 4].copy_from_slice(b"ATR ");
+            assert!(std::fs::read(&level).unwrap() == expected);
+        }
     }
     #[test]
     fn ui05_stale_source_and_technical_legacy_entries_are_skipped() {
