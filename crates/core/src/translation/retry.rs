@@ -297,8 +297,9 @@ async fn call_provider_with_limiter(
                 .translate_partial(&pending, &mut state.receipts)
                 .await
             {
-                None if !state.partial && state.receipts.is_empty() => {
-                    state.results = provider.translate(&pending).await?;
+                None if state.receipts.is_empty() => {
+                    let results = provider.translate(&pending).await?;
+                    state.results.extend(results);
                     Ok(())
                 }
                 Some(failed)
@@ -562,6 +563,96 @@ mod tests {
         assert!(is_retryable(&LocustError::IoError(std::io::Error::other(
             "cancelled: invalid value 401"
         ))));
+    }
+
+    /// Answers two rows and refuses the rest of a big batch. The rest fits in
+    /// one request, for which it has no partial outcome.
+    struct SplittingProvider;
+
+    #[async_trait::async_trait]
+    impl TranslationProvider for SplittingProvider {
+        fn id(&self) -> &str {
+            "splitting"
+        }
+        fn name(&self) -> &str {
+            "Splitting"
+        }
+        fn is_free(&self) -> bool {
+            true
+        }
+        fn requires_api_key(&self) -> bool {
+            false
+        }
+        async fn translate(
+            &self,
+            requests: &[TranslationRequest],
+        ) -> Result<Vec<TranslationResult>> {
+            if requests[0].source == "refused" {
+                return Err(LocustError::ProviderError("returned status 456".into()));
+            }
+            let answer = |request: &TranslationRequest| TranslationResult {
+                entry_id: request.entry_id.clone(),
+                translation: "ok".into(),
+                detected_source_lang: None,
+                provider: "splitting".into(),
+                tokens_used: None,
+                input_tokens: None,
+                output_tokens: None,
+                cost_usd: None,
+            };
+            Ok(requests.iter().map(answer).collect())
+        }
+        async fn translate_partial(
+            &self,
+            requests: &[TranslationRequest],
+            successes: &mut Vec<TranslationResult>,
+        ) -> Option<Vec<(String, LocustError)>> {
+            if requests.len() <= 2 {
+                return None;
+            }
+            successes.extend(self.translate(&requests[..2]).await.unwrap());
+            let refuse = |request: &TranslationRequest| {
+                let error = LocustError::ProviderError("returned status 503".into());
+                (request.entry_id.clone(), error)
+            };
+            Some(requests[2..].iter().map(refuse).collect())
+        }
+        async fn estimate_cost(&self, _: usize, _: &str) -> Option<f64> {
+            None
+        }
+        async fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_of_a_split_batch_can_be_one_whole_request() {
+        for (last, expected_failures) in [("fine", vec![]), ("refused", vec!["row-2"])] {
+            let requests: Vec<_> = ["fine", "fine", last]
+                .iter()
+                .enumerate()
+                .map(|(index, source)| TranslationRequest {
+                    entry_id: format!("row-{index}"),
+                    source: (*source).into(),
+                    source_lang: "en".into(),
+                    target_lang: "es".into(),
+                    context: None,
+                    glossary_hint: None,
+                })
+                .collect();
+            let call = call_provider(
+                Arc::new(SplittingProvider),
+                &requests,
+                &RetryConfig::default(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(call.attempts, 2, "{last}");
+            assert_eq!(call.failed_ids, expected_failures, "{last}");
+            assert_eq!(call.results.len(), 3 - expected_failures.len(), "{last}");
+            assert!(call.partial && call.error.is_none(), "{last}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

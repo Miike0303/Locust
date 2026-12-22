@@ -48,8 +48,8 @@ pub trait TranslationProvider: Send + Sync {
     /// preserves completed work. Return one error per failed ID. On normal return,
     /// successes and failures must partition the request IDs exactly (no duplicates,
     /// foreign IDs, overlap or omissions). Core validates before saving or retrying.
-    /// Only retryable failures are resent. `None` opts out and must leave the buffer
-    /// empty; core then uses the existing all-or-nothing `translate` contract.
+    /// Only retryable failures are resent. `None` opts out for this batch and must
+    /// leave the buffer empty; core then uses the all-or-nothing `translate` contract.
     async fn translate_partial(
         &self,
         _requests: &[TranslationRequest],
