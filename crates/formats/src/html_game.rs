@@ -65,12 +65,28 @@ impl HtmlGamePlugin {
         index
     }
 
-    fn extract_from_html(content: &str, file_path: &Path) -> Vec<StringEntry> {
+    /// The page's path inside the game folder, or its name when the page itself
+    /// was opened. Row ids use it, so they stay the same when the game moves.
+    fn page_name(game: &Path, file: &Path) -> String {
+        let base = if game.is_dir() {
+            game
+        } else {
+            game.parent().unwrap_or(game)
+        };
+        file.strip_prefix(base)
+            .unwrap_or(file)
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn extract_from_html(content: &str, file_path: &Path, page: &str) -> Vec<StringEntry> {
         slots::scan(content)
             .into_iter()
             .map(|slot| {
                 let mut entry = StringEntry::new(
-                    format!("{}#html:{}", file_path.display(), slot.range.start),
+                    format!("{page}#html:{}", slot.range.start),
                     slot.source,
                     file_path.to_path_buf(),
                 );
@@ -148,8 +164,7 @@ impl FormatPlugin for HtmlGamePlugin {
         }
         for f in &files {
             if let Ok(content) = std::fs::read_to_string(f) {
-                let entries = Self::extract_from_html(&content, f);
-                if !entries.is_empty() {
+                if !slots::scan(&content).is_empty() {
                     return true;
                 }
             }
@@ -178,7 +193,8 @@ impl FormatPlugin for HtmlGamePlugin {
                     if Self::is_sugarcube(&content) {
                         continue;
                     }
-                    let entries = Self::extract_from_html(&content, file);
+                    let page = Self::page_name(path, file);
+                    let entries = Self::extract_from_html(&content, file, &page);
                     all_entries.extend(entries);
                 }
                 Err(e) => {
@@ -959,7 +975,10 @@ mod tests {
     fn textarea_empty_or_whitespace_content_has_no_row() {
         for content in ["", " \t\r\n ", "&nbsp; &#32; &#x09;"] {
             let html = format!("<textarea>{content}</textarea>");
-            assert!(HtmlGamePlugin::extract_from_html(&html, Path::new("game.html")).is_empty());
+            assert!(
+                HtmlGamePlugin::extract_from_html(&html, Path::new("game.html"), "game.html")
+                    .is_empty()
+            );
         }
     }
 
@@ -967,7 +986,7 @@ mod tests {
     fn textarea_preserves_existing_byte_offset_ids() {
         let html = "<p title='Before tip'>Héllo traveler</p><textarea placeholder='Type here'>Draft text</textarea><p title='After tip'>Goodbye traveler</p>";
         let file = Path::new("game.html");
-        let entries = HtmlGamePlugin::extract_from_html(html, file);
+        let entries = HtmlGamePlugin::extract_from_html(html, file, "game.html");
         let existing = entries
             .iter()
             .filter(|entry| {

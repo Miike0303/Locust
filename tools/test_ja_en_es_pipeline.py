@@ -2612,26 +2612,44 @@ class ProductionTransportTests(unittest.TestCase):
                 self.assertEqual(pipeline.scan(output / "install-game"), pipeline.scan(output / "pristine"))
         self.root = base
 
-    def test_html_root_dependent_seed_ids_remain_conservatively_refused(self):
-        options, _, _, _ = self.scenario("html-game", "missing")
+    def test_html_seed_of_another_run_is_imported(self):
+        options, server, _, _ = self.scenario("html-game", "missing")
         self.assertEqual(self.html_public(options)[0], 1)
         output = Path(options.output)
         seed = output / "english.db"
+        # Before the export: that run removes the files that a read leaves here.
+        seeded = {r["id"]: r["translation"] for r in pipeline.read_database(seed)[0] if r["translation"]}
+        self.assertTrue(seeded)
         closed = subprocess.run([str(CLI), "--config", str(output / "profile/config.json"),
                                  "export", str(seed), "-f", "xliff", "-l", "en", "-o", str(self.root / "owner-close.xliff")],
                                 env=pipeline.child_environment(output, options, subscription_login=False),
-                                cwd=output, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+                                cwd=output, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         self.assertEqual(closed.returncode, 0)
         before, original = pipeline.scan(output), pipeline.scan(Path(options.game))
+        server.fault = None
+        asked = len(server.requests)
         fresh = replace(options, output=str(self.root / "fresh"), english_seed=str(seed))
         code, result, stderr = self.html_public(fresh)
-        self.assertEqual((code, result, stderr), (1, {"status": "failed", "diagnostic": "Malformed HTML locator/kind provenance"}, ""))
+        self.assertEqual((code, result["status"], stderr), (0, "completed", ""), result)
         manifest = pipeline.read_json_file(Path(fresh.output) / "pipeline-manifest.json")
-        self.assertFalse(any(s["stage"].startswith("seed-") for s in manifest["stages"]))
-        self.assertFalse(manifest["injection_started"])
-        self.assertFalse(Path(fresh.output, "spanish-patch.zip").exists())
+        self.assertEqual(set(manifest["seed"]["targets"]), set(seeded))
+        english = {r["id"]: r for r in pipeline.read_database(Path(fresh.output) / "english.db")[0]}
+        self.assertEqual({i: english[i]["translation"] for i in seeded}, seeded)
+        # The provider gets the variables of a text under other names.
+        plain = lambda texts: {re.sub(r"\{\w+\}", "{}", text) for text in texts}
+        again = plain(key[2] for key in server.requests[asked:] if key[0] == "ja")
+        self.assertEqual(again, plain(r["source"] for i, r in english.items() if i not in seeded))
         self.assertEqual(pipeline.scan(output), before)
         self.assertEqual(pipeline.scan(Path(options.game)), original)
+
+    def test_html_seed_with_absolute_ids_is_refused_before_import(self):
+        options, _, _, _ = self.scenario("html-game", "missing")
+        self.assertEqual(self.html_public(options)[0], 1)
+        root = Path(options.output) / "work-game"
+        rows, _ = pipeline.read_database(Path(options.output) / "english.db")
+        old = [dict(r, id=r["file_path"] + "#html:" + r["id"].split("#html:")[1]) for r in rows]
+        with self.assertRaisesRegex(pipeline.PipelineError, "Malformed HTML locator/kind provenance"):
+            pipeline.remapped_inventory(old, root, self.root / "other", "html-game")
 
     def test_html_coordinated_locator_forgery_refuses_before_any_write_or_child(self):
         options, server, _, _ = self.scenario("html-game", "missing")
