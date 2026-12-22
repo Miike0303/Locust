@@ -484,7 +484,7 @@ const hooks = registerHooks({
       };
     }
     if (context.parentURL?.replace(/\\/g, "/").endsWith("/stores/fastWorkflowStore.ts")) {
-      const apiNames = ["cancelTranslation", "getCurrentProject", "getStrings", "getTranslationRuns", "getInjectionStatus", "getPatchRecordings", "getStats", "inject", "openProjectDb", "patchPack", "patchStatus", "patchVerify", "runPivot", "startTranslation", "validate"];
+      const apiNames = ["cancelTranslation", "getConfig", "getProviders", "getCurrentProject", "getStrings", "getTranslationRuns", "getInjectionStatus", "getPatchRecordings", "getStats", "inject", "openProjectDb", "patchPack", "patchStatus", "patchVerify", "runPivot", "startTranslation", "validate"];
       const stubs: Record<string, string> = {
         "../lib/api": apiNames.map(name => `export const ${name}=(...args)=>h.rpc('${name}',args);`).join("\n") + "\nexport const validationKindLabel=kind=>typeof kind==='string'?kind:Object.keys(kind)[0];",
         "../lib/ws": "export function subscribeToJob(jobId,handlers){h.subscriptions.push({jobId,handlers});return()=>{h.unsubscribed++;};}",
@@ -689,6 +689,7 @@ function resetTransport() {
   transport.projectState.setProject(project);
   transport.responses = {
     startTranslation: { job_id: "transport-job" }, cancelTranslation: undefined,
+    getConfig: { default_cost_limit: null }, getProviders: [],
     getCurrentProject: () => clone(transport.projectState.project),
     getStrings: ({ offset = 0 }: { offset?: number }) => ({
       entries: Array.from({ length: 4 }, (_, i) => ({
@@ -1241,6 +1242,79 @@ test("actual adapter provider completion checks pending rows before permitting s
   await assert.rejects(executing, /fastWorkflow.failedTranslation/);
   assert.equal(stage(receipt, "translate").result?.providerCompleted, true);
   assert.ok(!transport.calls.some(([name]) => name === "runPivot"));
+});
+
+for (const [limit, providerId, free, sent] of [
+  [1.5, "claude", false, 1.5], [0, "claude", false, 0], [null, "claude", false, null], [1.5, "google", true, null],
+  // A subscription has no price per request, so no limit can be checked.
+  [1.5, "grok-sub", false, null], [1.5, "antigravity", false, null],
+]) {
+  test(`the cost limit of Settings (${limit}) with ${providerId} sends ${sent}`, async () => {
+    resetTransport();
+    transport.responses.getConfig = { default_cost_limit: limit };
+    transport.responses.getProviders = [{ id: providerId, is_free: free }];
+    const receipt = fresh({ providerId: providerId as string });
+    const executing = fastWorkflowAdapter.execute("translate", receipt, contextFor(receipt, "translate"));
+    const subscription = await waitForSubscription();
+    subscription.handlers.onCompleted({ total_translated: 4, remaining: 0 });
+    await executing;
+    const started = transport.calls.find(([name]) => name === "startTranslation") as any;
+    assert.equal(started[1].options.cost_limit_usd, sent);
+  });
+}
+
+for (const [spent, complete, sent] of [[0.4, true, 1.1], [2, true, 0], [0.4, false, "fastWorkflow.spendUnknown"]]) {
+  test(`the second step of an English pivot gets what is left of the limit after ${spent} (${complete})`, async () => {
+    resetTransport();
+    transport.responses.getConfig = { default_cost_limit: 1.5 };
+    transport.responses.getProviders = [{ id: "claude", is_free: false }];
+    const receipt = fresh({ providerId: "claude", englishPivot: true });
+    const english = fastWorkflowAdapter.execute("translate", receipt, contextFor(receipt, "translate"));
+    (await waitForSubscription()).handlers.onCompleted({ total_translated: 4, remaining: 0, total_cost: spent, cost_is_complete: complete });
+    stage(receipt, "translate").result = await english as any;
+    stage(receipt, "pivot").result = { pivotDatabasePath: receipt.project.database_path!, project: receipt.project };
+    transport.calls.length = 0;
+    transport.subscriptions.length = 0;
+    const target = fastWorkflowAdapter.execute("translateTarget", receipt, contextFor(receipt, "translateTarget"));
+    if (typeof sent === "string") {
+      await assert.rejects(target, { message: sent });
+      return;
+    }
+    (await waitForSubscription()).handlers.onCompleted({ total_translated: 4, remaining: 0, total_cost: 0 });
+    await target;
+    const started = transport.calls.find(([name]) => name === "startTranslation") as any;
+    assert.equal(started[1].options.cost_limit_usd, sent);
+  });
+}
+
+test("a resumed workflow counts what its earlier jobs spent", async () => {
+  resetTransport();
+  transport.responses.getConfig = { default_cost_limit: 1.5 };
+  transport.responses.getProviders = [{ id: "claude", is_free: false }];
+  const receipt = fresh({ providerId: "claude", englishPivot: true });
+  const ledger = [
+    { started_at: new Date(receipt.createdAt - 1000).toISOString(), cost_usd: 9, cost_is_complete: true },
+    { started_at: new Date(receipt.createdAt + 1000).toISOString(), cost_usd: 1, cost_is_complete: true },
+  ];
+  transport.responses.getTranslationRuns = () => ledger;
+  const executing = fastWorkflowAdapter.execute("translate", receipt, contextFor(receipt, "translate"));
+  const subscription = await waitForSubscription();
+  const started = transport.calls.find(([name]) => name === "startTranslation") as any;
+  assert.equal(started[1].options.cost_limit_usd, 0.5);
+  ledger.push({ started_at: new Date(receipt.createdAt + 2000).toISOString(), cost_usd: 0.25, cost_is_complete: true });
+  subscription.handlers.onCompleted({ total_translated: 4, remaining: 0, total_cost: 0.25, cost_is_complete: true });
+  assert.equal((await executing as FastWorkflowStageResult).spentUsd, 1.25);
+});
+
+test("a translation that fails says why, not only to try again", async () => {
+  resetTransport();
+  const receipt = fresh();
+  transport.responses.getStats = { total: 4, pending: 1, error: 0 };
+  const executing = fastWorkflowAdapter.execute("translate", receipt, contextFor(receipt, "translate"));
+  const subscription = await waitForSubscription();
+  const error = "cost limit exceeded: estimated $1.2345 exceeds limit $0.5000";
+  subscription.handlers.onFailed({ error });
+  await assert.rejects(executing, { message: error });
 });
 
 test("actual adapter translation cancellation keeps ownership until terminal confirmation", async () => {

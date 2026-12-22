@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import {
-  cancelTranslation, getCurrentProject, getStrings, getTranslationRuns, getInjectionStatus, getPatchRecordings, getStats, inject,
+  cancelTranslation, getConfig, getCurrentProject, getProviders, getStrings, getTranslationRuns, getInjectionStatus, getPatchRecordings, getStats, inject,
   openProjectDb, patchPack, patchStatus, patchVerify, runPivot, startTranslation, validate, validationKindLabel,
   type ProjectInfo, type ProgressEventCompleted,
 } from "../lib/api";
@@ -31,6 +31,8 @@ interface FastWorkflowStore {
   start: (project: ProjectInfo, options: FastWorkflowOptions, fresh?: boolean) => Promise<void>;
   cancel: () => void;
 }
+
+const SUBSCRIPTION_PROVIDERS = ["grok-sub", "antigravity"];
 
 let activeController: AbortController | null = null;
 
@@ -147,6 +149,18 @@ async function readContentRevision(receipt: FastWorkflowReceipt): Promise<FastWo
   return { projectKey, fingerprint: contentFingerprint };
 }
 
+/**
+ * What the jobs of this workflow cost in the open project, also those that failed
+ * or were cancelled. Of a request that was cut off only the known part counts:
+ * the user chose to go on after it.
+ */
+async function spentInProject(receipt: FastWorkflowReceipt): Promise<number> {
+  const runs = await getTranslationRuns();
+  assertScope(receipt);
+  return runs.filter(run => Date.parse(run.started_at) >= receipt.createdAt)
+    .reduce((sum, run) => sum + run.cost_usd, 0);
+}
+
 async function translateStage(
   id: "translate" | "translateTarget", receipt: FastWorkflowReceipt, context: FastWorkflowContext,
 ): Promise<FastWorkflowStageResult> {
@@ -159,12 +173,24 @@ async function translateStage(
   const ownerProjectKey = draftProjectKey(assertScope(receipt));
   let jobId = saved?.jobId;
   if (!jobId) {
+    const [config, providers] = await Promise.all([getConfig(), getProviders()]);
+    // The English step already spent part of the limit.
+    const english = id === "translateTarget" ? stageResult(receipt, "translate") : undefined;
+    // A limit makes the requests run one by one, for nothing with a free provider,
+    // and it stops one without a price per request, such as a subscription.
+    const { providerId } = receipt.options;
+    const free = SUBSCRIPTION_PROVIDERS.includes(providerId) || providers.find(provider => provider.id === providerId)?.is_free;
+    const limit = free ? null : config.default_cost_limit ?? null;
+    if (limit !== null && english && english.spentUsd === undefined) throw failure("spendUnknown");
+    const spent = limit === null ? 0 : (english?.spentUsd ?? 0) + await spentInProject(receipt);
+    assertNotCancelled(context);
+    assertScope(receipt);
     const job = await startTranslation({
       provider_id: receipt.options.providerId,
       options: {
         source_lang: id === "translateTarget" ? "en" : receipt.options.sourceLang,
         target_lang: id === "translate" && receipt.options.englishPivot ? "en" : receipt.options.targetLang,
-        cost_limit_usd: null, game_context: null, use_glossary: true,
+        cost_limit_usd: limit === null ? null : Math.max(0, limit - spent), game_context: null, use_glossary: true,
         use_memory: true, skip_approved: true,
       },
     });
@@ -211,11 +237,11 @@ async function translateStage(
           });
         },
         onCompleted: event => finish(() => resolve(event)),
-        onFailed: () => finish(() => {
+        onFailed: event => finish(() => {
           // A terminal failure authorizes a later pending-only provider retry.
           try { context.checkpoint({ jobId: undefined, providerCompleted: false }); }
           catch (error) { reject(error); return; }
-          reject(context.signal.aborted ? abortError() : failure("failedTranslation"));
+          reject(context.signal.aborted ? abortError() : event.error ? new Error(event.error) : failure("failedTranslation"));
         }),
         onClosed: () => finish(() => reject(failure("reconcileBlocked"))),
       }, "translate", ownerProjectKey);
@@ -238,10 +264,15 @@ async function translateStage(
     context.checkpoint({ jobId: undefined, providerCompleted: false });
     throw context.signal.aborted ? abortError() : failure("failedTranslation");
   }
-  context.checkpoint({ providerCompleted: true });
+  let spentUsd = completed.cost_is_complete === false ? undefined : completed.total_cost;
+  if (spentUsd !== undefined && id === "translate" && receipt.options.englishPivot) {
+    const { total_cost } = completed;
+    spentUsd = await spentInProject(receipt).then(spent => Math.max(spent, total_cost), () => undefined);
+  }
+  context.checkpoint({ providerCompleted: true, spentUsd });
   await proveTranslationComplete(receipt);
   context.onProgress({ completed: completed.total_translated, total: completed.total_translated, etaSeconds: 0 });
-  return { jobId: ownedJobId, providerCompleted: true };
+  return { jobId: ownedJobId, providerCompleted: true, spentUsd };
 }
 
 async function recordingRoot(receipt: FastWorkflowReceipt): Promise<string> {

@@ -31,6 +31,8 @@ export interface FastWorkflowStageResult {
   patchId?: string;
   validationIssues?: number;
   providerCompleted?: boolean;
+  /** Undefined when a part of the cost is not known. */
+  spentUsd?: number;
   writeStarted?: boolean;
 }
 export interface FastWorkflowStageReceipt {
@@ -184,6 +186,7 @@ export function parseFastWorkflowReceipt(raw: string): FastWorkflowReceipt | nul
           (result.project !== undefined && !validProject(result.project)) ||
           (result.validationIssues !== undefined && (!Number.isInteger(result.validationIssues) || result.validationIssues < 0)) ||
           (result.providerCompleted !== undefined && typeof result.providerCompleted !== "boolean") ||
+          (result.spentUsd !== undefined && !(Number.isFinite(result.spentUsd) && result.spentUsd >= 0)) ||
           (result.writeStarted !== undefined && typeof result.writeStarted !== "boolean") ||
           (result.injectionIds !== undefined && (!Array.isArray(result.injectionIds) || result.injectionIds.some(v => typeof v !== "string")))) return null;
       }
