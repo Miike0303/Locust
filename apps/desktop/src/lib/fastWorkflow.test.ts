@@ -1306,6 +1306,38 @@ test("a resumed workflow counts what its earlier jobs spent", async () => {
   assert.equal((await executing as FastWorkflowStageResult).spentUsd, 1.25);
 });
 
+for (const step of ["translate", "translateTarget"] as const) {
+  test(`a job of ${step} lost with the app has an unknown cost, not none`, async () => {
+    resetTransport();
+    transport.responses.getConfig = { default_cost_limit: 1.5 };
+    transport.responses.getProviders = [{ id: "claude", is_free: false }];
+    transport.responses.getStats = { total: 4, pending: 1, error: 0 };
+    let receipt = fresh({ providerId: "claude", englishPivot: true });
+    stage(receipt, "translate").result = { jobId: "job-of-the-closed-app", providerCompleted: false };
+    if (step === "translateTarget") {
+      stage(receipt, step).result = stage(receipt, "translate").result;
+      stage(receipt, "translate").result = { providerCompleted: true, spentUsd: 0.5 };
+      stage(receipt, "pivot").result = { pivotDatabasePath: receipt.project.database_path!, project: receipt.project };
+    }
+    const resumed = fastWorkflowAdapter.execute(step, receipt, contextFor(receipt, step));
+    (await waitForSubscription()).handlers.onFailed({ error: "job not found" });
+    await assert.rejects(resumed, { message: "job not found" });
+    // The mark survives another close of the app.
+    receipt = parseFastWorkflowReceipt(JSON.stringify(receipt))!;
+    await assert.rejects(
+      fastWorkflowAdapter.execute(step, receipt, contextFor(receipt, step)), { message: "fastWorkflow.spendUnknown" });
+    assert.ok(!transport.calls.some(([name]) => name === "startTranslation"));
+    // Without a limit the step goes on, and its total stays unknown.
+    transport.responses.getConfig = { default_cost_limit: null };
+    transport.subscriptions.length = 0;
+    const executing = fastWorkflowAdapter.execute(step, receipt, contextFor(receipt, step));
+    const subscription = await waitForSubscription();
+    transport.responses.getStats = { total: 4, pending: 0, error: 0 };
+    subscription.handlers.onCompleted({ total_translated: 1, remaining: 0, total_cost: 0.1, cost_is_complete: true });
+    assert.equal((await executing as FastWorkflowStageResult).spentUsd, undefined);
+  });
+}
+
 test("a translation that fails says why, not only to try again", async () => {
   resetTransport();
   const receipt = fresh();

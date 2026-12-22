@@ -181,7 +181,7 @@ async function translateStage(
     const { providerId } = receipt.options;
     const free = SUBSCRIPTION_PROVIDERS.includes(providerId) || providers.find(provider => provider.id === providerId)?.is_free;
     const limit = free ? null : config.default_cost_limit ?? null;
-    if (limit !== null && english && english.spentUsd === undefined) throw failure("spendUnknown");
+    if (limit !== null && (saved?.spendUnknown || english && english.spentUsd === undefined)) throw failure("spendUnknown");
     const spent = limit === null ? 0 : (english?.spentUsd ?? 0) + await spentInProject(receipt);
     assertNotCancelled(context);
     assertScope(receipt);
@@ -239,7 +239,9 @@ async function translateStage(
         onCompleted: event => finish(() => resolve(event)),
         onFailed: event => finish(() => {
           // A terminal failure authorizes a later pending-only provider retry.
-          try { context.checkpoint({ jobId: undefined, providerCompleted: false }); }
+          // A job that the server no longer knows recorded its rows, but not its cost.
+          const lost = event.error === "job not found" ? { spendUnknown: true } : {};
+          try { context.checkpoint({ jobId: undefined, providerCompleted: false, ...lost }); }
           catch (error) { reject(error); return; }
           reject(context.signal.aborted ? abortError() : event.error ? new Error(event.error) : failure("failedTranslation"));
         }),
@@ -264,7 +266,7 @@ async function translateStage(
     context.checkpoint({ jobId: undefined, providerCompleted: false });
     throw context.signal.aborted ? abortError() : failure("failedTranslation");
   }
-  let spentUsd = completed.cost_is_complete === false ? undefined : completed.total_cost;
+  let spentUsd = completed.cost_is_complete === false || saved?.spendUnknown ? undefined : completed.total_cost;
   if (spentUsd !== undefined && id === "translate" && receipt.options.englishPivot) {
     const { total_cost } = completed;
     spentUsd = await spentInProject(receipt).then(spent => Math.max(spent, total_cost), () => undefined);

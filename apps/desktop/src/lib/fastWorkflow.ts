@@ -33,6 +33,8 @@ export interface FastWorkflowStageResult {
   providerCompleted?: boolean;
   /** Undefined when a part of the cost is not known. */
   spentUsd?: number;
+  /** A job was lost with its server, before it recorded what it cost. */
+  spendUnknown?: boolean;
   writeStarted?: boolean;
 }
 export interface FastWorkflowStageReceipt {
@@ -187,6 +189,7 @@ export function parseFastWorkflowReceipt(raw: string): FastWorkflowReceipt | nul
           (result.validationIssues !== undefined && (!Number.isInteger(result.validationIssues) || result.validationIssues < 0)) ||
           (result.providerCompleted !== undefined && typeof result.providerCompleted !== "boolean") ||
           (result.spentUsd !== undefined && !(Number.isFinite(result.spentUsd) && result.spentUsd >= 0)) ||
+          (result.spendUnknown !== undefined && typeof result.spendUnknown !== "boolean") ||
           (result.writeStarted !== undefined && typeof result.writeStarted !== "boolean") ||
           (result.injectionIds !== undefined && (!Array.isArray(result.injectionIds) || result.injectionIds.some(v => typeof v !== "string")))) return null;
       }
