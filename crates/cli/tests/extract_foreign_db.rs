@@ -116,6 +116,49 @@ fn default_output_refuses_another_game_with_the_same_folder_name() {
     fixture.assert_refused(&mut fixture.extract(&fixture.b));
 }
 
+/// The desktop records the game of a project in its own way.
+#[test]
+fn explicit_output_refuses_the_desktop_project_of_another_game() {
+    let fixture = Fixture::new();
+    let live = Database::open_in_memory().unwrap();
+    let registry = locust_formats::default_registry();
+    let project = locust_core::project::open_project(&live, &registry, &fixture.a, None)
+        .unwrap()
+        .database_path;
+    drop(live);
+    let rows = || {
+        let db = Database::open(&project).unwrap();
+        json!(db.get_entries(&EntryFilter::default()).unwrap())
+    };
+    let before = rows();
+    assert_eq!(before.as_array().unwrap().len(), 1);
+    for extra in [&["--dry-run"][..], &[]] {
+        let run = fixture
+            .extract(&fixture.b)
+            .arg("-o")
+            .arg(&project)
+            .args(extra)
+            .assert()
+            .failure();
+        let error = String::from_utf8_lossy(&run.get_output().stderr).into_owned();
+        // Only Windows and macOS record the path in lower case.
+        assert!(error.to_lowercase().contains("a/game"), "{error}");
+        assert!(error.contains("--force"), "{error}");
+        assert_eq!(rows(), before);
+    }
+    // Its own game, and the other one when asked to.
+    for (game, extra) in [(&fixture.a, None), (&fixture.b, Some("--force"))] {
+        fixture
+            .extract(game)
+            .arg("-o")
+            .arg(&project)
+            .args(extra)
+            .assert()
+            .success();
+    }
+    assert_ne!(rows(), before);
+}
+
 #[test]
 fn explicit_output_refuses_another_games_database() {
     let fixture = Fixture::new();

@@ -432,6 +432,22 @@ fn identity_matches_game(
     }
 }
 
+/// The game that the desktop recorded in this project, when it is not the one in
+/// `game_root`. `None` also when nothing was recorded.
+pub fn other_game_of_project(
+    db: &Database,
+    database_path: &Path,
+    game_root: &Path,
+) -> Result<Option<String>> {
+    let identity = db.get_project_metadata(GAME_ROOT_IDENTITY)?;
+    let Some(serde_json::Value::String(owner)) = identity else {
+        return Ok(None);
+    };
+    let same = owner == path_identity_key(game_root)
+        || identity_matches_game(database_path, Some(owner.clone().into()), game_root)?;
+    Ok((!same).then_some(owner))
+}
+
 /// Read-only ownership probe, including DBs predating project_metadata.
 fn saved_db_belongs_to_game(database_path: &Path, game_root: &Path) -> Result<bool> {
     let mut missing_sidecar = false;
@@ -545,7 +561,7 @@ fn other_engine_error(
         format!(
             "opening this game with the {engine} engine would lose {translations} saved \
              translation(s). Nothing was changed. {before}, or open the project file itself to \
-             keep working on it: {}. To start over, close the project and move that file first.",
+             keep working on it: {}. To start over, close Locust and move that file first.",
             database_path.display()
         ),
     ))
@@ -1171,13 +1187,12 @@ mod tests {
             let wrong = error.find("Other Test").unwrap();
             let right = error.find(&first.format_name).unwrap();
             assert!(wrong < right, "{error}");
+            let database = first.database_path.display().to_string();
+            assert!(error.contains(&database), "{error}");
             // The desktop reads "detect" and "format" as a failed detection, and
             // the folder name can bring the first one.
-            assert!(!error.contains("format"), "{error}");
-            assert!(
-                error.contains(&first.database_path.display().to_string()),
-                "{error}"
-            );
+            let message = error.replace(&database, "");
+            assert!(!message.contains("format"), "{error}");
 
             // The live project and the file on disk keep every row.
             let saved = Database::read_project_snapshot(&first.database_path).unwrap();
