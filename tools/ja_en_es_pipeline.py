@@ -966,7 +966,7 @@ def inventory(rows, root, format_id):
             except (AssertionError, UnicodeError) as error:
                 raise PipelineError("Malformed HTML physical slot") from error
             require(path.endswith((".html", ".htm"))
-                    and norm(value["id"]) == norm(value["file_path"]) + "#html:" + str(start)
+                    and value["id"] == path + "#html:" + str(start)
                     and value["tags"] == ["html-attr" if kind.startswith("attr:") else "html-text"]
                     and value["context"] == f"HTML {kind} (preserve variables; adjacent inline markup is separate)",
                     "Malformed HTML locator/kind provenance")

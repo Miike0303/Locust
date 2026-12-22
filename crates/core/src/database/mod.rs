@@ -9,6 +9,7 @@ mod files;
 mod global_memory;
 mod glossary;
 mod history;
+mod html_ids;
 mod memory;
 mod provenance;
 mod runs;

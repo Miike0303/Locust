@@ -368,13 +368,11 @@ final reapply; fresh extraction separately proves complete slot/target identity.
 The accepted extraction inventory and manifest remain drift evidence, not
 cryptographic authentication against an actor rewriting an entire owned run.
 
-**HTML English seeds remain conservatively refused:** the plugin embeds its
-absolute physical file path in row IDs. Existing seed proofs remap only the
-known `file_path` root, never IDs or catalogs. A different owned run therefore
-fails locator/inventory checks before seed export/import. This slice does not
-weaken that proof or invent a new ID/catalog migration. Fresh HTML runs, phase
-local glossaries, explicit pending-only fallback and pre-injection resume work
-without seeds. Existing three-format seed behavior is unchanged.
+**HTML English seeds:** row IDs hold the page's path inside the game, so they
+are equal in every owned run and a seed passes the same proofs as in the other
+formats. Those proofs still remap only the known `file_path` root, never IDs or
+catalogs. A seed made when IDs held the absolute path fails the locator check
+before any seed export or import; start a fresh run instead.
 
 **Known conservative KiriKiri refusal:** a modified loose file containing both
 changed and unchanged rows currently omits an unchanged row from CLI written/

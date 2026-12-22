@@ -11,6 +11,7 @@ use crate::models::{
     INJECTION_SOURCE_METADATA_KEY, STALE_TRANSLATION_METADATA_KEY,
 };
 
+use super::html_ids::{saved_html_ids, SavedRow};
 use super::{
     lock_connection, sha256_hex, Database, EntryFilter, FileStats, GuardedMerge, ImportApplyReport,
     ImportChange, ImportPreview, MergeStats, PivotResult, ProjectStats, StringFacets,
@@ -1168,6 +1169,19 @@ impl Database {
         }
         // Rows at the place of a moved one, with another text.
         let mut changed_after_move = HashSet::new();
+        let html_ids = saved_html_ids(
+            entries,
+            existing.iter().map(|(id, row)| SavedRow {
+                id,
+                file_path: &row.file_path,
+                source: row
+                    .metadata
+                    .get(INJECTION_SOURCE_METADATA_KEY)
+                    .and_then(|text| text.as_str())
+                    .unwrap_or(&row.source),
+                translated: has_saved_translation(&row.translation),
+            }),
+        );
         let mut unity_incoming = HashSet::new();
         let mut replaced_ids = HashSet::new();
         let mut conflicting_ids = HashSet::new();
@@ -1214,7 +1228,7 @@ impl Database {
                     }
                 }
             } else {
-                entry.id.clone()
+                html_ids.get(&entry.id).unwrap_or(&entry.id).clone()
             };
             if conflicting_ids.contains(&id) {
                 continue;

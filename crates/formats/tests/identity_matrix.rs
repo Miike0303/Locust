@@ -46,8 +46,9 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use locust_core::database::Database;
 use locust_core::extraction::{FormatPlugin, InjectionReport};
-use locust_core::models::{OutputMode, StringEntry};
+use locust_core::models::{OutputMode, StringEntry, StringStatus};
 use locust_formats::unity_serialized::CLASS_ID_TEXT_ASSET;
 use locust_formats::{default_registry, godot_pck, unreal_locres};
 
@@ -701,6 +702,26 @@ fn pck_members(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// Saved rows are found again by their id, so it cannot depend on the folder
+/// where the game is.
+fn moved_game(id: &str) {
+    let registry = default_registry();
+    let plugin = registry.get(id).unwrap();
+    let mut rows = GameCopy::new(id).entries(plugin);
+    for row in &mut rows {
+        row.translation = Some(row.source.clone());
+        row.status = StringStatus::Translated;
+    }
+    let db = Database::open_in_memory().unwrap();
+    db.save_entries(&rows).unwrap();
+    let moved = GameCopy::new(id).entries(plugin);
+    let stats = db.merge_entries(&moved).unwrap();
+    assert_eq!((stats.added, stats.removed), (0, 0), "{id}");
+    // Two loose Unreal files with the same key share one row.
+    let ids: BTreeSet<_> = rows.iter().map(|row| &row.id).collect();
+    assert_eq!(stats.preserved_translations, ids.len(), "{id}");
+}
+
 macro_rules! matrix {
     ($($name:ident => $id:literal),+ $(,)?) => { $(
         mod $name {
@@ -708,6 +729,8 @@ macro_rules! matrix {
             fn identity_bytes() { super::identity($id); }
             #[test]
             fn single_edit_isolation() { super::single_edit($id); }
+            #[test]
+            fn translations_survive_a_move() { super::moved_game($id); }
         }
     )+ };
 }
@@ -741,5 +764,10 @@ mod yuris {
     #[test]
     fn single_edit_isolation() {
         super::single_edit("yuris");
+    }
+
+    #[test]
+    fn translations_survive_a_move() {
+        super::moved_game("yuris");
     }
 }
