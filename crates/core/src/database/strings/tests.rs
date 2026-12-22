@@ -1864,6 +1864,57 @@ async fn strings_atomic_edit_stale_guard_preserves_every_field_and_history() {
 }
 
 #[tokio::test]
+async fn an_emptied_translation_is_pending_again() {
+    let db = Database::open_in_memory().unwrap();
+    let mut entry = make_entry("row", "Hello {name}");
+    entry.translation = Some("Hola {name}".into());
+    entry.status = StringStatus::Approved;
+    entry.provider_used = Some("google".into());
+    entry.metadata.insert(
+        STALE_TRANSLATION_METADATA_KEY.into(),
+        serde_json::json!({"source": "Old source"}),
+    );
+    db.save_entries(&[entry]).unwrap();
+    let save = |text: &'static str, status, expected: Option<&str>| {
+        db.save_translation_and_status_if_unchanged(
+            "row",
+            text,
+            "manual",
+            status,
+            Some(expected.map(str::to_owned)),
+        )
+    };
+    assert_eq!(
+        save("", None, Some("Stale")).await.unwrap(),
+        TranslationSaveOutcome::Conflict
+    );
+    assert_eq!(
+        save("", None, Some("Hola {name}")).await.unwrap(),
+        TranslationSaveOutcome::Updated
+    );
+    let row = db.get_entry("row").unwrap().unwrap();
+    assert!(!row.metadata.contains_key(STALE_TRANSLATION_METADATA_KEY));
+    assert_eq!((row.translation, row.status), (None, StringStatus::Pending));
+    assert_eq!((row.provider_used, row.translated_at), (None, None));
+    let history = db.get_string_history("row", 1).unwrap();
+    assert_eq!(history[0].old_translation.as_deref(), Some("Hola {name}"));
+    assert_eq!(history[0].new_translation, None);
+    // A blank text that someone approves is a decision, and so are spaces.
+    for (text, status, expected) in [
+        ("", Some(StringStatus::Approved), StringStatus::Approved),
+        (" ", None, StringStatus::Translated),
+    ] {
+        let current = db.get_entry("row").unwrap().unwrap().translation;
+        save(text, status, current.as_deref()).await.unwrap();
+        let row = db.get_entry("row").unwrap().unwrap();
+        assert_eq!(
+            (row.translation.as_deref(), row.status),
+            (Some(text), expected)
+        );
+    }
+}
+
+#[tokio::test]
 async fn strings_atomic_edit_blank_translation_preserves_status_metadata_rules() {
     for status in [StringStatus::Pending, StringStatus::Approved] {
         let db = Database::open_in_memory().unwrap();
@@ -2007,13 +2058,10 @@ async fn guarded_batch_preserves_intervening_edits_and_applies_other_rows() {
 #[tokio::test]
 async fn guarded_batch_distinguishes_absent_null_and_empty_guards() {
     let db = Database::open_in_memory().unwrap();
-    db.save_entries(&[
-        make_entry("null", "A"),
-        make_entry("empty", "B"),
-        make_entry("legacy", "C"),
-    ])
-    .unwrap();
-    db.save_translation("empty", "", "manual").await.unwrap();
+    let mut empty = make_entry("empty", "B");
+    empty.translation = Some(String::new());
+    db.save_entries(&[make_entry("null", "A"), empty, make_entry("legacy", "C")])
+        .unwrap();
     db.save_translation("legacy", "desktop edit", "manual")
         .await
         .unwrap();
@@ -2044,6 +2092,37 @@ async fn guarded_batch_distinguishes_absent_null_and_empty_guards() {
             Some(expected)
         );
     }
+}
+
+/// Search and replace can leave nothing of a translation.
+#[tokio::test]
+async fn a_batch_that_empties_a_translation_makes_the_row_pending() {
+    let db = Database::open_in_memory().unwrap();
+    let rows = ["emptied", "kept"].map(|id| {
+        let mut entry = make_entry(id, "Hello");
+        entry.translation = Some("Hola".into());
+        entry.status = StringStatus::Translated;
+        entry
+    });
+    db.save_entries(&rows).unwrap();
+    let updates = vec![
+        ("emptied".into(), String::new()),
+        ("kept".into(), " ".into()),
+    ];
+    assert_eq!(db.save_translations_batch(updates, "cli").await.unwrap(), 2);
+    let saved = |id| {
+        let row = db.get_entry(id).unwrap().unwrap();
+        (row.translation, row.status, row.provider_used)
+    };
+    assert_eq!(saved("emptied"), (None, StringStatus::Pending, None));
+    assert_eq!(
+        saved("kept"),
+        (
+            Some(" ".into()),
+            StringStatus::Translated,
+            Some("cli".into())
+        )
+    );
 }
 
 #[tokio::test]

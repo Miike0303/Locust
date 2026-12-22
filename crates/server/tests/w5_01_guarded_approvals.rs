@@ -105,7 +105,7 @@ async fn unchanged_approval_rejects_a_newer_translation() {
 async fn status_guards_match_null_empty_and_text_and_preserve_provider() {
     for translation in [None, Some(""), Some("V1")] {
         let f = Fixture::new(translation).await;
-        if let Some(text) = translation {
+        if let Some(text) = translation.filter(|text| !text.is_empty()) {
             f.state
                 .db
                 .save_translation("row", text, "original-provider")

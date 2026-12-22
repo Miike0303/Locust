@@ -106,13 +106,7 @@ async fn omitted_guard_and_status_only_requests_keep_legacy_behavior() {
 
 #[tokio::test]
 async fn expected_null_is_a_guard_and_is_distinct_from_empty_string() {
-    let f = Fixture::new(None).await;
-    assert_eq!(
-        f.patch(json!({"translation":"", "expected_translation":null}))
-            .await
-            .status(),
-        200
-    );
+    let f = Fixture::new(Some("")).await;
     assert_eq!(
         f.patch(json!({"translation":"stale empty", "expected_translation":null}))
             .await
