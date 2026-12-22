@@ -26,7 +26,9 @@ impl Default for RetryConfig {
             initial_delay_ms: 1000,
             max_delay_ms: 30000,
             backoff_multiplier: 2.0,
-            overall_deadline: Some(Duration::from_secs(60)),
+            // Reasoning models, and local models on a slow machine, can
+            // legitimately need minutes for one batch.
+            overall_deadline: Some(Duration::from_secs(180)),
             cancel: None,
         }
     }
@@ -680,6 +682,20 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_model_gets_three_minutes_to_answer() {
+        let answer_after = |seconds| async move {
+            with_retry(&RetryConfig::default(), || async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                Ok("Hola")
+            })
+            .await
+        };
+        assert_eq!(answer_after(170).await.unwrap(), "Hola");
+        let error = answer_after(190).await.unwrap_err().to_string();
+        assert!(error.contains("deadline exceeded"), "{error}");
     }
 
     #[tokio::test(start_paused = true)]
