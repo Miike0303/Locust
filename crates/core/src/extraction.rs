@@ -456,6 +456,45 @@ fn discard_direct_noop_backup(
     Ok(())
 }
 
+/// Archive plugins keep the archive that they replace in a private folder beside
+/// the new one. A translated copy does not need it: the selected game still has
+/// that archive. Removes only files and folders that this injection created.
+fn discard_previous_archives(
+    report: &mut InjectionReport,
+    staging: crate::patch::stream::TrackedStaging,
+) {
+    let parents: std::collections::HashSet<PathBuf> = report
+        .files_written
+        .iter()
+        .filter_map(|file| file.parent()?.canonicalize().ok())
+        .collect();
+    let children = |folder: &Path| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).collect()
+    };
+    let mut private = Vec::new();
+    for folder in parents.iter().flat_map(|parent| children(parent)) {
+        if staging.owns_directory(&folder) {
+            let mut files = children(&folder);
+            files.retain(|file| staging.owns_file(file));
+            private.push((folder, files));
+        }
+    }
+    // Its open handles would keep the folders in use on Windows.
+    drop(staging);
+    for (folder, files) in private {
+        for file in files {
+            if std::fs::remove_file(&file).is_ok() {
+                let removed = file.display().to_string();
+                report
+                    .warnings
+                    .retain(|warning| !warning.contains(&removed));
+            }
+        }
+        let _ = std::fs::remove_dir(folder); // only when it is empty
+    }
+}
+
 struct DirectPriorMerge {
     files: Vec<PathBuf>,
     provenance: Option<RecordedBackup>,
@@ -1087,8 +1126,12 @@ impl MultiLangInjector {
                     continue;
                 }
             };
-            match plugin.inject_under_lock(&dest, &entries, &dest_lock) {
+            let (injected, staging) = crate::patch::stream::track_prepared_staging(|| {
+                plugin.inject_under_lock(&dest, &entries, &dest_lock)
+            });
+            match injected {
                 Ok(mut report) => {
+                    discard_previous_archives(&mut report, staging);
                     report.classify_remaining_skips();
                     #[cfg(test)]
                     REPLACE_AFTER_DEST_LOCK.with(|hook| {

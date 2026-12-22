@@ -619,13 +619,11 @@ async fn selected_file_replace_and_first_direct_keep_siblings(minor: u32) {
         report.languages_failed
     );
     let dest = output.join("game.pck-es");
+    // No private folder with the previous archive either.
     assert_eq!(
         std::fs::read_dir(&dest)
             .unwrap()
-            .filter_map(|e| {
-                let e = e.unwrap();
-                e.file_type().unwrap().is_file().then_some(e.file_name())
-            })
+            .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>(),
         vec!["game.pck"]
     );
