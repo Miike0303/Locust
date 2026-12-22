@@ -1543,7 +1543,7 @@ export const es: Record<keyof typeof en, string> = {
   "update.checkFailed": "La comprobación de actualización falló",
   "update.desktopOnly": "Las actualizaciones solo están disponibles en la aplicación de escritorio",
   "update.waiting": "Actualización en espera",
-  "update.jobRunning": "Hay una traducción o un parche en curso. Termínelo o cancélelo y luego instale la actualización.",
+  "update.jobRunning": "Locust está traduciendo, inyectando, restaurando o aplicando un parche. Espere a que termine, o cancélelo si es posible, y luego instale la actualización.",
   "update.checkNow": "Buscar actualizaciones",
   "update.checkNowVersion": "Buscar actualizaciones (versión actual v{version})",
 

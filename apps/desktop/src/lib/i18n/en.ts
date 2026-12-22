@@ -1570,7 +1570,7 @@ export const en = {
   "update.checkFailed": "Update check failed",
   "update.desktopOnly": "Updates only available in desktop app",
   "update.waiting": "Update on hold",
-  "update.jobRunning": "A translation or patch job is running. Finish or cancel it, then install the update.",
+  "update.jobRunning": "Locust is translating, injecting, restoring or patching. Wait until it finishes, or cancel it if you can, then install the update.",
   "update.checkNow": "Check for updates",
   "update.checkNowVersion": "Check for updates (current version v{version})",
 

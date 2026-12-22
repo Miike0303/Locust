@@ -12,7 +12,7 @@ use super::jobs::{cancel_job, upgrade_job_ws};
 use crate::{
     active_patch_job_for_game, err, patch_game_key,
     publish_sequenced_job_event as publish_job_event, try_project_operation, ApiError, AppState,
-    JobKind, JobState, PATCH_APPLY_IN_FLIGHT_MESSAGE,
+    JobKind, JobState, ProjectExclusiveGuard, PATCH_APPLY_IN_FLIGHT_MESSAGE,
 };
 
 fn apply_report_json(report: locust_core::patch::ApplyReport) -> serde_json::Value {
@@ -856,11 +856,15 @@ async fn run_patch_apply_job(
 }
 
 pub(crate) async fn patch_rollback(
+    State(state): State<Arc<AppState>>,
     Json(req): Json<PatchPathsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let game = PathBuf::from(&req.game_path);
     let force = req.force;
+    // The updater waits for it. Work on the open project does not.
+    let guard = (!req.dry_run).then(|| ProjectExclusiveGuard::enter(&state.rollbacks));
     let report = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let opts = locust_core::patch::RollbackOptions {
             delete_modified_added: force,
         };
