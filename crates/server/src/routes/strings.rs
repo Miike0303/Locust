@@ -627,6 +627,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clearing_a_translation_makes_the_row_pending() {
+        let (url, _h, state) = setup_with_state().await;
+        mark_project_open(&state).await;
+        let mut entry = StringEntry::new("test1", "Hello", PathBuf::from("f.json"));
+        entry.translation = Some("Hola".into());
+        entry.status = StringStatus::Translated;
+        state.db.save_entries(&[entry]).unwrap();
+        let resp = client()
+            .patch(format!("{}/api/strings/test1", url))
+            .json(&serde_json::json!({"translation": "", "expected_translation": "Hola"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["translation"], serde_json::Value::Null);
+        assert_eq!(body["status"], "pending");
+    }
+
+    #[tokio::test]
     async fn test_patch_string_updates_status() {
         let (url, _h, state) = setup_with_state().await;
         mark_project_open(&state).await;

@@ -459,7 +459,8 @@ impl Database {
 
     /// Save an editor translation and optional final status in one transaction.
     /// The comparison guard, timestamps, provider, and history trigger share the
-    /// same write. With no explicit status, retain translation-only semantics.
+    /// same write. With no explicit status, a text makes the row translated and
+    /// an emptied one makes it pending, with no translation.
     pub async fn save_translation_and_status_if_unchanged(
         &self,
         entry_id: &str,
@@ -470,12 +471,18 @@ impl Database {
     ) -> Result<TranslationSaveOutcome> {
         let conn = self.conn.clone();
         let entry_id = entry_id.to_string();
-        let translation = translation.to_string();
-        let provider = provider.to_string();
-        let status = status.map(|status| status.to_string());
+        let cleared = status.is_none() && translation.is_empty();
+        let translation = (!cleared).then(|| translation.to_string());
+        let provider = (!cleared).then(|| provider.to_string());
+        let status = if cleared {
+            Some(StringStatus::Pending)
+        } else {
+            status
+        }
+        .map(|status| status.to_string());
         tokio::task::spawn_blocking(move || {
             let conn = lock_connection(&conn);
-            let now = Utc::now().to_rfc3339();
+            let now = (!cleared).then(|| Utc::now().to_rfc3339());
             let tx = conn.unchecked_transaction()?;
             let n = tx.execute(
                 "UPDATE strings SET translation = ?1, status = COALESCE(?8, 'translated'),
@@ -490,7 +497,7 @@ impl Database {
                     provider,
                     now,
                     entry_id,
-                    !translation.trim().is_empty(),
+                    translation.as_deref().is_none_or(|t| !t.trim().is_empty()),
                     expected_translation.is_some(),
                     expected_translation.flatten(),
                     status
@@ -538,7 +545,8 @@ impl Database {
 
     /// Compare and write each item in one transaction. Conflicts are left
     /// untouched and included in `skipped`; unknown ids are only skipped.
-    /// Absent expectations retain unconditional legacy behavior.
+    /// Absent expectations retain unconditional legacy behavior. An emptied
+    /// translation makes the row pending, as a single edit does.
     pub async fn save_translations_batch_if_unchanged(
         &self,
         updates: Vec<TranslationBatchItem>,
@@ -559,7 +567,7 @@ impl Database {
             };
             {
                 let mut stmt = tx.prepare_cached(
-                    "UPDATE strings SET translation = ?1, status = 'translated', provider_used = ?2, translated_at = ?3, metadata = CASE WHEN ?5 THEN json_remove(metadata, '$.locust_stale_translation') ELSE metadata END WHERE id = ?4 AND (?6 = 0 OR translation IS ?7)",
+                    "UPDATE strings SET translation = ?1, status = CASE WHEN ?1 IS NULL THEN 'pending' ELSE 'translated' END, provider_used = ?2, translated_at = ?3, metadata = CASE WHEN ?5 THEN json_remove(metadata, '$.locust_stale_translation') ELSE metadata END WHERE id = ?4 AND (?6 = 0 OR translation IS ?7)",
                 )?;
                 let mut exists = tx.prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM strings WHERE id = ?1)",
@@ -567,7 +575,16 @@ impl Database {
                 for update in &updates {
                     let guarded = update.expected_translation.is_some();
                     let expected = update.expected_translation.as_ref().and_then(|v| v.as_deref());
-                    let n = stmt.execute(params![update.translation, provider, now, update.id, !update.translation.trim().is_empty(), guarded, expected])?;
+                    let cleared = update.translation.is_empty();
+                    let n = stmt.execute(params![
+                        (!cleared).then_some(&update.translation),
+                        (!cleared).then_some(&provider),
+                        (!cleared).then_some(&now),
+                        update.id,
+                        cleared || !update.translation.trim().is_empty(),
+                        guarded,
+                        expected
+                    ])?;
                     if n > 0 {
                         report.applied += 1;
                     } else if guarded && exists.query_row([&update.id], |row| row.get::<_, bool>(0))? {

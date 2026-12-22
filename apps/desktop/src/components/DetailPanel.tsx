@@ -94,6 +94,8 @@ export default function DetailPanel({
 	// Draft-only renders can precede the parent's updated query props.
 	const latestEntry = useRef({ rendered: entry, saved: entry });
 	if (latestEntry.current.rendered !== entry) latestEntry.current = { rendered: entry, saved: entry };
+	// Saving an empty text leaves no translation; approving it here keeps the blank.
+	const clearedEntryId = useRef<string | null>(null);
 	const isCurrentProject = () => {
 		const project = useProjectStore.getState().project;
 		return !!project && draftProjectKey(project) === projectKey;
@@ -112,6 +114,7 @@ export default function DetailPanel({
 			if (!isCurrentProject()) throw new Error(t("detail.projectChanged"));
 			const saved = await patchString(id, { translation: text, ...(expectedTranslation === undefined ? {} : { expected_translation: expectedTranslation }) });
 			if (currentEntryId.current === id) latestEntry.current.saved = saved;
+			clearedEntryId.current = text === "" ? id : null;
 			if (isCurrentProject()) onRefetch(saved, entry);
 		}, overwrite, force);
 	};
@@ -144,7 +147,8 @@ export default function DetailPanel({
 			}
 			await saveDraft(draftKey, previous.translation ?? "", async () => {
 				if (!isCurrentProject()) throw new Error(t("detail.projectChanged"));
-				const saved = await patchString(id, { status, expected_translation: previous.translation });
+				const blank = clearedEntryId.current === id && previous.translation == null && (status === "reviewed" || status === "approved");
+				const saved = await patchString(id, { ...(blank ? { translation: "" } : {}), status, expected_translation: previous.translation });
 				if (currentEntryId.current === id) latestEntry.current.saved = saved;
 				if (isCurrentProject()) onRefetch(saved, previous);
 			}, false, true);

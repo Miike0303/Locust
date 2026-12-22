@@ -20,7 +20,11 @@ const h = {
   async patchString(_id: string, data: any) {
     h.calls.push(data);
     if ("expected_translation" in data && data.expected_translation !== h.server) throw new ApiError(`409: ${conflict}`);
-    if ("translation" in data) { h.server = data.translation; h.status = "translated"; }
+    if ("translation" in data) {
+      const cleared = data.translation === "" && !("status" in data);
+      h.server = cleared ? null : data.translation;
+      h.status = cleared ? "pending" : "translated";
+    }
     if ("status" in data) h.status = data.status;
     const saved = { ...entry, translation: h.server, status: h.status };
     if ("translation" in data) h.afterTranslationSave?.();
@@ -221,8 +225,22 @@ test("history can restore an empty translation over a null current translation",
   const history = nodes(render("detail", { ...entry, translation: null })).find(n => typeof n.type === "function" && n.type.name === "StringHistory");
   await history.props.onRestore("");
   assert.deepEqual(h.calls, [{ translation: "", expected_translation: null }]);
-  assert.equal(h.server, "");
+  assert.equal(h.server, null);
 });
+
+for (const status of ["approved", "pending"]) {
+  test(`detail: a text cleared here and then marked ${status}`, async () => {
+    reset();
+    const button = (row = entry) => nodes(render("detail", row)).find(n => n.type === "button" && n.props.children?.props?.status === status);
+    nodes(render("detail")).find(n => n.type === "textarea").props.onChange({ target: { value: "" } });
+    await nodes(render("detail")).find(n => n.type === "textarea").props.onBlur();
+    assert.deepEqual([h.server, h.status], [null, "pending"]);
+    await button({ ...entry, translation: null, status: "pending" }).props.onClick();
+    // Someone who approves the empty box wants a blank in the game.
+    assert.deepEqual([h.server, h.status], [status === "approved" ? "" : null, status]);
+    assert.equal(drafts.useDraftStore.getState().drafts[key], undefined);
+  });
+}
 
 for (const baseline of ["V0", null, ""] as const) {
   test(`detail status-only update sends the saved nullable baseline (${JSON.stringify(baseline)})`, async () => {

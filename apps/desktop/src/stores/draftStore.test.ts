@@ -70,6 +70,17 @@ test("failed Load latest keeps text and recovery actions; success accepts null",
   assert.equal(get("load").conflict, false);
 });
 
+test("a cleared translation leaves no draft to hide the next one, unless saving it fails", async () => {
+  drafts.editDraft("cleared", "", "V0");
+  assert.equal(await drafts.saveDraft("cleared", "V0", async () => { throw new Error("offline"); }), false);
+  assert.equal(get("cleared").text, "");
+  assert.equal(get("cleared").error, "offline");
+  assert.equal(await drafts.saveDraft("cleared", "V0", async () => {}), true);
+  assert.equal(get("cleared"), undefined);
+  drafts.refreshDurableDrafts();
+  assert.equal(get("cleared"), undefined);
+});
+
 test("typing during a pending save keeps text and advances the baseline only on success", async () => {
   drafts.editDraft("pending", "V1", "V0");
   let release!: () => void;

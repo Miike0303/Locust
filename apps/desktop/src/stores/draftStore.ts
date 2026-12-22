@@ -146,7 +146,7 @@ export function saveDraft(
     useDraftStore.setState(({ drafts }) => ({ drafts: {
       ...drafts, [key]: { ...drafts[key], baseline: submitted, conflict: false, error: null },
     } }));
-  });
+  }, submitted === "");
 }
 
 /** Explicitly replace a conflicted draft, using the same pending/error lifecycle. */
@@ -166,7 +166,7 @@ export function loadLatestDraft(key: string, read: () => Promise<string | null>)
   });
 }
 
-function runDraftOperation(key: string, action: () => Promise<void>): Promise<boolean> {
+function runDraftOperation(key: string, action: () => Promise<void>, clearing = false): Promise<boolean> {
   useDraftStore.setState(({ drafts }) => ({ drafts: {
     ...drafts, [key]: { ...drafts[key], error: null, saving: true },
   } }));
@@ -185,6 +185,9 @@ function runDraftOperation(key: string, action: () => Promise<void>): Promise<bo
       ...drafts, [key]: { ...drafts[key], saving: false },
     } }));
     persistDraft(key);
+    // A cleared row is pending and may leave the list, so no render would drop
+    // its empty draft, which would then hide the next translation.
+    if (clearing && !useDraftStore.getState().drafts[key].error) acknowledgeDraft(key, "");
   });
   pending.set(key, operation);
   return operation;
