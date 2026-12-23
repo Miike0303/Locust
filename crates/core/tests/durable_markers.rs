@@ -78,6 +78,52 @@ fn a_marker_held_for_a_moment_is_still_published() {
     assert_eq!(value["generation"], "new");
 }
 
+/// What a scanner does: it opens the file and lets go of it a moment later.
+#[cfg(windows)]
+fn hold_for_a_moment(path: &std::path::Path, share: u32) -> thread::JoinHandle<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share)
+        .open(path)
+        .unwrap();
+    thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn a_journal_held_for_a_moment_is_still_deleted() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PatchStore::new(root.path());
+    let marker = store.journal_path();
+    store
+        .write_durable_json(&marker, &serde_json::json!({}))
+        .unwrap();
+    let release = hold_for_a_moment(&marker, 1 | 2); // no FILE_SHARE_DELETE
+    let deleted = store.delete_journal();
+    release.join().unwrap();
+    deleted.unwrap();
+    assert!(!marker.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_game_file_that_nobody_else_may_open_for_a_moment_is_still_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let (new, old) = (root.path().join("new"), root.path().join("old"));
+    fs::write(&new, "new").unwrap();
+    fs::write(&old, "old").unwrap();
+    let release = hold_for_a_moment(&old, 0);
+    let replaced = PatchStore::replace_file(&new, &old);
+    release.join().unwrap();
+    replaced.unwrap();
+    assert_eq!(fs::read(&old).unwrap(), b"new");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
 #[cfg(windows)]
 #[test]
 fn denied_marker_replacement_preserves_the_committed_generation_and_foreign_files() {

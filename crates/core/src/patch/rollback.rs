@@ -249,7 +249,7 @@ fn rollback_under_lock_impl(
             j.state = JournalState::RollingBack;
             store.write_journal(&j)?;
 
-            delete_added(game_root, &delete_set)?;
+            delete_added(game_root, &delete_set, &journal.plan.added, &opts)?;
 
             let mut restored = 0usize;
             for entry in &bm.files {
@@ -314,7 +314,7 @@ fn rollback_under_lock_impl(
             // Journal rolling-back.
             // (receipt path has no journal usually; optional)
 
-            delete_added(game_root, &delete_set)?;
+            delete_added(game_root, &delete_set, &receipt.added, &opts)?;
 
             let mut restored = 0usize;
             for entry in &bm.files {
@@ -386,11 +386,34 @@ fn classify_added(
     Ok((delete, edited, unreadable))
 }
 
-fn delete_added(game_root: &Path, paths: &[String]) -> Result<()> {
+/// Without force, each file is hashed again right before every attempt: whoever
+/// held it, or the one before it, may have saved an edit, which is in no backup.
+fn delete_added(
+    game_root: &Path,
+    paths: &[String],
+    added: &[ReceiptAdded],
+    opts: &RollbackOptions,
+) -> Result<()> {
     for path in paths {
         let target = game_root.join(safe_stored_rel(path)?);
         if target.is_file() {
-            fs::remove_file(&target).map_err(|error| {
+            let unchanged = || {
+                if opts.delete_modified_added {
+                    return Ok(());
+                }
+                let hash = match sha256_path(&target) {
+                    Err(LocustError::IoError(error)) => return Err(error),
+                    hash => hash.map_err(|error| std::io::Error::other(error.to_string()))?,
+                };
+                let known = |file: &ReceiptAdded| file.path == *path && file.patched_sha256 == hash;
+                if added.iter().any(known) {
+                    return Ok(());
+                }
+                Err(std::io::Error::other("the file changed meanwhile"))
+            };
+            let deleted =
+                super::stream::when_free(|| unchanged().and_then(|()| fs::remove_file(&target)));
+            deleted.map_err(|error| {
                 LocustError::PatchError(format!(
                     "cannot delete {path}: {error}. Close what uses it and undo again to finish"
                 ))
@@ -482,7 +505,7 @@ fn restore_manifest_only(
             .game_root()
             .join(p.replace('/', std::path::MAIN_SEPARATOR_STR));
         if target.is_file() {
-            fs::remove_file(target)?;
+            super::stream::when_free(|| fs::remove_file(&target))?;
         }
     }
     let mut restored = 0usize;

@@ -48,6 +48,11 @@ pub(crate) fn rename_when_free_if(
     )
 }
 
+/// Open or delete a file with the same patience.
+pub(crate) fn when_free<T>(attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_while_busy(attempt, held_by_another, std::thread::sleep)
+}
+
 /// ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
 fn held_by_another(error: &std::io::Error) -> bool {
     cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))

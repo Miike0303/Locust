@@ -134,6 +134,33 @@ fn a_file_in_place_of_the_folder_of_an_added_file_does_not_stop_an_undo() {
     assert_undone(root);
 }
 
+/// The undo waits for a file that another program holds. What that program saved
+/// meanwhile is an edit like any other.
+#[cfg(windows)]
+#[test]
+fn an_edit_saved_while_the_undo_waits_is_kept() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = installed();
+    let root = dir.path();
+    let file = root.join("tl/0.txt");
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).share_mode(1 | 2); // no FILE_SHARE_DELETE
+    let mut editor = options.open(&file).unwrap();
+    let saving = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        editor.write_all(b"MY TEXT").unwrap();
+    });
+    let result = rollback(root, RollbackOptions::default());
+    saving.join().unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"MY TEXT");
+    match result {
+        Err(error) => assert!(error.to_string().contains("changed meanwhile"), "{error}"),
+        // A slow machine: the edit was there before the undo looked.
+        Ok(report) => assert_eq!(report.aborted_edited, ["tl/0.txt"]),
+    }
+    assert!(root.join(".locust/receipt.json").is_file());
+}
+
 #[cfg(windows)]
 #[test]
 fn an_added_file_that_cannot_be_read_counts_as_edited() {
