@@ -518,8 +518,7 @@ fn test_stale_line_number_counted_as_skipped_not_written() {
 
 /// A translation identical to its source is a no-op: the loose loop must count it
 /// as skipped and leave the file byte-for-byte alone, rather than counting it
-/// written and rewriting the file (which also deletes its .rpyc and forces a
-/// needless recompile). This matches the identity guards already present in the
+/// written and rewriting the file (which forces a needless recompile). This matches the identity guards already present in the
 /// rpyc-filter and RPA partitions, so all three agree.
 #[test]
 fn test_loose_identity_translation_is_skipped_and_file_untouched() {
