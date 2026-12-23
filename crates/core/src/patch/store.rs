@@ -382,6 +382,17 @@ impl PatchStore {
 
     fn validate_restore_entry(&self, entry: &BackupFileEntry) -> Result<PathBuf> {
         let rel = safe_stored_rel(&entry.path)?;
+        for folder in rel.ancestors().skip(1) {
+            let folder = self.game_root.join(folder);
+            if fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_file()) {
+                return Err(LocustError::PatchError(format!(
+                    "{} cannot be restored: {} is a file now, not a folder. Move it away and try \
+                     again",
+                    entry.path,
+                    folder.display()
+                )));
+            }
+        }
         super::zipsec::ensure_no_links(&self.game_root, &rel)?;
         super::zipsec::ensure_no_links(
             &self.game_root,
