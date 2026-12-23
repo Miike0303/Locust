@@ -497,6 +497,8 @@ fn discard_previous_archives(
 
 struct DirectPriorMerge {
     files: Vec<PathBuf>,
+    /// The recording names a later state of some files, which was undone.
+    outdated: bool,
     provenance: Option<RecordedBackup>,
 }
 
@@ -573,12 +575,24 @@ fn prepare_direct_backup(
     let prior = db
         .get_injection(languages.first().map(String::as_str))?
         .filter(|record| crate::database::paths_identical(&record.root, recording_root));
-    let merge = match &prior {
+    let (prior, outdated) = match prior {
+        Some(record) => {
+            refuse_incompatible_direct_scope(selection, &record)?;
+            let (record, outdated) =
+                crate::injection_transaction::with_reinstated_direct_files(recording_root, record)?;
+            (Some(record), outdated)
+        }
+        None => (None, false),
+    };
+    let mut merge = match &prior {
         Some(record) => {
             prepare_same_root_direct_merge(backup_manager, selection, recording_root, record)?
         }
         None => None,
     };
+    if let Some(merge) = &mut merge {
+        merge.outdated = outdated;
+    }
     crate::injection_transaction::refuse_unrecorded_direct_outputs(selection, prior.as_ref())?;
     // Other projects and no-op recordings can still require older originals.
     // Automatic global pruning cannot establish that they are unreferenced.
@@ -622,6 +636,7 @@ fn prepare_same_root_direct_merge(
     }
     Ok(Some(DirectPriorMerge {
         files,
+        outdated: false,
         provenance: prior.pristine_backup.clone(),
     }))
 }
@@ -730,7 +745,9 @@ fn record_direct_injection(
         storage_root: Some(std::path::absolute(backup_manager.root())?),
     };
     let (files, provenance): (Vec<PathBuf>, Option<&RecordedBackup>) =
-        if report.files_written.is_empty() {
+        if report.files_written.is_empty()
+            && !run.prior.as_ref().is_some_and(|prior| prior.outdated)
+        {
             (Vec::new(), None)
         } else if let Some(prior) = &run.prior {
             (
@@ -4587,6 +4604,7 @@ mod tests {
             },
             prior: Some(DirectPriorMerge {
                 files: vec![],
+                outdated: false,
                 provenance: None,
             }),
             report_backup: None,
