@@ -29,6 +29,14 @@ impl Drop for CloseDbOnDrop {
     }
 }
 
+/// True when other tasks of the runtime ran while `work` did. `#[tokio::test]`
+/// has one thread, so work that holds it lets nothing else run.
+pub(crate) async fn leaves_the_runtime_free<T>(work: impl std::future::Future<Output = T>) -> bool {
+    let other = tokio::spawn(async {});
+    work.await;
+    other.is_finished()
+}
+
 pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::new()
 }

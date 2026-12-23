@@ -630,10 +630,15 @@ pub(crate) async fn patch_recordings(
 pub(crate) async fn patch_verify(
     Json(req): Json<PatchPathsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (zip, _guard) =
+    let (zip, download) =
         resolve_patch_zip(req.zip_path, req.zip_url, req.allow_insecure_http).await?;
-    let report =
-        locust_core::patch::verify(&PathBuf::from(&req.game_path), &zip).map_err(map_patch_err)?;
+    let report = crate::run_blocking(move || {
+        let _download = download;
+        locust_core::patch::verify(&PathBuf::from(&req.game_path), &zip)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(map_patch_err)?;
     Ok(Json(serde_json::json!({
         "outcome": format!("{:?}", report.outcome),
         "tier": report.tier.map(|t| format!("{:?}", t)),
@@ -1018,6 +1023,18 @@ mod tests {
                 serde_json::from_value(serde_json::json!({ "game_path": path })).unwrap();
             assert_eq!(std::path::Path::new(&request.game_path), expected, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn checking_a_patch_leaves_the_runtime_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("patch.zip");
+        std::fs::write(&zip, b"not a patch").unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "game_path": dir.path(), "zip_path": zip,
+        }))
+        .unwrap();
+        assert!(leaves_the_runtime_free(super::patch_verify(axum::Json(request))).await);
     }
 
     #[tokio::test]
