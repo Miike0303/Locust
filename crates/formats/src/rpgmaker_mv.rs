@@ -68,6 +68,23 @@ fn parse_d_text_command(command: &str) -> Option<(&str, Option<&str>)> {
     Some((body, size))
 }
 
+/// The text of a D_TEXT whose `original` has no literal size, so that the plugin
+/// does not read a last word like `2` or `\V[1]` as one: it splits words only at
+/// ordinary spaces. A last word that the original has too may be a size, such as
+/// a variable, and stays apart.
+fn without_new_d_text_size(original: &str, text: &str) -> String {
+    let text = text.trim_end_matches(' ');
+    match text.rsplit_once(' ') {
+        Some((start, last))
+            if last.contains(|c: char| c.is_ascii_digit())
+                && original.rsplit_once(' ').map(|(_, word)| word.trim()) != Some(last.trim()) =>
+        {
+            format!("{start}\u{a0}{last}")
+        }
+        _ => text.to_string(),
+    }
+}
+
 /// Literal text in an allow-listed display slot, excluding asset/lookup values.
 fn has_plugin_display_text(text: &str) -> bool {
     let literal = literal_display_text(text);
@@ -1148,12 +1165,12 @@ impl RpgMakerMvPlugin {
             .as_str()
             .is_some_and(|s| s.split_whitespace().next() == Some("D_TEXT"))
         {
-            let Some((_, size)) = first.as_str().and_then(parse_d_text_command) else {
+            let Some((body, size)) = first.as_str().and_then(parse_d_text_command) else {
                 return;
             };
             match size {
                 Some(size) => format!("D_TEXT {translation} {size}"),
-                None => format!("D_TEXT {translation}"),
+                None => format!("D_TEXT {}", without_new_d_text_size(body, translation)),
             }
         } else if let Some((dispatcher, prefix, _)) =
             first.as_str().and_then(parse_mv_display_command)
@@ -3576,6 +3593,50 @@ mod tests {
                 "D_TEXT Hola",
                 &["plugin_cmd", "d_text"],
             );
+        }
+    }
+
+    /// DTextPicture takes a last word that is a number, or a variable that holds
+    /// one, as the font size. Only an ordinary space separates words.
+    #[test]
+    fn test_mv_d_text_without_size_keeps_a_final_number_in_the_text() {
+        for (translation, text) in [
+            ("Capítulo 2", "Capítulo\u{a0}2"),
+            ("Quedan \\V[1]", "Quedan\u{a0}\\V[1]"),
+            ("Sala 2 ", "Sala\u{a0}2"),
+            ("2", "2"),
+            ("Sala 2 norte", "Sala 2 norte"),
+        ] {
+            let (mut json, id) = mv_plugin_fixture("Map001.json", "D_TEXT Chapter two");
+            RpgMakerMvPlugin::apply_translation(&mut json, "Map001.json", &id, translation);
+            let command = &mv_plugin_command_mut("Map001.json", &mut json)["parameters"][0];
+            assert_eq!(*command, serde_json::json!(format!("D_TEXT {text}")));
+            let (body, size) = parse_d_text_command(command.as_str().unwrap()).unwrap();
+            assert_eq!((body, size), (text, None));
+        }
+    }
+
+    /// A size can also be a variable, or follow a wide space (`Number` ignores
+    /// it). The row holds both as text, and the translation repeats them.
+    #[test]
+    fn test_mv_d_text_size_that_the_row_holds_stays_a_size() {
+        for size in ["\\V[2]", "\u{3000}32"] {
+            let command = format!("D_TEXT テスト {size}");
+            assert_eq!(parse_d_text_command(&command).unwrap().1, None);
+            for (translation, expected) in [
+                (format!("Prueba {size}"), format!("D_TEXT Prueba {size}")),
+                (format!("Sala 2 {size}"), format!("D_TEXT Sala 2 {size}")),
+                (
+                    format!("Prueba {}", size.trim()),
+                    format!("D_TEXT Prueba {}", size.trim()),
+                ),
+                ("Sala 2".into(), "D_TEXT Sala\u{a0}2".to_string()),
+            ] {
+                let (mut json, id) = mv_plugin_fixture("Map001.json", &command);
+                RpgMakerMvPlugin::apply_translation(&mut json, "Map001.json", &id, &translation);
+                let command = &mv_plugin_command_mut("Map001.json", &mut json)["parameters"][0];
+                assert_eq!(*command, serde_json::json!(expected));
+            }
         }
     }
 

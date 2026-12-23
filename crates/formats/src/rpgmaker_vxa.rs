@@ -963,6 +963,17 @@ const SKILL_FIELDS: &[(&str, &str)] = &[
     ("@message2", "dialogue"),
 ];
 
+const STATE_FIELDS: &[(&str, &str)] = &[
+    ("@name", "actor_name"),
+    ("@description", "description"),
+    ("@note", "note"),
+    ("@nickname", "actor_name"),
+    ("@message1", "dialogue"),
+    ("@message2", "dialogue"),
+    ("@message3", "dialogue"),
+    ("@message4", "dialogue"),
+];
+
 const ITEM_FIELDS: &[(&str, &str)] = &[
     ("@name", "actor_name"),
     ("@description", "description"),
@@ -1028,7 +1039,8 @@ impl RpgMakerVxaPlugin {
     fn fields_for_file(stem: &str) -> &'static [(&'static str, &'static str)] {
         let lower = stem.to_lowercase();
         match lower.as_str() {
-            "actors" | "classes" | "enemies" | "states" => ACTOR_FIELDS,
+            "actors" | "classes" | "enemies" => ACTOR_FIELDS,
+            "states" => STATE_FIELDS,
             "skills" => SKILL_FIELDS,
             "items" | "weapons" | "armors" => ITEM_FIELDS,
             _ => &[],
@@ -1167,7 +1179,6 @@ impl RpgMakerVxaPlugin {
 
     fn extract_map_file(filename: &str, root: &MarshalValue, file_path: &Path) -> Vec<StringEntry> {
         let mut entries = Vec::new();
-        let message_101_role = Message101Role::for_file(filename);
         let events = match root.get_ivar("@events") {
             Some(v) => v,
             None => return entries,
@@ -1192,81 +1203,14 @@ impl RpgMakerVxaPlugin {
                     Some(MarshalValue::Array(a)) => a,
                     _ => continue,
                 };
-                let mut skip_until = 0usize;
-                for (cmd_idx, cmd) in list.iter().enumerate() {
-                    if cmd_idx < skip_until {
-                        continue;
-                    }
-                    let code = match cmd.get_ivar("@code") {
-                        Some(MarshalValue::Int(c)) => *c,
-                        _ => continue,
-                    };
-                    let params = match cmd.get_ivar("@parameters") {
-                        Some(MarshalValue::Array(a)) => a,
-                        _ => continue,
-                    };
-                    match code {
-                        // Message text. XP carries the FIRST line inside the
-                        // Show Text command (101); VX/VX Ace keep 101 as a
-                        // face/position header and put all lines in 401s.
-                        // Either way the whole box merges into one #msg entry.
-                        101 | 401 if message_101_role.carries_text(code) => {
-                            let mut lines: Vec<String> = Vec::new();
-                            match params.first().and_then(MarshalValue::as_str) {
-                                Some(text) if code == 401 || !text.trim().is_empty() => {
-                                    lines.push(text.to_string());
-                                }
-                                // XP Show Text with an empty first line: the
-                                // following 401 run anchors its own block.
-                                _ => continue,
-                            }
-                            let mut end = cmd_idx + 1;
-                            while let Some(next) = list.get(end) {
-                                if cmd_code(next) != Some(401) {
-                                    break;
-                                }
-                                lines.push(cmd_first_str(next).unwrap_or_default());
-                                end += 1;
-                            }
-                            skip_until = end;
-
-                            let text = lines.join("\n");
-                            if !text.trim().is_empty() {
-                                let id = format!(
-                                    "{}#0#event_{}#page_{}#cmd_{}#msg",
-                                    filename, ev_id, page_idx, cmd_idx
-                                );
-                                let mut entry =
-                                    StringEntry::new(id, &text, file_path.to_path_buf())
-                                        .with_format_id("rpgmaker-vxa");
-                                entry.tags = vec!["dialogue".to_string()];
-                                entries.push(entry);
-                            }
-                        }
-                        102 => {
-                            if let Some(MarshalValue::Array(choices)) =
-                                params.first().map(MarshalValue::value)
-                            {
-                                for (ci, choice) in choices.iter().enumerate() {
-                                    if let Some(text) = choice.as_str() {
-                                        if !text.trim().is_empty() {
-                                            let id = format!(
-                                                "{}#0#event_{}#page_{}#cmd_{}#choice_{}",
-                                                filename, ev_id, page_idx, cmd_idx, ci
-                                            );
-                                            let mut entry =
-                                                StringEntry::new(id, text, file_path.to_path_buf())
-                                                    .with_format_id("rpgmaker-vxa");
-                                            entry.tags = vec!["menu".to_string()];
-                                            entries.push(entry);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                let prefix = format!("{filename}#0#event_{ev_id}#page_{page_idx}");
+                Self::extract_command_list(
+                    list,
+                    &prefix,
+                    Message101Role::for_file(filename),
+                    file_path,
+                    &mut entries,
+                );
             }
         }
         entries
@@ -1278,7 +1222,6 @@ impl RpgMakerVxaPlugin {
         file_path: &Path,
     ) -> Vec<StringEntry> {
         let mut entries = Vec::new();
-        let message_101_role = Message101Role::for_file(filename);
         let arr = match root.as_array() {
             Some(a) => a,
             None => return entries,
@@ -1291,25 +1234,51 @@ impl RpgMakerVxaPlugin {
                 Some(MarshalValue::Array(a)) => a,
                 _ => continue,
             };
-            let mut skip_until = 0usize;
-            for (cmd_idx, cmd) in list.iter().enumerate() {
-                if cmd_idx < skip_until {
-                    continue;
-                }
-                let code = match cmd.get_ivar("@code") {
-                    Some(MarshalValue::Int(c)) => *c,
-                    _ => continue,
-                };
-                let params = match cmd.get_ivar("@parameters") {
-                    Some(MarshalValue::Array(a)) => a,
-                    _ => continue,
-                };
-                if message_101_role.carries_text(code) {
+            Self::extract_command_list(
+                list,
+                &format!("{filename}#{ev_idx}"),
+                Message101Role::for_file(filename),
+                file_path,
+                &mut entries,
+            );
+        }
+        entries
+    }
+
+    /// Messages and choices of one event command list. Their ids start with `prefix`.
+    fn extract_command_list(
+        list: &[MarshalValue],
+        prefix: &str,
+        message_101_role: Message101Role,
+        file_path: &Path,
+        entries: &mut Vec<StringEntry>,
+    ) {
+        let mut skip_until = 0usize;
+        for (cmd_idx, cmd) in list.iter().enumerate() {
+            if cmd_idx < skip_until {
+                continue;
+            }
+            let code = match cmd.get_ivar("@code") {
+                Some(MarshalValue::Int(c)) => *c,
+                _ => continue,
+            };
+            let params = match cmd.get_ivar("@parameters") {
+                Some(MarshalValue::Array(a)) => a,
+                _ => continue,
+            };
+            match code {
+                // Message text. XP carries the FIRST line inside the
+                // Show Text command (101); VX/VX Ace keep 101 as a
+                // face/position header and put all lines in 401s.
+                // Either way the whole box merges into one #msg entry.
+                101 | 401 if message_101_role.carries_text(code) => {
                     let mut lines: Vec<String> = Vec::new();
                     match params.first().and_then(MarshalValue::as_str) {
                         Some(text) if code == 401 || !text.trim().is_empty() => {
                             lines.push(text.to_string());
                         }
+                        // XP Show Text with an empty first line: the
+                        // following 401 run anchors its own block.
                         _ => continue,
                     }
                     let mut end = cmd_idx + 1;
@@ -1324,16 +1293,34 @@ impl RpgMakerVxaPlugin {
 
                     let text = lines.join("\n");
                     if !text.trim().is_empty() {
-                        let id = format!("{}#{}#cmd_{}#msg", filename, ev_idx, cmd_idx);
+                        let id = format!("{prefix}#cmd_{cmd_idx}#msg");
                         let mut entry = StringEntry::new(id, &text, file_path.to_path_buf())
                             .with_format_id("rpgmaker-vxa");
                         entry.tags = vec!["dialogue".to_string()];
                         entries.push(entry);
                     }
                 }
+                102 => {
+                    if let Some(MarshalValue::Array(choices)) =
+                        params.first().map(MarshalValue::value)
+                    {
+                        for (ci, choice) in choices.iter().enumerate() {
+                            if let Some(text) = choice.as_str() {
+                                if !text.trim().is_empty() {
+                                    let id = format!("{prefix}#cmd_{cmd_idx}#choice_{ci}");
+                                    let mut entry =
+                                        StringEntry::new(id, text, file_path.to_path_buf())
+                                            .with_format_id("rpgmaker-vxa");
+                                    entry.tags = vec!["menu".to_string()];
+                                    entries.push(entry);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        entries
     }
 
     fn apply_translations(root: &mut MarshalValue, filename: &str, entries: &[StringEntry]) {
@@ -2746,6 +2733,89 @@ mod tests {
                         assert!(reextracted.iter().any(|e| e.source == "Sí"));
                     }
                 }
+            }
+        }
+    }
+
+    /// Common events hold the shops, hubs and menus of many games.
+    #[test]
+    fn choices_are_translated_in_maps_and_common_events() {
+        for filename in [
+            "Map001.rxdata",
+            "Map001.rvdata2",
+            "CommonEvents.rxdata",
+            "CommonEvents.rvdata",
+            "CommonEvents.rvdata2",
+        ] {
+            let choices = ["Buy", "", "Leave"].map(|text| MarshalValue::Str(text.into()));
+            let dir = create_event_fixture(
+                filename,
+                vec![
+                    make_cmd(
+                        102,
+                        vec![MarshalValue::Array(choices.to_vec()), MarshalValue::Int(1)],
+                    ),
+                    make_cmd(
+                        402,
+                        vec![MarshalValue::Int(0), MarshalValue::Str("Buy".into())],
+                    ),
+                    make_cmd(0, vec![]),
+                ],
+            );
+            let plugin = RpgMakerVxaPlugin::new();
+            let mut rows = plugin.extract(dir.path()).unwrap();
+            let prefix = fixture_message_id(filename, 0).replace("#msg", "");
+            assert_eq!(
+                rows.iter()
+                    .map(|row| (row.id.clone(), row.source.as_str(), row.tags.clone()))
+                    .collect::<Vec<_>>(),
+                [
+                    (format!("{prefix}#choice_0"), "Buy", vec!["menu".into()]),
+                    (format!("{prefix}#choice_2"), "Leave", vec!["menu".into()]),
+                ]
+            );
+            rows[1].translation = Some("Salir".into());
+            let report = plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!(report.strings_written, 1);
+            let again = plugin.extract(dir.path()).unwrap();
+            assert_eq!(
+                again
+                    .iter()
+                    .map(|row| row.source.as_str())
+                    .collect::<Vec<_>>(),
+                ["Buy", "Salir"]
+            );
+        }
+    }
+
+    /// "{name} falls!", "{enemy} is defeated!": battle text of every fight.
+    #[test]
+    fn the_four_messages_of_a_state_are_translated() {
+        let fields = ["@name", "@message1", "@message2", "@message3", "@message4"];
+        let state = MarshalValue::Object {
+            class: "RPG::State".into(),
+            ivars: fields
+                .map(|field| (field.into(), MarshalValue::Str(format!("text of {field}"))))
+                .into(),
+        };
+        let root = MarshalValue::Array(vec![MarshalValue::Nil, state]);
+        for filename in ["States.rvdata", "States.rvdata2"] {
+            let dir = tempdir();
+            fs::create_dir(dir.path().join("Data")).unwrap();
+            let path = dir.path().join("Data").join(filename);
+            fs::write(&path, root.try_serialize().unwrap()).unwrap();
+            let plugin = RpgMakerVxaPlugin::new();
+            let mut rows = plugin.extract(dir.path()).unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+                fields.map(|field| format!("{filename}#1#{field}"))
+            );
+            for row in &mut rows {
+                row.translation = Some(format!("ES {}", row.source));
+            }
+            assert_eq!(plugin.inject(dir.path(), &rows).unwrap().strings_written, 5);
+            for (row, field) in plugin.extract(dir.path()).unwrap().iter().zip(fields) {
+                assert_eq!(row.source, format!("ES text of {field}"));
             }
         }
     }

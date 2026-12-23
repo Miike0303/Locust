@@ -200,7 +200,7 @@ fn repeated_direct(ext: &str) {
     let mut f = Fixture::new(ext);
     assert_eq!(
         f.rows.len(),
-        46,
+        48,
         "all supported database fields and event messages"
     );
     f.translate(1);
