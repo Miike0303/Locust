@@ -46,6 +46,32 @@ fn options(batch_size: usize) -> TranslationOptions {
 }
 
 #[tokio::test]
+async fn auto_detect_uses_the_terms_of_every_source_language() {
+    let (db, glossary) = super::super::tests::setup();
+    glossary.add("Options", "Opcns", "ja-es", None).unwrap();
+    let entries = entries(2);
+    db.save_entries(&entries).unwrap();
+    let (tx, _rx) = mpsc::channel(30);
+    TranslationManager::new(Arc::new(NoProvider), db.clone(), glossary)
+        .translate_entries(
+            entries,
+            TranslationOptions {
+                source_lang: "auto".into(),
+                ..options(3)
+            },
+            tx,
+            "auto-glossary".into(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    for id in ["row-0", "row-1"] {
+        let row = db.get_entry(id).unwrap().unwrap();
+        assert_eq!(row.translation.as_deref(), Some("Opcns"));
+    }
+}
+
+#[tokio::test]
 async fn exact_hits_commit_once_per_batch_and_publish_in_order() {
     let (db, glossary) = super::super::tests::setup();
     glossary.add("Options", "Opcns", "en-es", None).unwrap();
