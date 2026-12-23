@@ -1,0 +1,193 @@
+//! An undo that was cut short leaves nothing that stops the next one.
+
+use locust_core::database::sha256_hex;
+use locust_core::patch::{
+    apply, rollback, ApplyOptions, PatchFileEntry, PatchManifest, PatchStatus, PatchStore,
+    RollbackOptions,
+};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+fn game() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("story.txt"), b"orig").unwrap();
+    dir
+}
+
+/// Replaces `story.txt` and adds two files, in the new folders `tl/es` and `tl`.
+fn patch(root: &Path) -> PathBuf {
+    let entry = |path: &str, bytes: &[u8], original: Option<&[u8]>| PatchFileEntry {
+        added: false,
+        path: path.into(),
+        size: bytes.len() as u64,
+        patched_sha256: sha256_hex(bytes),
+        original_sha256: original.map(sha256_hex),
+    };
+    let manifest = PatchManifest {
+        game: None,
+        schema_version: 1,
+        patch_id: "undo".into(),
+        game_name: "game".into(),
+        engine: "html".into(),
+        language: "es".into(),
+        patch_version: "1.0.0".into(),
+        generator_version: "0.1.0".into(),
+        created_at: "now".into(),
+        files: vec![
+            entry("story.txt", b"PATCHED", Some(b"orig")),
+            entry("tl/es/a.txt", b"ADDED", None),
+            entry("tl/es.txt", b"ADDED", None),
+        ],
+    };
+    let path = root.join("patch.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("locust-patch.json", options).unwrap();
+    zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    for (name, bytes) in [
+        ("story.txt", &b"PATCHED"[..]),
+        ("tl/es/a.txt", b"ADDED"),
+        ("tl/es.txt", b"ADDED"),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    path
+}
+
+fn install(root: &Path) {
+    apply(root, &patch(root), ApplyOptions::default(), |_| {}).unwrap();
+    assert_eq!(fs::read(root.join("story.txt")).unwrap(), b"PATCHED");
+}
+
+fn assert_undone(root: &Path) {
+    assert_eq!(fs::read(root.join("story.txt")).unwrap(), b"orig");
+    assert!(!root.join("tl").exists());
+    assert!(!root.join(".locust").exists());
+}
+
+/// What a process killed after the restore leaves: the originals are back and
+/// the backup has its finished name, but the record is still there.
+fn killed_after_the_restore(root: &Path) {
+    fs::write(root.join("story.txt"), b"orig").unwrap();
+    fs::remove_dir_all(root.join("tl")).unwrap();
+    fs::rename(root.join(".locust/backup"), root.join(".locust/undone")).unwrap();
+    fs::create_dir(root.join(".locust/.locust-stage-x")).unwrap();
+    fs::write(root.join(".locust/.locust-stage-x/value"), b"half a record").unwrap();
+}
+
+#[test]
+fn an_undo_killed_while_it_cleans_up_is_finished_by_the_next_one() {
+    let dir = game();
+    let root = dir.path();
+    install(root);
+    killed_after_the_restore(root);
+    let store = PatchStore::new(root);
+    assert!(root.join(".locust/receipt.json").is_file());
+    assert_eq!(store.status().unwrap(), PatchStatus::NotPatched);
+    rollback(root, RollbackOptions::default()).unwrap();
+    assert_undone(root);
+}
+
+#[test]
+fn a_patch_installs_after_an_undo_killed_while_it_cleaned_up() {
+    let dir = game();
+    let root = dir.path();
+    install(root);
+    killed_after_the_restore(root);
+    install(root);
+    assert!(matches!(
+        PatchStore::new(root).status().unwrap(),
+        PatchStatus::Patched(_)
+    ));
+    assert!(!root.join(".locust/undone").exists());
+    rollback(root, RollbackOptions::default()).unwrap();
+    assert_undone(root);
+}
+
+#[test]
+fn an_empty_store_is_a_game_without_a_patch() {
+    let dir = game();
+    let root = dir.path();
+    fs::create_dir(root.join(".locust")).unwrap();
+    assert_eq!(
+        PatchStore::new(root).status().unwrap(),
+        PatchStatus::NotPatched
+    );
+    rollback(root, RollbackOptions::default()).unwrap();
+    assert_undone(root);
+}
+
+#[test]
+fn a_backup_without_records_is_still_unknown_and_kept() {
+    let dir = game();
+    let root = dir.path();
+    let saved = root.join(".locust/backup/files/story.txt");
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    fs::write(&saved, b"orig").unwrap();
+    assert_eq!(
+        PatchStore::new(root).status().unwrap(),
+        PatchStatus::Unknown
+    );
+    assert!(rollback(root, RollbackOptions::default()).is_err());
+    assert_eq!(fs::read(&saved).unwrap(), b"orig");
+}
+
+#[test]
+fn an_interrupted_install_leaves_no_empty_folder_after_the_undo() {
+    let dir = game();
+    let root = dir.path();
+    let zip = patch(root);
+    let interrupted = std::panic::catch_unwind(|| {
+        apply(root, &zip, ApplyOptions::default(), |progress| {
+            if progress.phase == "write" && progress.current == 3 {
+                panic!("simulated interruption");
+            }
+        })
+        .unwrap();
+    });
+    assert!(interrupted.is_err());
+    assert!(root.join("tl/es/a.txt").is_file());
+    assert!(matches!(
+        PatchStore::new(root).status().unwrap(),
+        PatchStatus::Interrupted(_)
+    ));
+    rollback(root, RollbackOptions::default()).unwrap();
+    assert_undone(root);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_store_in_use_never_loses_the_backup_before_the_record() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for held in ["receipt.json", "backup/manifest.json", "z"] {
+        let dir = game();
+        let root = dir.path();
+        install(root);
+        fs::write(root.join(".locust/z"), b"something else").unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2) // no FILE_SHARE_DELETE
+            .open(root.join(".locust").join(held))
+            .unwrap();
+        assert!(
+            rollback(root, RollbackOptions::default()).is_err(),
+            "{held}"
+        );
+        assert_eq!(fs::read(root.join("story.txt")).unwrap(), b"orig", "{held}");
+        // Whatever could not be deleted, the undo is still known to be over.
+        assert_eq!(
+            root.join(".locust/undone").is_dir(),
+            held != "backup/manifest.json",
+            "{held}"
+        );
+        drop(reader);
+        rollback(root, RollbackOptions::default()).unwrap_or_else(|e| panic!("{held}: {e}"));
+        assert_undone(root);
+    }
+}

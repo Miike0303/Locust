@@ -14,6 +14,11 @@ use super::zipsec::safe_stored_rel;
 /// Well-known directory beside the game root.
 pub const LOCUST_DIR: &str = ".locust";
 
+/// Name that `backup/` takes, in one step, once an undo has put every original
+/// back. While it is there without a `backup/`, the rest of the store is only
+/// waiting to be deleted.
+const UNDONE_DIR: &str = "undone";
+
 #[derive(Debug, Clone)]
 pub struct PatchStore {
     game_root: PathBuf,
@@ -69,7 +74,17 @@ impl PatchStore {
         crate::injection_transaction::game_status(&self.game_root)
     }
 
+    /// An undo restored the whole game and was stopped while deleting the store.
+    fn undo_finished(&self) -> bool {
+        // A backup that cannot be read is not a missing one.
+        self.locust_dir().join(UNDONE_DIR).is_dir()
+            && matches!(self.backup_dir().try_exists(), Ok(false))
+    }
+
     pub fn status(&self) -> Result<PatchStatus> {
+        if self.undo_finished() {
+            return Ok(PatchStatus::NotPatched);
+        }
         let journal_path = self.journal_path();
         if journal_path.is_file() {
             let j = read_json::<Journal>(&journal_path)?;
@@ -80,7 +95,10 @@ impl PatchStore {
             let r = read_json::<Receipt>(&receipt_path)?;
             return Ok(PatchStatus::Patched(r));
         }
-        if self.locust_dir().exists() {
+        let store = self.locust_dir();
+        // An install creates the folder before it saves anything in it.
+        let empty = || fs::read_dir(&store).is_ok_and(|mut entries| entries.next().is_none());
+        if store.exists() && !empty() {
             return Ok(PatchStatus::Unknown);
         }
         Ok(PatchStatus::NotPatched)
@@ -88,7 +106,7 @@ impl PatchStore {
 
     pub fn read_receipt(&self) -> Result<Option<Receipt>> {
         let p = self.receipt_path();
-        if !p.is_file() {
+        if !p.is_file() || self.undo_finished() {
             return Ok(None);
         }
         Ok(Some(read_json(&p)?))
@@ -96,7 +114,7 @@ impl PatchStore {
 
     pub fn read_journal(&self) -> Result<Option<Journal>> {
         let p = self.journal_path();
-        if !p.is_file() {
+        if !p.is_file() || self.undo_finished() {
             return Ok(None);
         }
         Ok(Some(read_json(&p)?))
@@ -122,6 +140,9 @@ impl PatchStore {
     }
 
     pub fn ensure_locust_dir(&self) -> Result<()> {
+        if self.undo_finished() {
+            self.remove_all()?; // an old record must not describe the new install
+        }
         fs::create_dir_all(self.locust_dir())?;
         #[cfg(windows)]
         {
@@ -264,11 +285,42 @@ impl PatchStore {
     }
 
     /// Remove the entire `.locust/` tree (post successful rollback).
+    ///
+    /// The backup leaves its place in one step before anything is deleted. An
+    /// undo stopped before that step can be repeated, and one stopped after it
+    /// is known to be complete. Deleting the tree directly could leave a record
+    /// without its backup, which every later operation refuses.
     pub fn remove_all(&self) -> Result<()> {
         let d = self.locust_dir();
-        if d.exists() {
-            fs::remove_dir_all(&d)?;
+        if !d.exists() {
+            return Ok(());
         }
+        let backup = self.backup_dir();
+        if backup.try_exists()? {
+            let undone = d.join(UNDONE_DIR);
+            if undone.exists() {
+                fs::remove_dir_all(&undone)?;
+            }
+            rename_when_free(&backup, &undone).map_err(|e| {
+                LocustError::PatchError(format!(
+                    "the game is restored, but {} is in use: {e}. Undo again to finish",
+                    backup.display()
+                ))
+            })?;
+        }
+        // The finished backup goes last: it is what says that the rest is over.
+        for entry in fs::read_dir(&d)? {
+            let entry = entry?;
+            if entry.file_name() == UNDONE_DIR {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        fs::remove_dir_all(&d)?;
         Ok(())
     }
 
