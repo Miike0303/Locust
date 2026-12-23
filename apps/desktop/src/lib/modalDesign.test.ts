@@ -107,7 +107,7 @@ test("dialog layouts keep primary and secondary actions outside scrolling conten
   const cases = [
     ["FontPatchDialog", { open: true, defaultGamePath: "/fixture", onClose: noop, onUsePatch: noop }, ["fontPatch.create", "common.close"]],
     ["HotkeyHelp", { open: true, onClose: noop }, ["hotkeys.closeHint"]],
-    ["InjectModal", { open: true, onClose: noop }, ["inject.injectAction", "inject.registerOnly"]],
+    ["InjectModal", { open: true, onClose: noop }, ["inject.copyAction", "inject.registerOnly"]],
     ["InjectionRecoveryModal", { defaultGamePath: "/fixture", onClose: noop }, ["recovery.inspect"]],
     ["PatchModal", { open: true, onClose: noop }, ["patch.applyBtn", "patch.verify"]],
     ["PatchModal", { open: true, onClose: noop, initialTab: "pack" }, ["patch.packBtn"]],

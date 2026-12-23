@@ -26,6 +26,14 @@ test("Replace + Add keeps the historical Add default and valid choices", () => {
   }
 });
 
+test("RPG Maker preselects a translated copy and still offers Add", () => {
+  for (const format of ["rpgmaker-mv", "rpgmaker-mz"]) {
+    assert.equal(defaultInjectMode(["replace", "add"], format), "replace");
+    assert.equal(coerceInjectMode("add", ["replace", "add"], format), "add");
+  }
+  assert.equal(defaultInjectMode(["replace", "add"], "renpy"), "add");
+});
+
 test("Add-only remains Add and coerces unsupported choices", () => {
   assert.deepEqual(availableInjectModes(["add"]), ["add"]);
   assert.equal(defaultInjectMode(["add"]), "add");

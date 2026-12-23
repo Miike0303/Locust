@@ -28,17 +28,19 @@ export function availableInjectModes(
 /**
  * Default mode:
  * - Replace-only engines (Unity, KiriKiri, YU-RIS, …) → `replace` (translated copy)
- * - Formats with Add (Ren'Py, RPG Maker) → `add`
+ * - RPG Maker → `replace`: most games have no plugin that reads an added language
+ * - Other formats with Add (Ren'Py) → `add`
  * - Unknown supported_modes → `add` (historical desktop default)
  */
 export function defaultInjectMode(
-  supported: readonly OutputMode[] | null | undefined
+  supported: readonly OutputMode[] | null | undefined,
+  formatId?: string
 ): InjectUiMode {
   if (!supported || supported.length === 0) {
     return "add";
   }
   const avail = availableInjectModes(supported);
-  if (avail.includes("add")) {
+  if (avail.includes("add") && !(formatId?.startsWith("rpgmaker") && avail.includes("replace"))) {
     return "add";
   }
   return avail[0] ?? "replace";
@@ -47,11 +49,12 @@ export function defaultInjectMode(
 /** Keep current mode if still valid; otherwise fall back to default. */
 export function coerceInjectMode(
   current: InjectUiMode,
-  supported: readonly OutputMode[] | null | undefined
+  supported: readonly OutputMode[] | null | undefined,
+  formatId?: string
 ): InjectUiMode {
   const avail = availableInjectModes(supported);
   if (avail.includes(current)) {
     return current;
   }
-  return defaultInjectMode(supported);
+  return defaultInjectMode(supported, formatId);
 }

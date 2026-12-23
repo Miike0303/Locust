@@ -115,11 +115,15 @@ export default function InjectModal({
 		[project?.supported_modes],
 	);
 	const [mode, setMode] = useState<InjectUiMode>(() =>
-		defaultInjectMode(project?.supported_modes),
+		defaultInjectMode(project?.supported_modes, project?.format_id),
 	);
+	// Another format starts from its own default; only an explicit Direct stays.
+	useEffect(() => {
+		setMode((m) => (m === "direct" ? m : defaultInjectMode(project?.supported_modes, project?.format_id)));
+	}, [project?.format_id]);
 	// When project/format modes change, drop illegal selections (e.g. Add on Unity).
 	useEffect(() => {
-		setMode((m) => coerceInjectMode(m, project?.supported_modes));
+		setMode((m) => coerceInjectMode(m, project?.supported_modes, project?.format_id));
 	}, [project?.supported_modes, project?.format_id]);
 	const [selectedLangs, setSelectedLangs] = useState<string[]>(defaultInjectLanguages);
 	const [outputDir, setOutputDir] = useState("");

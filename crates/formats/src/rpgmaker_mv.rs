@@ -2521,6 +2521,7 @@ impl FormatPlugin for RpgMakerMvPlugin {
         let mut strings_written = 0;
         let mut strings_skipped = 0;
         let mut files_written: Vec<PathBuf> = Vec::new();
+        let mut warnings = Vec::new();
 
         match version {
             MvMzVersion::Mz | MvMzVersion::Unknown => {
@@ -2596,13 +2597,21 @@ impl FormatPlugin for RpgMakerMvPlugin {
                 files_written.push(lang_file);
             }
         }
+        for file in &files_written {
+            let shown = file.strip_prefix(game_root).unwrap_or(file);
+            warnings.push(format!(
+                "The translation shows only if a language plugin of the game reads {}. If there is \
+                 none, use Replace or Direct mode.",
+                shown.to_string_lossy().replace('\\', "/")
+            ));
+        }
 
         Ok(InjectionReport {
             skip_reasons: Default::default(),
             files_modified: 1,
             strings_written,
             strings_skipped,
-            warnings: Vec::new(),
+            warnings,
             files_written,
         })
     }
@@ -5097,6 +5106,29 @@ mod tests {
         let content = fs::read_to_string(&lang_file).unwrap();
         let json: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert!(!json.as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn add_mode_says_that_no_known_plugin_reads_the_language_file() {
+        for (marker, file) in [
+            (None, "data/Languages/es.json"),
+            (Some("rpg_core.js"), "data/i18n/es.json"),
+        ] {
+            let game = temp_game_dir();
+            if let Some(marker) = marker {
+                fs::create_dir_all(game.path().join("js")).unwrap();
+                fs::write(game.path().join("js").join(marker), "").unwrap();
+            }
+            let plugin = RpgMakerMvPlugin::new();
+            let mut entries = plugin.extract(game.path()).unwrap();
+            for entry in &mut entries {
+                entry.translation = Some(format!("[es] {}", entry.source));
+            }
+            let report = plugin.inject_add(game.path(), "es", &entries).unwrap();
+            assert!(game.path().join(file).is_file());
+            assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+            assert!(report.warnings[0].contains(file), "{:?}", report.warnings);
+        }
     }
 
     #[test]

@@ -246,6 +246,23 @@ test("Replace-only mounts in copy mode and coerces Add after project changes", (
   assert.equal(modeSelect().props.value, "replace");
 });
 
+test("RPG Maker opens in copy mode, also after a Ren'Py project, and keeps a chosen Add", () => {
+  reset("en", "add");
+  h.values = [];
+  assert.equal(modeSelect().props.value, "replace");
+  selectMode("add");
+  h.project = { ...h.project, supported_modes: ["replace", "add"] };
+  assert.equal(modeSelect().props.value, "add");
+
+  h.project = { ...h.project, format_id: "renpy" };
+  h.values = [];
+  assert.equal(modeSelect().props.value, "add");
+  h.project = { ...h.project, format_id: "rpgmaker-mv" };
+  assert.equal(modeSelect().props.value, "replace");
+  h.project = { ...h.project, format_id: "renpy" };
+  assert.equal(modeSelect().props.value, "add");
+});
+
 test("explicit Direct survives rerenders and equivalent project/mode state updates", async () => {
   reset("en", "add");
   replaceOnly();

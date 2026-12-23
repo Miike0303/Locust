@@ -3,9 +3,10 @@
 //! **Experimental.** Newer KiriKiri games compile each scenario to a PSB
 //! `.scn` file and ship it inside a protected XP3 archive. This plugin does
 //! not open those archives. It reads scenes that already exist as loose
-//! files, in the selected folder or in its `unencrypted` folder, which is
-//! where such games load plain overrides from. Measured on one dumped scene;
-//! no game has been launched with a rewritten one.
+//! files, in the selected folder or in its `unencrypted` folder. The engine
+//! does not know that folder: a DLL added to the game reads it (see
+//! `docs/VN_RPG_TRANSLATION.md`). Measured on one dumped scene; no game has
+//! been launched with a rewritten one.
 //!
 //! ## PSB layout used here (version 2 and 3, little-endian)
 //! Header: `PSB\0`, u16 version, u16 encryption flag, u32 header length, then
@@ -664,6 +665,19 @@ impl FormatPlugin for KirikiriScnPlugin {
             report.files_written.push(file);
         }
         report.files_modified = report.files_written.len();
+        let needs_dll = report.files_written.iter().any(|file| {
+            file.strip_prefix(path)
+                .unwrap_or(file)
+                .iter()
+                .any(|part| part.eq_ignore_ascii_case(OVERRIDE_DIR))
+        });
+        if needs_dll {
+            report.warnings.push(
+                "KiriKiri does not read the folder unencrypted by itself: a DLL added to the game \
+                 does. In a game without that DLL, a patch with these files changes nothing."
+                    .into(),
+            );
+        }
         Ok(report)
     }
 }
@@ -924,6 +938,27 @@ mod tests {
             std::fs::read(scene_path(&dir)).unwrap(),
             sample_scene("Wake up.")
         );
+    }
+
+    #[test]
+    fn scenes_in_the_unencrypted_folder_need_the_dll_that_reads_it() {
+        let dir = game_dir();
+        let plugin = KirikiriScnPlugin::new();
+        let mut rows = plugin.extract(dir.path()).unwrap();
+        rows[0].translation = Some("Arriba.".into());
+        let report = plugin.inject(dir.path(), &rows).unwrap();
+        assert_eq!(report.files_modified, 1);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("unencrypted"));
+
+        // A scene outside that folder says nothing about it.
+        let loose = tempfile::tempdir().unwrap();
+        std::fs::copy(scene_path(&dir), loose.path().join("a.scn")).unwrap();
+        let mut rows = plugin.extract(loose.path()).unwrap();
+        rows[0].translation = Some("Despierta.".into());
+        let report = plugin.inject(loose.path(), &rows).unwrap();
+        assert_eq!(report.files_modified, 1);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 
     #[test]
