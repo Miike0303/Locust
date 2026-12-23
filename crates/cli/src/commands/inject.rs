@@ -128,9 +128,10 @@ fn print_record_outcome(
 ) {
     use locust_core::extraction::RecordOutcome;
     match outcome {
-        RecordOutcome::Recorded { .. } => {}
+        RecordOutcome::Recorded { .. } => print_warnings(rep),
         RecordOutcome::KeptPrevious { recorded_at } => {
-            println!("{label}: 0 files written — previous recording (dated {recorded_at}) kept")
+            println!("{label}: 0 files written — previous recording (dated {recorded_at}) kept");
+            print_warnings(rep);
         }
         RecordOutcome::NothingRecorded => {
             // Say WHY nothing was recorded and name a remedy that fits this
@@ -153,13 +154,26 @@ fn print_record_outcome(
                 "{label}: 0 files written — nothing was recorded, and `locust patch` \
                  refuses to pack until an inject writes at least one file.{cause}{restore}"
             );
-            for w in rep.warnings.iter().take(5) {
-                println!("  warning: {w}");
-            }
-            if rep.warnings.len() > 5 {
-                println!("  ... and {} more warning(s)", rep.warnings.len() - 5);
-            }
+            print_warnings(rep);
         }
+    }
+}
+
+fn print_warnings(rep: &locust_core::extraction::InjectionReport) {
+    // The core adds lines that only say what it did with its own backup.
+    let warnings: Vec<&String> = rep
+        .warnings
+        .iter()
+        .filter(|w| {
+            !(w.starts_with("injection ") && w.contains(" completed; "))
+                && *w != "unchanged injection: redundant new backup removed"
+        })
+        .collect();
+    for w in warnings.iter().take(5) {
+        println!("  warning: {w}");
+    }
+    if warnings.len() > 5 {
+        println!("  ... and {} more warning(s)", warnings.len() - 5);
     }
 }
 
