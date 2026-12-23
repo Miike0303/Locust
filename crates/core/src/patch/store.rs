@@ -8,7 +8,7 @@ use crate::database::{sha256_file, sha256_path};
 use crate::error::{LocustError, Result};
 
 use super::manifest::{BackupFileEntry, BackupManifest, Journal, Receipt};
-use super::stream::{rename_when_free, StagingDir};
+use super::stream::{rename_when_free, when_free, StagingDir};
 use super::zipsec::safe_stored_rel;
 
 /// Well-known directory beside the game root.
@@ -238,7 +238,7 @@ impl PatchStore {
         }
         let mut staging = StagingDir::create_prepared(parent)?;
         let aside = staging.child("previous");
-        let original_handle = fs::File::open(dest)?;
+        let original_handle = when_free(|| fs::File::open(dest))?;
         rename_when_free(dest, &aside).map_err(|e| {
             LocustError::PatchError(format!(
                 "move aside {} → {}: {e}",
@@ -279,7 +279,7 @@ impl PatchStore {
     pub fn delete_journal(&self) -> Result<()> {
         let p = self.journal_path();
         if p.exists() {
-            fs::remove_file(p)?;
+            when_free(|| fs::remove_file(&p))?;
         }
         Ok(())
     }
@@ -299,7 +299,7 @@ impl PatchStore {
         if backup.try_exists()? {
             let undone = d.join(UNDONE_DIR);
             if undone.exists() {
-                fs::remove_dir_all(&undone)?;
+                when_free(|| fs::remove_dir_all(&undone))?;
             }
             rename_when_free(&backup, &undone).map_err(|e| {
                 LocustError::PatchError(format!(
@@ -315,12 +315,12 @@ impl PatchStore {
                 continue;
             }
             if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
+                when_free(|| fs::remove_dir_all(entry.path()))?;
             } else {
-                fs::remove_file(entry.path())?;
+                when_free(|| fs::remove_file(entry.path()))?;
             }
         }
-        fs::remove_dir_all(&d)?;
+        when_free(|| fs::remove_dir_all(&d))?;
         Ok(())
     }
 
