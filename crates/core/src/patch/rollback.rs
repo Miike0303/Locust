@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::database::sha256_path;
 use crate::error::{LocustError, Result};
@@ -94,14 +94,19 @@ fn rollback_under_lock_impl(
     }
 
     match status {
-        PatchStatus::NotPatched => Ok(RollbackReport {
-            restored: 0,
-            deleted: 0,
-            baseline: None,
-            messages: vec!["not patched — nothing to do".into()],
-            aborted_edited: vec![],
-            torn_deleted: vec![],
-        }),
+        PatchStatus::NotPatched => {
+            if !dry_run {
+                store.remove_all()?; // what an earlier undo had no time to delete
+            }
+            Ok(RollbackReport {
+                restored: 0,
+                deleted: 0,
+                baseline: None,
+                messages: vec!["not patched — nothing to do".into()],
+                aborted_edited: vec![],
+                torn_deleted: vec![],
+            })
+        }
         PatchStatus::Unknown => {
             // S6a: valid backup, no receipt → restore-only with force/confirm.
             if let Some(bm) = &backup_manifest {
@@ -193,6 +198,8 @@ fn rollback_under_lock_impl(
                 restored += 1;
             }
 
+            remove_empty_dirs(game_root, &journal.plan.created_dirs);
+
             let baseline = bm.baseline;
             store.remove_all()?;
 
@@ -280,16 +287,7 @@ fn rollback_under_lock_impl(
                 restored += 1;
             }
 
-            // Remove created dirs if empty.
-            for d in receipt.created_dirs.iter().rev() {
-                let Ok(rel) = safe_stored_rel(d) else {
-                    continue;
-                };
-                let p = game_root.join(&rel);
-                if p.is_dir() {
-                    let _ = fs::remove_dir(&p); // only if empty
-                }
-            }
+            remove_empty_dirs(game_root, &receipt.created_dirs);
 
             let baseline = bm.baseline;
             store.remove_all()?;
@@ -309,6 +307,22 @@ fn rollback_under_lock_impl(
                 aborted_edited: vec![],
                 torn_deleted: edited,
             })
+        }
+    }
+}
+
+/// Remove the folders that the install created, if nothing else is in them.
+fn remove_empty_dirs(game_root: &Path, created: &[String]) {
+    let mut dirs: Vec<PathBuf> = created
+        .iter()
+        .filter_map(|dir| safe_stored_rel(dir).ok())
+        .collect();
+    // A folder is empty only once the ones inside it are gone.
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    for dir in dirs {
+        let path = game_root.join(dir);
+        if path.is_dir() {
+            let _ = fs::remove_dir(&path); // only if empty
         }
     }
 }
