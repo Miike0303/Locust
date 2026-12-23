@@ -859,6 +859,7 @@ export interface ImportPreview extends ImportCounts {
   unknown_ids: number;
   kept_existing: number;
   stale_sources: number;
+  unfinished: number;
   replacements: ImportReplacement[];
   truncated: boolean;
   plan_token: string;

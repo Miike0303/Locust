@@ -498,6 +498,8 @@ pub struct CatalogImportPreview {
     pub stale_sources: usize,
     pub imported: usize,
     pub skipped: usize,
+    /// Part of `skipped`: the catalog has no finished translation for these.
+    pub unfinished: usize,
     pub replacements: Vec<CatalogImportReplacement>,
     pub truncated: bool,
     pub plan_token: String,
@@ -637,6 +639,7 @@ pub async fn preview_catalog(
         stale_sources: preview.report.stale_sources,
         imported,
         skipped,
+        unfinished: pre_skipped,
         replacements,
         truncated: replace > IMPORT_PREVIEW_LIMIT,
         plan_token: import_plan_token(

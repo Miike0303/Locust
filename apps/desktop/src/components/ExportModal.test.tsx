@@ -20,7 +20,7 @@ const project: ProjectInfo = { path: "C:\\fixture", name: "Fixture", format_id: 
 const ready = <T,>(data: T) => ({ data, isPending: false, isFetching: false, isError: false });
 const importPreview = (keep: boolean): ImportPreview => ({
   fill: 1, replace: keep ? 0 : 1, unchanged: 2, unknown_ids: 3, kept_existing: keep ? 1 : 0,
-  stale_sources: 4, imported: keep ? 1 : 2, skipped: keep ? 10 : 9,
+  stale_sources: 4, imported: keep ? 1 : 2, skipped: keep ? 15 : 14, unfinished: 5,
   replacements: keep ? [] : [{ id: "reviewed", file: FILE, previous_text: "Old reviewed text", previous_status: "reviewed", new_text: "Reviewer replacement" }],
   truncated: !keep, plan_token: keep ? "keep-plan" : "replace-plan",
   languages: { project: { source: "en", target: "es" }, declared: { source: [], target: ["es"], source_required: false }, warnings: [], requires_confirmation: false },
@@ -552,7 +552,7 @@ for (const locale of ["en", "es"] as const) {
         assert.deepEqual(previewCounts([live]).map(([label, value]) => [label, value]), [
           [t("export.preview.count.fill"), "1"], [t("export.preview.count.replace"), "0"],
           [t("export.preview.count.unchanged"), "2"], [t("export.preview.count.unknown"), "3"],
-          [t("export.preview.count.kept"), "1"],
+          [t("export.preview.count.unfinished"), "5"], [t("export.preview.count.kept"), "1"],
         ]);
         assert.equal(button("export.preview.apply").props.disabled, false);
         assert.ok(!button("export.preview.apply").props.className.includes("bg-danger"));

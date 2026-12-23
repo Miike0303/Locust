@@ -416,7 +416,7 @@ fn stale_empty_unknown_and_exact_source_mismatch_are_counted_not_confirmed() {
         row("mismatch", "Hello", Some("Wrong")),
         row("unknown", "Unknown", Some("Missing")),
     ]);
-    let skip = "Skipped 4: 1 outdated source(s), 1 unknown id(s), 2 empty/missing/fuzzy entries\n";
+    let skip = "Skipped 4: 1 outdated source(s), 1 unknown id(s), 2 empty, fuzzy, unfinished or id-less entries\n";
     result(f.import(&[]), 0, &(imported(&f, 0) + skip), "");
     result(
         f.import(&["--dry-run"]),

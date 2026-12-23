@@ -590,6 +590,23 @@ test("Add manual registration still uses the custom label before and after injec
   ]);
 });
 
+test("A menu label is kept for its own language only", async () => {
+  reset("en", "add", false);
+  const labelInput = () => nodes(render()).find(node => node.type === "input" && node.props.type === "text" && node.props.className.includes("mt-0.5"));
+  const choose = (name: string) => {
+    const option = nodes(render()).find(node => node.type === "label" && text(node) === name);
+    nodes(option).find(node => node.type === "input").props.onChange();
+  };
+  labelInput().props.onChange({ target: { value: "Español (LatAm)" } });
+  choose("Français");
+  assert.equal(labelInput().props.value, "");
+  await button(t("inject.registerOnly", { langs: "fr" })).props.onClick();
+  assert.deepEqual(registerCalls().map(call => call.params), [{ game_path: "/game", lang: "fr", label: "Français" }]);
+  labelInput().props.onChange({ target: { value: "Français (FR)" } });
+  h.values = [];
+  assert.equal(labelInput().props.value, "Español (LatAm)", "each language remembers its label");
+});
+
 test("Add injection still skips automatic registration when no translations were written", async () => {
   reset("en", "add");
   stringsWritten = 0;

@@ -2636,9 +2636,10 @@ msgstr "Hola"
 
     #[test]
     fn catalogs_saved_with_a_byte_order_mark_import_like_the_plain_file() {
-        let project = import_pair("en", "es");
+        // `pt_br` makes the TMX reader rewrite the tag at its byte position.
+        let project = import_pair("en", "pt-BR");
         for format in ["po", "xliff", "tmx"] {
-            let content = language_catalog(format, "en", "es");
+            let content = language_catalog(format, "en", "pt-BR").replace("pt-BR", "pt_br");
             let plain = parse_import_catalog(format, &content, &project).unwrap();
             assert!(!plain.updates.is_empty(), "{format}");
             let marked =
