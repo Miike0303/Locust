@@ -220,19 +220,19 @@ impl Database {
         written: &[PathBuf],
         registration_backup: Option<&RecordedBackup>,
     ) -> Result<()> {
-        if written.is_empty() {
-            return Ok(());
-        }
         let changed: HashSet<_> = written
             .iter()
             .filter_map(|path| rel_under_root(path, &expected.root))
             .map(|rel| fold_path_case(&rel))
             .collect();
-        for file in &expected.files {
-            if !changed.contains(&fold_path_case(&file.rel)) {
-                crate::extraction::verify_recorded_injection_member(&expected.root, file)?;
-            }
-        }
+        crate::injection_transaction::verify_recorded_add_files(
+            &expected.root,
+            expected.lang.as_deref(),
+            expected
+                .files
+                .iter()
+                .filter(|file| !changed.contains(&fold_path_case(&file.rel))),
+        )?;
         let mut files: Vec<_> = expected
             .files
             .iter()

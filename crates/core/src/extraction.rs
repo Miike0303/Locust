@@ -1231,8 +1231,10 @@ impl MultiLangInjector {
                     plugin.inject_add(selected_copy, lang, &entries)
                 },
                 |report, (backup, prior)| {
-                    if let Some(prior) = prior {
-                        if !report.files_written.is_empty() {
+                    if let Some((prior, changed)) = prior {
+                        // The same text again writes nothing, but the recording still
+                        // needs the current state of the files that languages share.
+                        if !report.files_written.is_empty() || !changed.is_empty() {
                             self.db.extend_injection_recording(
                                 prior,
                                 &report.files_written,

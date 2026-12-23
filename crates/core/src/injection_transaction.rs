@@ -568,6 +568,14 @@ fn committed_generations_with(
     root: &Path,
     refuse_pending: bool,
 ) -> Result<Vec<CommittedGeneration>> {
+    generations_in(root, refuse_pending, Phase::Completed)
+}
+
+fn generations_in(
+    root: &Path,
+    refuse_pending: bool,
+    wanted: Phase,
+) -> Result<Vec<CommittedGeneration>> {
     if !validate_store(root)? {
         return Ok(Vec::new());
     }
@@ -589,7 +597,7 @@ fn committed_generations_with(
                 "unfinished injection history; recover before resuming this project",
             ));
         }
-        if phase != Phase::Completed {
+        if phase != wanted {
             continue;
         }
         let plan: Plan = read(&entry.path().join("plan.json"))?;
@@ -935,6 +943,64 @@ pub fn game_status(game_path: &Path) -> Result<GameInjectionStatus> {
     })
 }
 
+/// Check the files recorded for one added language. Adding or registering another
+/// language, often from another project, rewrites the files that all of them share,
+/// such as the list of languages. That content is Locust's too; any other is refused.
+/// Returns the files that changed in that way.
+pub(crate) fn verify_recorded_add_files<'a>(
+    root: &Path,
+    language: Option<&str>,
+    files: impl Iterator<Item = &'a crate::database::RecordedFile>,
+) -> Result<Vec<String>> {
+    let changed: Vec<_> = files
+        .filter_map(|file| {
+            crate::extraction::verify_recorded_injection_member(root, file)
+                .err()
+                .map(|cause| (file, cause))
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = root.canonicalize()?;
+    let active = load(&root)?;
+    let generations = committed_generations(&root)?;
+    let owners = committed_owners(&generations)?;
+    let mut registrations = generations_in(&root, false, Phase::FilesCompleted)?;
+    registrations.retain(|operation| {
+        committed_identity(&root, operation, active.as_ref())
+            .is_ok_and(|identity| identity.is_some_and(|id| id.format == "register-language"))
+    });
+    let mut accepted = Vec::new();
+    for (file, cause) in changed {
+        let relative = safe_game_rel(&file.rel)?;
+        ensure_no_links(&root, &relative)?;
+        let key = output_key(&relative);
+        let Ok((sha256, size)) = sha256_file(&root.join(&relative)) else {
+            return Err(cause);
+        };
+        let is_live =
+            |change: &Change| change.result.sha256 == sha256 && change.result.size == size;
+        let registered = registrations
+            .iter()
+            .flat_map(|operation| &operation.plan.files)
+            .any(|change| output_key(Path::new(&change.path)) == key && is_live(change));
+        let added = match owners.get(&key) {
+            Some((index, change)) if is_live(change) => {
+                committed_identity(&root, &generations[*index], active.as_ref())?.is_some_and(
+                    |id| id.mode == Some(InjectionMode::Add) && id.language.as_deref() != language,
+                )
+            }
+            _ => false,
+        };
+        if !registered && !added {
+            return Err(cause);
+        }
+        accepted.push(file.rel.clone());
+    }
+    Ok(accepted)
+}
+
 /// Match a project recording to committed Add evidence for this exact root and
 /// language. A later Direct generation wins even if its union retains Add files.
 pub fn add_recording_under_lock(
@@ -943,15 +1009,16 @@ pub fn add_recording_under_lock(
     language: &str,
 ) -> Result<Option<crate::database::InjectionRecording>> {
     ensure_no_pending_under_lock(lock)?;
-    matching_add_recording(lock.root(), db, language)
+    Ok(matching_add_recording(lock.root(), db, language)?.map(|(recording, _)| recording))
 }
 
 /// Internal transaction callers already hold the root lock before preparing a backup.
+/// Also names the recorded files that another language changed since.
 pub(crate) fn matching_add_recording(
     root: &Path,
     db: &crate::database::Database,
     language: &str,
-) -> Result<Option<crate::database::InjectionRecording>> {
+) -> Result<Option<(crate::database::InjectionRecording, Vec<String>)>> {
     let Some(recording) = db.get_injection(Some(language))? else {
         return Ok(None);
     };
@@ -982,10 +1049,8 @@ pub(crate) fn matching_add_recording(
         if !matches {
             continue;
         }
-        for file in &recording.files {
-            crate::extraction::verify_recorded_injection_member(root, file)?;
-        }
-        return Ok(Some(recording));
+        let changed = verify_recorded_add_files(root, Some(language), recording.files.iter())?;
+        return Ok(Some((recording, changed)));
     }
     Ok(None)
 }
