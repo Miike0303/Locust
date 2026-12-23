@@ -700,6 +700,51 @@ fn fragment_has_wiki_syntax(text: &str) -> bool {
     text.contains('<') || text.contains('[')
 }
 
+/// Length of the variable that starts `text`, with the properties and indexes
+/// read from it: `$name`, `_npc.name`, `$bag["gold"]`, `$items[0]`, `$items[$i]`.
+/// Follows `nakedVariable` in SugarCube's `parserlib.js`; names are ASCII there.
+fn variable_len(text: &[char]) -> Option<usize> {
+    let name_end = |from: usize| {
+        let first = text.get(from)?;
+        (first.is_ascii_alphabetic() || matches!(first, '$' | '_')).then(|| {
+            let is_name = |c: &&char| c.is_ascii_alphanumeric() || matches!(c, '$' | '_');
+            from + text[from..].iter().take_while(is_name).count()
+        })
+    };
+    let index_end = |open: usize| {
+        let inside = open + 1;
+        let close = match text.get(inside)? {
+            '$' | '_' => name_end(inside + 1)?,
+            quote @ ('"' | '\'') => {
+                let mut at = inside + 1;
+                loop {
+                    match text.get(at)? {
+                        '\\' => at += 2,
+                        c if c == quote => break at + 1,
+                        _ => at += 1,
+                    }
+                }
+            }
+            _ => {
+                let digits = text[inside..].iter().take_while(|c| c.is_ascii_digit());
+                inside + Some(digits.count()).filter(|count| *count > 0)?
+            }
+        };
+        (text.get(close) == Some(&']')).then_some(close + 1)
+    };
+
+    text.first().filter(|c| matches!(c, '$' | '_'))?;
+    let mut end = name_end(1)?;
+    while let Some(next) = match text.get(end) {
+        Some('.') => name_end(end + 1),
+        Some('[') => index_end(end),
+        _ => None,
+    } {
+        end = next;
+    }
+    Some(end)
+}
+
 /// Protect SugarCube variables ($var, _var) by replacing them with numbered placeholders.
 /// Returns the protected text and a list of (placeholder, original_variable) pairs.
 fn protect_variables(text: &str) -> (String, Vec<(String, String)>) {
@@ -710,34 +755,20 @@ fn protect_variables(text: &str) -> (String, Vec<(String, String)>) {
     let mut i = 0;
 
     while i < len {
-        // Detect SugarCube permanent variable $varname
-        if chars[i] == '$' && i + 1 < len && chars[i + 1].is_alphabetic() {
-            let start = i;
-            i += 1;
-            while i < len && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            let var_name: String = chars[start..i].iter().collect();
-            let placeholder = format!("{{{}}}", vars.len());
-            vars.push((placeholder.clone(), var_name));
-            result.push_str(&placeholder);
+        // `__` underlines and `$$` is a dollar sign; neither starts a variable.
+        if matches!(chars[i], '_' | '$') && chars.get(i + 1) == Some(&chars[i]) {
+            result.extend([chars[i]; 2]);
+            i += 2;
             continue;
         }
 
-        // Detect SugarCube temporary variable _varname (at word boundary)
-        if chars[i] == '_' && i + 1 < len && chars[i + 1].is_alphabetic() {
-            // Only treat as variable if at start of text or after whitespace/punctuation
-            let is_word_start = i == 0 || !chars[i - 1].is_alphanumeric();
-            if is_word_start {
-                let start = i;
-                i += 1;
-                while i < len && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                    i += 1;
-                }
-                let var_name: String = chars[start..i].iter().collect();
+        // $varname anywhere, _varname only at the start of a word.
+        if chars[i] == '$' || i == 0 || !chars[i - 1].is_alphanumeric() {
+            if let Some(length) = variable_len(&chars[i..]) {
                 let placeholder = format!("{{{}}}", vars.len());
-                vars.push((placeholder.clone(), var_name));
+                vars.push((placeholder.clone(), chars[i..i + length].iter().collect()));
                 result.push_str(&placeholder);
+                i += length;
                 continue;
             }
         }
@@ -1555,7 +1586,10 @@ impl FormatPlugin for SugarCubePlugin {
                 replacement: if target.link_label {
                     encode_link_label(&pending.translation)
                 } else {
-                    encode_html_entities(&pending.translation)
+                    encode_translation(
+                        &pending.translation,
+                        &content[target.span.start..target.span.end],
+                    )
                 },
             });
             report.strings_written += 1;
@@ -1601,6 +1635,119 @@ fn html_escape_once(s: &str) -> String {
 
 fn encode_link_label(s: &str) -> String {
     html_escape_once(&serde_json::to_string(s).expect("string JSON encoding cannot fail"))
+}
+
+/// Escape a translation so that it shows as written, except for the markup it
+/// copies from the original line.
+fn encode_translation(translation: &str, original: &str) -> String {
+    let markup = escaped_markup(original);
+    let count = |shown: &str| markup.iter().filter(|(other, _)| other == shown).count();
+    let kept: Vec<_> = markup
+        .iter()
+        .filter(|(shown, _)| {
+            // One of these without its pair would format the rest of the passage.
+            !matches!(shown.as_str(), "''" | "\"\"\"")
+                || translation.matches(shown.as_str()).count() == count(shown)
+        })
+        .collect();
+    let mut out = String::new();
+    let mut rest = translation;
+    while let Some(ch) = rest.chars().next() {
+        let length = match kept.iter().find(|(shown, _)| rest.starts_with(shown)) {
+            Some((shown, spelled)) => {
+                out.push_str(spelled);
+                shown.len()
+            }
+            None => {
+                out.push_str(&encode_html_entities(&rest[..ch.len_utf8()]));
+                ch.len_utf8()
+            }
+        };
+        rest = &rest[length..];
+    }
+    out
+}
+
+/// The markup of a line that [`encode_html_entities`] would turn into plain text,
+/// longest first: what the translator sees and how the story file spells it.
+/// Markup made of other characters, such as `//`, is never escaped.
+fn escaped_markup(raw: &str) -> Vec<(String, &str)> {
+    // The text as the browser hands it to SugarCube, with each character's place.
+    let mut text = Vec::new();
+    let mut places = Vec::new();
+    let mut at = 0;
+    while let Some(ch) = raw[at..].chars().next() {
+        let (ch, length) = html_reference(&raw[at..]).unwrap_or((ch, ch.len_utf8()));
+        text.push(ch);
+        places.push(at);
+        at += length;
+    }
+    places.push(raw.len());
+
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let Some(length) = escaped_markup_len(&text[i..]) else {
+            i += 1;
+            continue;
+        };
+        let spelled = &raw[places[i]..places[i + length]];
+        found.push((units_text(&decode_units(spelled, 0)), spelled));
+        i += length;
+    }
+    found.sort_by_key(|(shown, _)| std::cmp::Reverse(shown.len()));
+    found
+}
+
+/// The character and the length of the HTML reference that starts `raw`. Other
+/// named references stay as they are: SugarCube shows them the same way.
+fn html_reference(raw: &str) -> Option<(char, usize)> {
+    let length = raw.bytes().take(10).position(|byte| byte == b';')? + 1;
+    let ch = match &raw[..length] {
+        "&amp;" => '&',
+        "&lt;" => '<',
+        "&gt;" => '>',
+        "&quot;" => '"',
+        "&apos;" => '\'',
+        numeric if numeric.starts_with("&#") => {
+            let decoded = decode_numeric_char_entities(numeric);
+            let mut chars = decoded.chars();
+            chars.next().filter(|_| chars.next().is_none())?
+        }
+        _ => return None,
+    };
+    Some((ch, length))
+}
+
+fn escaped_markup_len(text: &[char]) -> Option<usize> {
+    let starts_with = |at: usize, needle: &str| {
+        needle
+            .chars()
+            .enumerate()
+            .all(|(i, c)| text.get(at + i).is_some_and(|t| t.eq_ignore_ascii_case(&c)))
+    };
+    match text[0] {
+        '\'' => starts_with(0, "''").then_some(2),
+        '"' => starts_with(0, "\"\"\"").then_some(3),
+        // `&nbsp;`, `&#39;`
+        '&' => {
+            let is_name = |c: &&char| c.is_ascii_alphanumeric() || **c == '#';
+            let name = text[1..].iter().take_while(is_name).count();
+            ((2..=9).contains(&name) && text.get(1 + name) == Some(&';')).then_some(name + 2)
+        }
+        '$' | '_' => variable_len(text).filter(|length| text[..*length].contains(&'[')),
+        // `[img[picture.png]]`, `[<img[title|picture.png][passage]]`
+        '[' => {
+            let aligned = usize::from(matches!(text.get(1), Some('<' | '>')));
+            if !starts_with(1 + aligned, "img[") {
+                return None;
+            }
+            let close = (5 + aligned..text.len()).find(|&at| starts_with(at, "]]"))?;
+            let brackets = text[close..].iter().take_while(|c| **c == ']').count();
+            Some(close + brackets)
+        }
+        _ => None,
+    }
 }
 
 fn encode_html_entities(s: &str) -> String {
@@ -2185,6 +2332,33 @@ Visible dialogue.</tw-passagedata>"#
 
         let restored = restore_variables("Hola {0}, ¿cómo estás?", &vars);
         assert_eq!(restored, "Hola $name, ¿cómo estás?");
+    }
+
+    /// The whole expression that SugarCube reads is protected, and nothing else:
+    /// `__` underlines, and a name ends where ASCII ends.
+    #[test]
+    fn protected_variables_are_the_ones_sugarcube_reads() {
+        for (text, protected, variables) in [
+            ("Hi $player.name.", "Hi {0}.", vec!["$player.name"]),
+            ("$name先生、どうぞ", "{0}先生、どうぞ", vec!["$name"]),
+            ("__Do not enter__ $hp", "__Do not enter__ {0}", vec!["$hp"]),
+            ("Pay $5 or $$5", "Pay $5 or $$5", vec![]),
+            (
+                "Meet _npc.first_name now",
+                "Meet {0} now",
+                vec!["_npc.first_name"],
+            ),
+        ] {
+            let (result, map) = protect_variables(text);
+            assert_eq!(result, protected);
+            assert_eq!(
+                map.iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>(),
+                variables
+            );
+            assert_eq!(restore_variables(&result, &map), text);
+        }
     }
 
     #[test]

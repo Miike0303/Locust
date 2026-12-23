@@ -294,6 +294,83 @@ fn fragment_syntax_chars_are_encoded_and_do_not_create_markup() {
 }
 
 #[test]
+fn markup_copied_from_the_original_line_keeps_working() {
+    let rows = [
+        (
+            "&#39;&#39;Stop!&#39;&#39; she says.",
+            "''Stop!'' she says.",
+            "''¡Alto!'' dice.",
+            "&#39;&#39;¡Alto!&#39;&#39; dice.",
+        ),
+        (
+            "''Wait'' here&nbsp;now &amp;hellip;",
+            "''Wait'' here&nbsp;now &hellip;",
+            "''Espera'' aquí&nbsp;mismo &hellip;",
+            "''Espera'' aquí&nbsp;mismo &amp;hellip;",
+        ),
+        (
+            "[img[pics/house.png]] The old house.",
+            "[img[pics/house.png]] The old house.",
+            "[img[pics/house.png]] La casa [vieja].",
+            "[img[pics/house.png]] La casa &amp;#91;vieja&amp;#93;.",
+        ),
+        (
+            "You carry $items[0] and $bag[&quot;gold&quot;].",
+            "You carry $items[0] and $bag[\"gold\"].",
+            "Con $bag[\"gold\"] y $items[0], \"rico\".",
+            "Con $bag[&quot;gold&quot;] y $items[0], &amp;#34;rico&amp;#34;.",
+        ),
+        // Quotes the player reads stay quotes, and one mark that lost its pair
+        // must not turn the rest of the passage bold.
+        (
+            "It isn&#39;t &amp;#39;&amp;#39;bold&amp;#39;&amp;#39;.",
+            "It isn't ''bold''.",
+            "No es ''negrita''.",
+            "No es &amp;#39;&amp;#39;negrita&amp;#39;&amp;#39;.",
+        ),
+        (
+            "''Run!'' he shouts.",
+            "''Run!'' he shouts.",
+            "''¡Corre! grita.",
+            "&amp;#39;&amp;#39;¡Corre! grita.",
+        ),
+    ];
+    let passage = |lines: Vec<&str>| {
+        format!(
+            r#"<tw-passagedata pid="1" name="Start" tags="">{}</tw-passagedata>"#,
+            lines.join("\n")
+        )
+    };
+    let (_dir, path) = write_game(&passage(rows.iter().map(|row| row.0).collect()));
+    let plugin = SugarCubePlugin::new();
+    let mut entries = plugin.extract(&path).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.source.as_str())
+            .collect::<Vec<_>>(),
+        rows.iter().map(|row| row.1).collect::<Vec<_>>()
+    );
+    for (entry, row) in entries.iter_mut().zip(rows) {
+        entry.translation = Some(row.2.into());
+    }
+    let report = plugin.inject(&path, &entries).unwrap();
+    assert_eq!(report.strings_written, rows.len());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        passage(rows.iter().map(|row| row.3).collect())
+    );
+    let shown = plugin.extract(&path).unwrap();
+    assert_eq!(
+        shown
+            .iter()
+            .map(|entry| entry.source.as_str())
+            .collect::<Vec<_>>(),
+        rows.iter().map(|row| row.2).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn whitespace_entities_and_untranslated_bytes_are_preserved() {
     let original = concat!(
         r#"<tw-passagedata pid="6" name="Keep" tags="">"#,
