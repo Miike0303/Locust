@@ -321,11 +321,29 @@ fn is_player_text_line(line: &str) -> bool {
     }
 }
 
-/// Keep ASCII translations in dialogue mode without changing their indentation.
-fn normalize_dialogue_translation(text: &str) -> Cow<'_, str> {
+/// True when the engine replaces part of this line with a variable, such as
+/// `%12`, `?3[1]` or `$name`. A line that starts with a backtick never does.
+fn shows_a_variable(line: &str) -> bool {
+    let line = line.trim_start_matches([' ', '\t']);
+    let mut after_sigil = false;
+    !line.starts_with('`')
+        && line.chars().any(|c| {
+            let variable = after_sigil && (c.is_ascii_alphanumeric() || c == '_');
+            after_sigil = matches!(c, '%' | '?' | '$');
+            variable
+        })
+}
+
+/// Start ASCII translations with the backtick of dialogue mode, without changing
+/// their indentation. Later text needs it too: without the backtick the engine
+/// reads `%`, `?` and `$` as variables and drops the spaces. Translations with
+/// backticks of their own already choose the mode of each part.
+fn normalize_dialogue_translation<'a>(source: &str, text: &'a str) -> Cow<'a, str> {
     let trimmed = text.trim_start_matches([' ', '\t']);
+    let needs_dialogue_mode =
+        !text.contains('`') && trimmed.contains([' ', '%', '?', '$']) && !shows_a_variable(source);
     match trimmed.chars().next() {
-        Some(c) if c.is_ascii() && c != '`' && !text.trim().is_empty() => {
+        Some(c) if (c.is_ascii() || needs_dialogue_mode) && c != '`' => {
             let mut normalized = text.to_owned();
             normalized.insert(text.len() - trimmed.len(), '`');
             Cow::Owned(normalized)
@@ -795,7 +813,10 @@ impl FormatPlugin for NScripterPlugin {
                         if translation.contains('\0') {
                             return Err("embedded_control_char");
                         }
-                        (0..raw.len(), normalize_dialogue_translation(translation))
+                        (
+                            0..raw.len(),
+                            normalize_dialogue_translation(&line, translation),
+                        )
                     };
                     // Identity translations must retain the original CP932 aliases,
                     // even when encoding the same Unicode would choose other bytes.
@@ -1582,6 +1603,45 @@ click"
         }
     }
 
+    /// Without the leading backtick the engine reads `%`, `?` and `$` as
+    /// variables and drops every ordinary space.
+    #[test]
+    fn test_inject_marks_ascii_text_after_a_japanese_first_character() {
+        for (source, translation, expected) in [
+            (
+                "「本当に？」@",
+                "「Are you 100% sure?」@",
+                "`「Are you 100% sure?」@",
+            ),
+            ("　はい@", "　It costs $5@", "`　It costs $5@"),
+            ("`「はい」@", "「Yes, sir」@", "`「Yes, sir」@"),
+            ("「はい」@", "「Yes」@", "「Yes」@"),
+            ("「`A`か」@", "「`A B`?」@", "「`A B`?」@"),
+            // A line that shows a variable must stay out of that mode.
+            ("残り%12個。@", "《%12》 left.@", "《%12》 left.@"),
+            ("「$name」@", "「Mr. $name」@", "「Mr. $name」@"),
+        ] {
+            let dir = tempdir();
+            write_0_txt(dir.path(), &format!("「前」@\n{source}\n"));
+            let plugin = NScripterPlugin::new();
+            let mut row = StringEntry::new("0.txt#1", source, dir.path().join("0.txt"));
+            row.id = plugin
+                .extract(dir.path())
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.source == source)
+                .map_or(row.id, |entry| entry.id);
+            row.translation = Some(translation.into());
+            let report = plugin.inject(dir.path(), &[row]).unwrap();
+            assert_eq!(report.strings_written, 1, "{translation}: {report:?}");
+            assert_eq!(
+                fs::read(dir.path().join("0.txt")).unwrap(),
+                encode_sjis_fixture(&format!("「前」@\n{expected}\n")),
+                "{translation}"
+            );
+        }
+    }
+
     #[test]
     fn test_inject_refuses_empty_and_whitespace_translations_dropping_wait() {
         for translation in ["", "   ", "\t", " \t ", " \t\n"] {
@@ -1819,7 +1879,7 @@ click"
                     prefix,
                     encode_sjis_fixture(&format!(
                         "{}\n; tail\r\n",
-                        normalize_dialogue_translation(translation)
+                        normalize_dialogue_translation(source, translation)
                     )),
                 ]
                 .concat();
