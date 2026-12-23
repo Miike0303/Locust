@@ -1241,7 +1241,7 @@ export const es: Record<keyof typeof en, string> = {
   "patch.recordedLangsEmpty": "Aún no hay registro — ejecute Inyectar primero.",
   "patch.recordedUnspecified": "sin idioma",
   "patch.pristine": "Hashes prístinos",
-  "patch.pristineHint": "Incluye huellas de los archivos originales. Recupera el respaldo de la inyección registrada, incluso después de reiniciar la app. Puede elegir otra carpeta prístina abajo. Si el respaldo registrado falta o está alterado, el empaquetado se detiene.",
+  "patch.pristineHint": "Incluye huellas de los archivos originales. Sin ellas, quien juega no puede comprobar que el parche corresponde a su juego y debe confirmar la instalación a mano. Recupera el respaldo de la inyección registrada, incluso después de reiniciar la app. Puede elegir otra carpeta prístina abajo. Si el respaldo registrado falta o está alterado, el empaquetado se detiene.",
   "patch.pristinePath": "Carpeta de juego prístina",
   "patch.pristinePathHint": "Opcional. Una copia intacta del juego, usada en lugar de la copia de Locust al calcular las huellas originales.",
   "patch.pristinePathPlaceholder": "Carpeta de una copia sin parche del juego…",

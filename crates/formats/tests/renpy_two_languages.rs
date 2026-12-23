@@ -6,7 +6,7 @@ use std::sync::Arc;
 use locust_core::backup::BackupManager;
 use locust_core::database::Database;
 use locust_core::extraction::{FormatPlugin, FormatRegistry, MultiLangInjector, MultiLangReport};
-use locust_core::injection_transaction::write_files_and_record_under_lock;
+use locust_core::injection_transaction::{has_original_backup, write_files_and_record_under_lock};
 use locust_core::models::OutputMode;
 use locust_core::patch::GameLock;
 use locust_formats::renpy::RenPyPlugin;
@@ -87,6 +87,29 @@ async fn a_language_can_be_added_again_after_another_one() {
         picker.contains("\"es\"") && picker.contains("\"fr\""),
         "{picker}"
     );
+}
+
+#[tokio::test]
+async fn the_backup_of_a_second_language_is_not_the_original_game() {
+    let temp = game();
+    let spanish = Project::new(temp.path(), "es");
+    let french = Project::new(temp.path(), "fr");
+    let is_original = |project: &Project| {
+        let recording = project.db.get_injection(Some(project.language));
+        has_original_backup(&recording.unwrap().unwrap(), &project.backups)
+    };
+    for (project, original) in [(&spanish, true), (&french, false), (&spanish, true)] {
+        project.add().await;
+        assert_eq!(is_original(project), original, "{}", project.language);
+    }
+    let recording = spanish.db.get_injection(Some("es")).unwrap().unwrap();
+    std::fs::remove_dir_all(
+        temp.path()
+            .join("backups")
+            .join(recording.pristine_backup.unwrap().id),
+    )
+    .unwrap();
+    assert!(!is_original(&spanish));
 }
 
 #[tokio::test]

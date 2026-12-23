@@ -592,6 +592,36 @@ async function flushEffects() {
   }
 }
 
+test("Pack includes the original hashes by default only when their backup is recorded", async () => {
+  const box = () => nodes(render()).filter(node => node.type === "label" && text(node).startsWith(t("patch.pristine")))
+    .flatMap(nodes).find(node => node.type === "input" && node.props.type === "checkbox");
+  const pack = async () => {
+    const output = nodes(render()).find(node => node.type === "input" && node.props.placeholder === t("patch.outputPlaceholder"));
+    output.props.onChange({ target: { value: "/patch.zip" } });
+    await button(t("patch.packBtn"), 1).props.onClick();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return [...calls].reverse().find(call => call.url.endsWith("/patch/pack"))!.body;
+  };
+  try {
+    for (const recorded of [true, false]) {
+      reset("en");
+      recordingsEmpty = !recorded;
+      h.values = []; h.runEffects = true; h.effectDeps = [];
+      renderOptions = { defaultGamePath: "/game", initialTab: "pack", allowPack: true };
+      await flushEffects();
+      assert.equal(box().props.checked, recorded);
+      if (!recorded) continue;
+      assert.equal((await pack()).pristine, true);
+      box().props.onChange({ target: { checked: false } });
+      await flushEffects();
+      assert.equal(box().props.checked, false, "the user's choice stays");
+      assert.equal((await pack()).pristine, false);
+    }
+  } finally {
+    h.runEffects = false; h.effects = []; h.effectDeps = []; renderOptions = {}; recordingsEmpty = false;
+  }
+});
+
 for (const root of ["/copies/game.pck-es", "/shared"]) test(`Godot pack uses recorded ${root} root; apply requires an explicit directory and preserves cancellation`, async () => {
   recordedRoot = root;
   reset("en");

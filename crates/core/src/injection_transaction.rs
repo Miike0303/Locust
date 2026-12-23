@@ -6,6 +6,7 @@
 //! costs a full work copy plus changed-file originals, in addition to the legacy
 //! user backup. No hardlinks are used. Recovery never writes a project database.
 use crate::{
+    backup::BackupManager,
     database::sha256_file,
     error::{LocustError, Result},
     extraction::InjectionReport,
@@ -941,6 +942,49 @@ pub fn game_status(game_path: &Path) -> Result<GameInjectionStatus> {
         injections,
         injection_pending: active.is_some_and(|op| op.phase.pending().is_some()),
     })
+}
+
+/// Whether the backup recorded for a translation is still there and has the files of
+/// the game as they were before any injection. The backup of a second language
+/// contains what the first one added, so its hashes would not fit a clean game.
+pub fn has_original_backup(
+    recording: &crate::database::InjectionRecording,
+    fallback_store: &BackupManager,
+) -> bool {
+    let check = || -> Result<bool> {
+        let Some(backup) = &recording.pristine_backup else {
+            return Ok(false);
+        };
+        let recorded_store = backup.storage_root.clone().map(BackupManager::new);
+        let store = recorded_store.as_ref().unwrap_or(fallback_store);
+        let backups = store.list_backups()?;
+        let Some(entry) = backups.iter().find(|entry| entry.id == backup.id) else {
+            return Ok(false);
+        };
+        let files: BTreeSet<_> = recording
+            .files
+            .iter()
+            .map(|file| output_key(Path::new(&file.rel)))
+            .collect();
+        let root = root_for(&backup.source_path)?;
+        let mut operations = committed_generations(&root)?;
+        operations.extend(generations_in(&root, false, Phase::FilesCompleted)?);
+        Ok(!operations
+            .iter()
+            .filter(|operation| {
+                operation
+                    .plan
+                    .prepared_at
+                    .is_none_or(|time| time < entry.created_at)
+            })
+            .any(|operation| {
+                operation.plan.files.iter().any(|change| {
+                    let key = output_key(Path::new(&change.path));
+                    files.contains(&key) && !operation.restored.contains(&key)
+                })
+            }))
+    };
+    check().unwrap_or(false)
 }
 
 /// Check the files recorded for one added language. Adding or registering another

@@ -1262,7 +1262,7 @@ export const en = {
   "patch.recordedLangsEmpty": "Nothing recorded yet — run Inject first.",
   "patch.recordedUnspecified": "unspecified",
   "patch.pristine": "Pristine hashes",
-  "patch.pristineHint": "Include fingerprints of the original files so anyone applying the patch gets the strictest safety checks. Uses the verified original backup associated with the recorded injection, even after restarting, or the pristine folder below if you pick one. Fails if that backup is missing or damaged.",
+  "patch.pristineHint": "Include fingerprints of the original files so anyone applying the patch gets the strictest safety checks. Without them, a player cannot check that the patch fits the game and has to confirm the installation by hand. Uses the verified original backup associated with the recorded injection, even after restarting, or the pristine folder below if you pick one. Fails if that backup is missing or damaged.",
   "patch.pristinePath": "Pristine game folder",
   "patch.pristinePathHint": "Optional. An untouched copy of the game, used instead of Locust's backup when computing original hashes.",
   "patch.pristinePathPlaceholder": "Folder of an unpatched copy of the game…",

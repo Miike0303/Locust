@@ -561,7 +561,7 @@ pub(crate) async fn patch_pack(
 pub(crate) struct PatchRecordingsResponse {
     /// Named keys first; JSON `null` is the language-unspecified recording.
     languages: Vec<Option<String>>,
-    /// Provenance is recorded; the payload is verified again when packing.
+    /// Languages whose backup has the original game; it is verified when packing.
     pristine_languages: Vec<Option<String>>,
     /// Actual output roots, keyed by language (empty key for unspecified).
     roots: std::collections::HashMap<String, PathBuf>,
@@ -591,10 +591,18 @@ pub(crate) async fn patch_recordings(
             .get_injection(language.as_deref())
             .map_err(map_patch_err)?
         {
-            roots.insert(language.clone().unwrap_or_default(), record.root);
-            if record.pristine_backup.is_some() {
+            let backups = state.backup_manager.clone();
+            let (original, root) = tokio::task::spawn_blocking(move || {
+                let original =
+                    locust_core::injection_transaction::has_original_backup(&record, &backups);
+                (original, record.root)
+            })
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            if original {
                 pristine_languages.push(language.clone());
             }
+            roots.insert(language.clone().unwrap_or_default(), root);
         }
     }
     Ok(Json(PatchRecordingsResponse {

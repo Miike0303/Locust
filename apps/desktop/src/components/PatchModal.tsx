@@ -20,7 +20,7 @@ import { ApiError, localizeApiError } from "../lib/apiError";
 import { useT } from "../lib/i18n";
 import { MODAL_BACKDROP_CLASS, MODAL_HEADER_CLASS, MODAL_BODY_CLASS, MODAL_FOOTER_CLASS, modalPanelClass, useModalA11y } from "../lib/modalA11y";
 import { defaultEntryPath, patchPublishFields, publishCommand } from "../lib/patchPublish";
-import { canPackFromRecordings, preferredPackLang, type RecordedLang } from "../lib/patchRecordings";
+import { canPackFromRecordings, isPackLangSelected, preferredPackLang, type RecordedLang } from "../lib/patchRecordings";
 import {
 	isHttpPatchUrl,
 	loadRememberedPatchSource,
@@ -116,8 +116,10 @@ export default function PatchModal({
 	const [languages, setLanguages] = useState("");
 	const [recordings, setRecordings] = useState<RecordedLang[]>([]);
 	const [pristineRecordings, setPristineRecordings] = useState<RecordedLang[]>([]);
-	const [pristine, setPristine] = useState(false);
+	const [pristineChoice, setPristine] = useState<boolean | null>(null);
 	const [pristinePath, setPristinePath] = useState("");
+	// Until the user decides: whenever the originals of this translation are backed up.
+	const pristine = pristineChoice ?? pristineRecordings.some((lang) => isPackLangSelected(languages, lang));
 	const [force, setForce] = useState(false);
 	const [confirmLegacy, setConfirmLegacy] = useState(false);
 	const [dryRun, setDryRun] = useState(false);
@@ -173,7 +175,8 @@ export default function PatchModal({
 		setRecordings([]);
 		setPristineRecordings([]);
 		setRecordingRoots({});
-		if (initialBackupId) { setPristine(true); setPristinePath(""); }
+		setPristine(initialBackupId ? true : null);
+		setPristinePath("");
 		if (initialZipPath) { setZipPath(initialZipPath); setZipUrl(""); setVerify(null); setApplyResult(null); }
 		setTab(allowPack ? initialTab : "apply");
 		setError(null);
