@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::{
-    err, run_owned_project_operation, try_project_operation, ApiError, AppState,
+    err, run_blocking, run_owned_project_operation, try_project_operation, ApiError, AppState,
     INJECT_EMPTY_LANGUAGES_MESSAGE,
 };
 
@@ -114,23 +114,28 @@ async fn inject_owned(
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
     let languages = req.languages.clone();
-    let report = injector
-        .inject_with_options(
+    let require_binary_slot_fit = req.require_binary_slot_fit;
+    // Backing up, copying and writing a game takes minutes without an await.
+    let runtime = tokio::runtime::Handle::current();
+    let report = run_blocking(move || {
+        runtime.block_on(injector.inject_with_options(
             &PathBuf::from(&req.project_path),
             &req.format_id,
             locust_core::extraction::MultiLangInjectionOptions {
                 mode,
-                require_binary_slot_fit: req.require_binary_slot_fit,
+                require_binary_slot_fit,
             },
             req.languages,
             req.output_dir.map(PathBuf::from),
             tx,
-        )
-        .await
+        ))
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| {
             // Only the new count-only core refusal is a 422. Other injection
             // errors retain their existing status and diagnostic contract.
-            let capacity_refusal = req.require_binary_slot_fit
+            let capacity_refusal = require_binary_slot_fit
                 && matches!(&e, locust_core::error::LocustError::InjectionError(message)
                     if message.strip_suffix(" translation(s) exceed known binary slot capacity; Replace is refused before backup or output; run validation and resolve the capacity issues")
                         .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())));
@@ -363,6 +368,30 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn copying_a_game_leaves_the_runtime_free() {
+        let mut state = create_test_state();
+        let root = state.config_path.parent().unwrap().to_path_buf();
+        let game = root.join("game");
+        std::fs::create_dir(&game).unwrap();
+        std::fs::write(game.join("story.bin"), b"original").unwrap();
+        let mut registry = FormatRegistry::new();
+        registry.register(Box::new(CapacitySentinel));
+        let mutable = Arc::get_mut(&mut state).unwrap();
+        mutable.format_registry = Arc::new(registry);
+        mutable.backup_manager = Arc::new(BackupManager::new(root.join("backups")));
+        mark_project_open(&state).await;
+        let row = translated("slot", "abc", "story.bin", "fit");
+        state.db.save_entries(&[row]).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "project_path": game, "format_id": "capacity-sentinel",
+            "languages": ["es"], "output_dir": root.join("output"),
+        }))
+        .unwrap();
+        assert!(leaves_the_runtime_free(inject_owned(state.clone(), request)).await);
+        assert!(state.db.get_injection(Some("es")).unwrap().is_some());
     }
 
     #[tokio::test]
