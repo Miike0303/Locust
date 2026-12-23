@@ -119,9 +119,16 @@ export function createTranslationJobConnection(opts: {
   };
 }
 
-export function hasUnresolvedBatchFailures(failedBatches: number, translated: number, total: number): boolean {
+/** `remaining` is the job's final pending count and is authoritative across
+ * provider fallbacks: `total` is only the last provider's share, while
+ * `translated` adds up every provider. Older servers omit it. */
+export function hasUnresolvedBatchFailures(
+  failedBatches: number, translated: number, total: number, remaining?: number,
+): boolean {
+  if (failedBatches === 0) return false;
+  if (remaining !== undefined) return remaining > 0;
   // Fallback providers can recover failed batches; an unknown total cannot prove recovery.
-  return failedBatches > 0 && !(total > 0 && translated >= total);
+  return !(total > 0 && translated >= total);
 }
 
 export function setTranslationModalOpen(open: boolean): void {
@@ -255,15 +262,11 @@ export function attachTranslationJob(opts: {
     onCompleted: (e) => {
       if (finished) return;
       finished = true;
-      // The final pending count is authoritative across provider fallbacks.
-      // Older servers omit it, so retain the progress-total inference for them.
       const pending = (e.remaining ?? 0) > 0;
       const pendingGuidance = pending ? ` ${t("translate.pendingRetryHint")}` : "";
-      const unresolvedFailures = e.remaining !== undefined
-        ? batchFailures.count > 0 && pending
-        : hasUnresolvedBatchFailures(
-          batchFailures.count, e.total_translated, useEditorStore.getState().jobSnapshot?.total ?? 0,
-        );
+      const unresolvedFailures = hasUnresolvedBatchFailures(
+        batchFailures.count, e.total_translated, useEditorStore.getState().jobSnapshot?.total ?? 0, e.remaining,
+      );
       const totalFailure = unresolvedFailures && e.total_translated === 0;
       patchSnapshot({
         done: !totalFailure,

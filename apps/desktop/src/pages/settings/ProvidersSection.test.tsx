@@ -109,6 +109,34 @@ test("without a saved key there is nothing to remove", () => {
   assert.equal(keyInput().props.placeholder, t("settings.providers.enterApiKey"));
 });
 
+const modelInput = () => render().find(node => node.props?.id === "provider-openai-model");
+const offeredModels = () => render()
+  .filter(node => node.type === "option").map(node => node.props.value as string);
+
+test("the model field shows a saved model that Locust does not list", () => {
+  h.config.providers.openai = { model: "my-fine-tuned-model" };
+  assert.equal(modelInput().type, "input");
+  assert.equal(modelInput().props.defaultValue, "my-fine-tuned-model");
+});
+
+test("without a saved model the field names the default instead of selecting one", () => {
+  assert.equal(modelInput().props.defaultValue, "");
+  assert.equal(modelInput().props.placeholder, "gpt-4o-mini");
+});
+
+test("only a changed model is saved", async () => {
+  h.config.providers.openai = { model: "gpt-6-luna" };
+  for (const value of ["gpt-6-luna", " gpt-6-luna ", "", "  "]) await modelInput().props.onBlur({ target: { value } });
+  assert.deepEqual(h.saves, []);
+  await modelInput().props.onBlur({ target: { value: " gpt-6.2-sol " } });
+  assert.deepEqual(h.saves, [{ providers: { openai: { model: "gpt-6.2-sol" } } }]);
+});
+
+test("models that were shut down are not offered", () => {
+  assert.ok(offeredModels().includes("gpt-6-luna"));
+  assert.ok(!offeredModels().includes("gpt-4-turbo"));
+});
+
 test("labels name their inputs", () => {
   const tree = render();
   const label = tree.find(node => node.type === "label" && text(node) === t("settings.providers.apiKey"));

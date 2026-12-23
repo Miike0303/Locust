@@ -258,6 +258,7 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
         let failedBatches = 0;
         let lastBatchReason = "";
         let translated = 0;
+        let remaining: number | undefined;
         const updateProgress = (completed: number, total: number, costSoFar: number, costIsComplete: boolean) => {
           updateItem({ progress: { completed, total, costSoFar, costIsComplete, startedAt: get().items.find((i) => i.id === item.id)?.progress.startedAt ?? null } });
           set((s) => ({
@@ -282,8 +283,9 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
             },
             onCompleted: (e) => {
               translated = e.total_translated;
-              updateProgress(translated,
-                get().items.find((i) => i.id === item.id)?.progress.total ?? result.total_strings,
+              remaining = e.remaining;
+              updateProgress(translated, remaining !== undefined ? translated + remaining
+                : get().items.find((i) => i.id === item.id)?.progress.total ?? result.total_strings,
                 e.total_cost, e.cost_is_complete === true);
             },
           });
@@ -300,7 +302,7 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
         }
 
         const total = get().items.find((i) => i.id === item.id)?.progress.total ?? 0;
-        if (hasUnresolvedBatchFailures(failedBatches, translated, total)) {
+        if (hasUnresolvedBatchFailures(failedBatches, translated, total, remaining)) {
           // Use the terminal translated count, not interim fallback progress.
           const partial = translated > 0;
           if (partial) partialItemIds.add(item.id);
@@ -458,6 +460,7 @@ async function resumeOwnedJob(owner: QueueJobOwner): Promise<void> {
   let failedBatches = 0;
   let lastBatchReason = "";
   let translated = 0;
+  let remaining: number | undefined;
   const updateProgress = (completed: number, total: number, costSoFar: number, costIsComplete: boolean) => {
     const current = useQueueStore.getState().items.find(i => i.id === item.id);
     if (!current) return;
@@ -476,7 +479,9 @@ async function resumeOwnedJob(owner: QueueJobOwner): Promise<void> {
       onBatchFailed: e => { failedBatches++; lastBatchReason = localizeApiError(e.error); },
       onCompleted: e => {
         translated = e.total_translated;
-        updateProgress(translated, useQueueStore.getState().items.find(i => i.id === item.id)?.progress.total ?? item.progress.total,
+        remaining = e.remaining;
+        updateProgress(translated, remaining !== undefined ? translated + remaining
+          : useQueueStore.getState().items.find(i => i.id === item.id)?.progress.total ?? item.progress.total,
           e.total_cost, e.cost_is_complete === true);
         resolve();
       },
@@ -492,7 +497,7 @@ async function resumeOwnedJob(owner: QueueJobOwner): Promise<void> {
     if (useQueueStore.getState().cancelRequested) patchQueueItem(item.id, { status: "cancelled", error: null });
     else {
       const total = useQueueStore.getState().items.find(i => i.id === item.id)?.progress.total ?? 0;
-      if (hasUnresolvedBatchFailures(failedBatches, translated, total)) {
+      if (hasUnresolvedBatchFailures(failedBatches, translated, total, remaining)) {
         const summary = t(translated > 0 ? "queue.completedWithErrors" : "queue.translationFailed", {
           name: item.projectName, translated, count: failedBatches,
         });

@@ -17,6 +17,7 @@ import {
   formatPickerPathFromState,
   isDetectionFailure,
   openDbCanConfirm,
+  openProjectTransition,
   projectFromOpenResponse,
   projectOpenHttpBody,
   projectOpenTauriArgs,
@@ -24,6 +25,9 @@ import {
   pickGameSource,
   shouldOpenProjectDb,
 } from "./openProjectFlow.ts";
+import { ApiError } from "./apiError.ts";
+import { draftProjectKey, isProjectScopedQueryEnabled } from "./projectScope.ts";
+import { useProjectStore } from "../stores/projectStore.ts";
 
 const assert = {
   equal(actual: unknown, expected: unknown, message?: string) {
@@ -143,6 +147,8 @@ const h = {
   calls: [] as unknown[][],
   preflight: resumed as Record<string, unknown>,
   error: null as Error | null,
+  openError: null as Error | null,
+  current: null as unknown,
 };
 (globalThis as any).__resumeFlow = h;
 registerHooks({
@@ -156,7 +162,8 @@ registerHooks({
         const h=globalThis.__resumeFlow;
         const outcome=${JSON.stringify(outcome)};
         export async function preflightProjectOpen(...args){h.calls.push(['preflight',...args]);if(h.error)throw h.error;return h.preflight;}
-        export async function openProject(...args){h.calls.push(['extract',...args]);return outcome;}
+        export async function openProject(...args){h.calls.push(['extract',...args]);if(h.openError)throw h.openError;return outcome;}
+        export async function getCurrentProject(){h.calls.push(['current']);if(h.current instanceof Error)throw h.current;return h.current;}
         export async function resumeProject(...args){h.calls.push(['resume',...args]);if(h.error)throw h.error;return outcome;}
         export async function openProjectDb(...args){h.calls.push(['open-db',...args]);return outcome;}
       ` };
@@ -181,6 +188,7 @@ function deps(choice: ProjectOpenChoice): Parameters<typeof completeOpenProject>
 }
 function reset(preflight: Record<string, unknown> = resumed) {
   h.calls = []; h.preflight = preflight; h.error = null;
+  h.openError = null; h.current = null;
 }
 
 for (const route of ["extract", "resume", "refresh", "legacy-recent", "saved-db"] as const) {
@@ -263,6 +271,44 @@ test("confirmation drift failure never falls back to extraction or changes proje
   };
   await nodeAssert.rejects(completeOpenProject("/selected", undefined, options), /Physical member drift/);
   nodeAssert.deepEqual(h.calls.map(c => c[0]), ["preflight", "choose", "resume"]);
+});
+
+for (const [name, openError, current, usable] of [
+  ["a refused open keeps the open project usable", new ApiError("409: project operation in progress"), "same", true],
+  ["an open the backend never answered keeps reads disabled", new Error("Cannot reach the backend"), "same", false],
+  ["reads stay disabled when the backend holds another project", new ApiError("400: invalid path"), "other", false],
+  ["reads stay disabled when the backend has no project", new ApiError("400: invalid path"), null, false],
+  ["reads stay disabled when the backend cannot say", new ApiError("400: invalid path"), new Error("down"), false],
+] as const) {
+  test(name, async () => {
+    reset({ kind: "extract" });
+    const open = projectFromOpenResponse(outcome);
+    useProjectStore.getState().setProject(open);
+    h.openError = openError;
+    h.current = current === "same" ? { ...open }
+      : current === "other" ? { ...open, database_path: "/games/other.locust.db" }
+      : current;
+    await nodeAssert.rejects(completeOpenProject("/selected", undefined, deps("resume")), openError);
+    nodeAssert.equal(isProjectScopedQueryEnabled(draftProjectKey(open)), usable);
+    nodeAssert.deepEqual(useProjectStore.getState().project, open);
+    useProjectStore.getState().clearProject();
+  });
+}
+
+test("a refused open waits for the open still running before it enables reads", async () => {
+  reset();
+  const open = projectFromOpenResponse(outcome);
+  const key = draftProjectKey(open);
+  useProjectStore.getState().setProject(open);
+  h.current = open;
+  let fail!: (error: Error) => void;
+  const running = openProjectTransition(() => new Promise((_, reject) => { fail = reject; }));
+  await nodeAssert.rejects(openProjectTransition(async () => { throw new ApiError("409: busy"); }));
+  nodeAssert.equal(isProjectScopedQueryEnabled(key), false);
+  fail(new ApiError("400: invalid path"));
+  await nodeAssert.rejects(running);
+  nodeAssert.equal(isProjectScopedQueryEnabled(key), true);
+  useProjectStore.getState().clearProject();
 });
 
 test("unrecognized preflight never opens a project", async () => {

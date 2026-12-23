@@ -26,6 +26,8 @@ interface EditorStore {
   /** Unique entry ids from the last Validate "Review in Editor" action. */
   validationWorklist: string[] | null;
   validationWorklistIndex: number;
+  /** Forget what belongs to the previous project; a running job is kept. */
+  resetView: () => void;
   setFilter: (f: Partial<StringFilter>) => void;
   setSelected: (id: string | null) => void;
   setJob: (jobId: string | null) => void;
@@ -37,14 +39,19 @@ interface EditorStore {
   stepValidationWorklist: (delta: number) => void;
 }
 
-export const useEditorStore = create<EditorStore>((set) => ({
+const emptyView = () => ({
   filter: { limit: 100, offset: 0 },
   selectedEntryId: null,
+  validationWorklist: null,
+  validationWorklistIndex: 0,
+});
+
+export const useEditorStore = create<EditorStore>((set) => ({
+  ...emptyView(),
   jobId: null,
   isTranslating: false,
   jobSnapshot: null,
-  validationWorklist: null,
-  validationWorklistIndex: 0,
+  resetView: () => set(emptyView()),
   setFilter: (f) => set((s) => ({ filter: { ...s.filter, ...f } })),
   setSelected: (id) => set({ selectedEntryId: id }),
   setJob: (jobId) => set({ jobId }),

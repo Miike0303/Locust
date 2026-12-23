@@ -15,7 +15,7 @@ const h = {
   calls: [] as string[], toasts: [] as unknown[][],
   logs: [] as unknown[][], jobError: null as string | null,
   connectedIds: [] as string[], manualSockets: false, cancelledIds: [] as string[], cancelError: null as Error | null,
-  batchErrors: [] as string[], translated: 1, progressTotal: 100, onJob: () => {},
+  batchErrors: [] as string[], translated: 1, remaining: undefined as number | undefined, progressTotal: 100, onJob: () => {},
   openedPaths: [] as string[], onOpen: async (_path: string) => {},
   preflight: { kind: "resume_available", database_path: "/fixture/game.locust.db", project_path: "/fixture/game", format_id: "renpy" } as ProjectOpenPreflight,
 };
@@ -58,7 +58,7 @@ class JobSocket {
       h.onJob();
       this.emit(h.jobError !== null
         ? { type: "failed", error: h.jobError }
-        : { type: "completed", total_translated: h.translated, total_cost: 0.25, cost_is_complete: true, duration_secs: 1 });
+        : { type: "completed", total_translated: h.translated, remaining: h.remaining, total_cost: 0.25, cost_is_complete: true, duration_secs: 1 });
     });
   }
   emit(data: unknown) { this.onmessage?.({ data: JSON.stringify(data) }); }
@@ -99,7 +99,7 @@ beforeEach(() => {
   project.getState().setProject(originalProject);
   h.connectedIds = []; h.manualSockets = false; h.cancelledIds = []; h.cancelError = null; JobSocket.instances = [];
   h.calls = []; h.toasts = []; h.logs = []; h.jobError = null; h.openedPaths = [];
-  h.batchErrors = []; h.translated = 1; h.progressTotal = 100; h.onJob = () => {};
+  h.batchErrors = []; h.translated = 1; h.remaining = undefined; h.progressTotal = 100; h.onJob = () => {};
   h.onOpen = async () => {};
   h.preflight = { kind: "resume_available", database_path: "/fixture/game.locust.db", project_path: "/fixture/game", format_id: "renpy" };
   setLocale("en");
@@ -210,6 +210,34 @@ test("queue keeps unknown diagnostics and stream-loss localization", async () =>
     assert.equal(queue.getState().items[0].error, raw === "ws.jobStreamLost" ? t("ws.jobStreamLost") : raw);
     assert.equal(h.logs.filter(([, , detail]) => detail === raw).length, 1);
   }
+});
+
+test("queue reports rows still pending after a fallback that only covered part of them", async () => {
+  // 1,000 rows: the first provider failed 400 of them and the fallback, whose
+  // own total is those 400, translated 320. The job total adds both providers.
+  h.preflight = { kind: "extract" };
+  h.batchErrors = ["provider unavailable"];
+  h.progressTotal = 400; h.translated = 920; h.remaining = 80;
+  queue.getState().addItem("/fixture/game");
+  await queue.getState().startQueue();
+  const item = queue.getState().items[0];
+  assert.equal(item.status, "error");
+  assert.ok(item.error?.includes(t("queue.completedWithErrors", { name: "Fixture", translated: 920, count: 1 })));
+  assert.equal(item.progress.completed, 920);
+  assert.equal(item.progress.total, 1000);
+  assert.ok(!h.toasts.some(([severity]) => severity === "success"));
+  assert.ok(!h.calls.includes("validate"));
+});
+
+test("queue completes when no row is pending although a provider pass reported a larger total", async () => {
+  // Rows approved by hand while the job ran: nothing is left for a retry.
+  h.preflight = { kind: "extract" };
+  h.batchErrors = ["provider unavailable"];
+  h.progressTotal = 100; h.translated = 98; h.remaining = 0;
+  queue.getState().addItem("/fixture/game");
+  await queue.getState().startQueue();
+  assert.equal(queue.getState().items[0].status, "done");
+  assert.ok(h.calls.includes("validate"));
 });
 
 for (const locale of ["en", "es"] as const) {
