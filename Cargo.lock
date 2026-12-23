@@ -3444,6 +3444,7 @@ dependencies = [
  "hex",
  "keyring",
  "libc",
+ "md-5",
  "quick-xml",
  "rusqlite",
  "semver",

@@ -729,6 +729,7 @@ fn preview_created_outputs(
     let originals: BTreeSet<_> = inventory.keys().map(|p| output_key(p)).collect();
     let mut removals = BTreeMap::new();
     let mut directories = Vec::new();
+    let mut compiled = Vec::new();
     let mut walk = WalkDir::new(target)
         .follow_links(false)
         .min_depth(1)
@@ -777,7 +778,16 @@ fn preview_created_outputs(
             continue;
         }
         if !outputs.files.contains(&key) {
-            preview.keep(relative, "no recorded Locust creation after this backup");
+            // Ren'Py compiles `a.rpy` to `a.rpyc` and loads it without its source.
+            if relative.extension().is_some_and(|ext| ext == "rpyc")
+                && outputs
+                    .files
+                    .contains(&output_key(&relative.with_extension("rpy")))
+            {
+                compiled.push(relative);
+            } else {
+                preview.keep(relative, "no recorded Locust creation after this backup");
+            }
             continue;
         }
         checked_absolute(entry.path())?;
@@ -792,6 +802,18 @@ fn preview_created_outputs(
             preview.keep(relative, "file is read-only");
         } else {
             removals.insert(relative, current);
+        }
+    }
+    for relative in compiled {
+        let source = relative.with_extension("rpy");
+        let path = target.join(&relative);
+        if !removals.contains_key(&source) {
+            preview.keep(relative, "its script is not removed");
+        } else if fs::metadata(&path)?.permissions().readonly() {
+            preview.keep(relative, "file is read-only");
+        } else {
+            checked_absolute(&path)?;
+            removals.insert(relative, sha256_file(&path)?);
         }
     }
     preview.removed = removals.keys().cloned().collect();
@@ -1394,7 +1416,8 @@ impl BackupManager {
             }
         }
         preview.removed.clear();
-        for (relative, expected) in removals {
+        // A compiled script before its source, so that a stopped restore can go on.
+        for (relative, expected) in removals.into_iter().rev() {
             let dest = target.join(&relative);
             checked_absolute(&dest)?;
             // Recheck against edits by non-cooperating writers after preflight.
@@ -1413,6 +1436,7 @@ impl BackupManager {
                 preview.removed.push(relative);
             }
         }
+        preview.removed.reverse();
         let directories = std::mem::take(&mut preview.removed_directories);
         for relative in directories {
             let dest = target.join(&relative);
@@ -2506,6 +2530,50 @@ mod tests {
         );
         assert!(!game.join("tl/en/clean.rpy").exists());
         assert!(game.join("tl/en").is_dir(), "non-empty directory must stay");
+    }
+
+    #[test]
+    fn restore_removes_what_renpy_compiled_from_the_created_scripts() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("script.rpy"), "original").unwrap();
+        fs::write(game.join("script.rpyc"), "compiled original").unwrap();
+        let manager = BackupManager::new(temp.path().join("backups"));
+        let backup = c127_inject(
+            &manager,
+            &game,
+            &[
+                ("script.rpy", "changed"),
+                ("tl/es/script.rpy", "translation"),
+                ("tl/es/mine.rpy", "translation"),
+                ("picker.rpy", "picker"),
+            ],
+        );
+        // The game compiles every script; the user changes one and adds another.
+        for name in ["script", "tl/es/script", "tl/es/mine", "picker", "other"] {
+            fs::write(game.join(name).with_extension("rpyc"), "compiled").unwrap();
+        }
+        fs::write(game.join("tl/es/mine.rpy"), "my own words").unwrap();
+        fs::remove_file(game.join("picker.rpy")).unwrap();
+
+        let preview = manager.preview_restore(&backup.id).unwrap();
+        let expected = ["tl/es/script.rpy", "tl/es/script.rpyc"];
+        assert_eq!(preview.removed, expected.map(PathBuf::from));
+        let report = manager.restore_with_report(&backup.id).unwrap();
+        assert_eq!(report.removed, preview.removed);
+        for (name, left) in [
+            ("picker.rpyc", true),
+            ("tl/es/script.rpyc", false),
+            ("tl/es/mine.rpyc", true),
+            ("other.rpyc", true),
+        ] {
+            assert_eq!(game.join(name).exists(), left, "{name}");
+        }
+        assert_eq!(
+            fs::read_to_string(game.join("script.rpyc")).unwrap(),
+            "compiled original"
+        );
     }
 
     #[test]

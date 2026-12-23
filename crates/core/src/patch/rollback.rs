@@ -37,13 +37,82 @@ pub struct RollbackReport {
 /// Roll a game back using the backup manifest as the sole restore authority.
 pub fn rollback(game_root: &Path, opts: RollbackOptions) -> Result<RollbackReport> {
     let game_lock = super::lock::GameLock::acquire(game_root)?;
-    rollback_under_lock(&game_lock, opts)
+    let compiled = compiled_scripts(game_lock.root());
+    let mut report = rollback_under_lock(&game_lock, opts)?;
+    for (relative, ours) in compiled {
+        let path = game_lock.root().join(&relative);
+        if path.with_extension("rpy").exists() || !path.exists() {
+            continue; // the script stays, or the patch had this file itself
+        }
+        let shown = relative.to_string_lossy().replace('\\', "/");
+        report
+            .messages
+            .push(match ours.then(|| fs::remove_file(&path)) {
+                Some(Ok(())) => format!("removed {shown}, compiled by the game from the patch"),
+                Some(Err(error)) => format!("could not remove {shown}: {error}"),
+                None => format!(
+                "{shown} is still there without its script. Delete it if the translation still \
+                 shows, unless your copy of the game came with it."
+            ),
+            });
+    }
+    Ok(report)
+}
+
+/// Scripts that Locust writes for itself: a compiled one is worth nothing alone.
+const GENERATED: [&str; 2] = ["locust_languages.rpyc", "zzz_locust_translate.rpyc"];
+
+/// The `.rpyc` files next to the scripts that the installed patch added, and whether
+/// they can go with the patch. Ren'Py makes them, and loads them without their
+/// source, so a translation can outlive its patch. Only Locust's own scripts qualify,
+/// when the file ends with the MD5 of the installed one: the receipt does not tell
+/// whether the game came with a compiled script that was replaced since. When the
+/// patch itself replaced the compiled script, the undo puts the original back.
+fn compiled_scripts(game_root: &Path) -> Vec<(std::path::PathBuf, bool)> {
+    use md5::{Digest, Md5};
+    let Ok(PatchStatus::Patched(receipt)) = PatchStore::new(game_root).status() else {
+        return Vec::new();
+    };
+    let added = receipt.added.iter().filter_map(|file| {
+        let source = safe_stored_rel(&file.path).ok()?;
+        (source.extension()? == "rpy").then_some(source)
+    });
+    added
+        .filter_map(|source| {
+            let relative = source.with_extension("rpyc");
+            super::zipsec::ensure_no_links(game_root, &source).ok()?;
+            super::zipsec::ensure_no_links(game_root, &relative).ok()?;
+            let compiled = game_root.join(&relative);
+            let key = case_fold_key(&relative);
+            let replaced = |file: &ReceiptReplaced| case_fold_key(Path::new(&file.path)) == key;
+            if receipt.replaced.iter().any(replaced) || !compiled.is_file() {
+                return None;
+            }
+            let ours = GENERATED.iter().any(|name| relative.ends_with(name))
+                && fs::read(game_root.join(&source)).is_ok_and(|script| {
+                    fs::read(&compiled).is_ok_and(|bytes| bytes.ends_with(&Md5::digest(&script)))
+                });
+            Some((relative, ours))
+        })
+        .collect()
 }
 
 /// Run rollback's preflight and classify deletions without changing game files.
 pub fn preview_rollback(game_root: &Path, opts: RollbackOptions) -> Result<RollbackReport> {
     let game_lock = super::lock::GameLock::acquire(game_root)?;
-    rollback_under_lock_impl(&game_lock, opts, true)
+    let mut report = rollback_under_lock_impl(&game_lock, opts, true)?;
+    if report.aborted_edited.is_empty() {
+        for (relative, _) in compiled_scripts(game_lock.root())
+            .into_iter()
+            .filter(|(_, ours)| *ours)
+        {
+            report.messages.push(format!(
+                "{} was compiled by the game from the patch and will be removed",
+                relative.to_string_lossy().replace('\\', "/")
+            ));
+        }
+    }
+    Ok(report)
 }
 
 /// Caller must hold GameLock for this canonical root across the complete

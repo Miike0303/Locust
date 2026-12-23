@@ -13,6 +13,8 @@ thiserror.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+# Ren'Py marks its compiled scripts with the MD5 of their source.
+md-5 = "0.10"
 hex.workspace = true
 dirs.workspace = true
 rusqlite.workspace = true
