@@ -221,6 +221,90 @@ fn direct_after_restore_refuses_new_drift_on_restored_member() {
 }
 
 #[test]
+fn direct_works_after_restoring_the_backup_before_two_injections() {
+    let fixture = Fixture::new();
+    let first = fixture.inject().unwrap();
+    let game = fixture.root.path().join("game/one.html");
+    // This writer matches the current text, so the second row names it.
+    fixture.translate("one", "Uno", "Primero");
+    fixture.inject().unwrap();
+    assert_eq!(fs::read(&game).unwrap(), b"Primero");
+
+    fixture.manager.restore(&first.backup_id).unwrap();
+    assert_eq!(fs::read(&game).unwrap(), b"ONE");
+    fixture.translate("one", "ONE", "Una");
+
+    fs::write(&game, b"drift").unwrap();
+    fixture.assert_refused_at("one.html");
+    fs::write(&game, b"ONE").unwrap();
+
+    let third = fixture.inject().expect("the game is the original again");
+    assert_eq!(third.files_modified, 2);
+    assert_eq!(third.pristine_backup_id.as_ref(), Some(&third.backup_id));
+    assert_eq!(fs::read(&game).unwrap(), b"Una");
+}
+
+#[test]
+fn direct_works_after_undoing_only_the_last_injection() {
+    for next in ["Primera", "Uno"] {
+        let fixture = Fixture::new();
+        let first = fixture.inject().unwrap();
+        let game = fixture.root.path().join("game/one.html");
+        fixture.translate("one", "Uno", "Primero");
+        let second = fixture.inject().unwrap();
+        fixture.manager.restore(&second.backup_id).unwrap();
+        assert_eq!(fs::read(&game).unwrap(), b"Uno");
+        fixture.translate("one", "Uno", next);
+
+        fs::write(&game, b"drift").unwrap();
+        fixture.assert_refused_at("one.html");
+        fs::write(&game, b"Uno").unwrap();
+
+        // Also when the text is the one that the game has already.
+        let third = fixture
+            .inject()
+            .expect("the result of the first injection is Locust's");
+        assert_eq!(third.pristine_backup_id.as_ref(), Some(&first.backup_id));
+        assert_eq!(fs::read(&game).unwrap(), next.as_bytes());
+        let recording = fixture.db.get_injection(Some("es")).unwrap().unwrap();
+        assert_eq!(recording.files.len(), 2);
+        for file in &recording.files {
+            assert_eq!(
+                sha256_file(&recording.root.join(&file.rel)).unwrap(),
+                (file.hash.clone(), file.size)
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_works_after_undoing_once_and_then_again() {
+    for to_the_start in [false, true] {
+        let fixture = Fixture::new();
+        let game = fixture.root.path().join("game/one.html");
+        let first = fixture.inject().unwrap();
+        fixture.translate("one", "Uno", "Primero");
+        let second = fixture.inject().unwrap();
+        fixture.manager.restore(&second.backup_id).unwrap();
+        fixture.translate("one", "Uno", "Primera");
+        let third = fixture.inject().unwrap();
+
+        let (undone, left) = if to_the_start {
+            (first, "ONE")
+        } else {
+            (third, "Uno")
+        };
+        fixture.manager.restore(&undone.backup_id).unwrap();
+        assert_eq!(fs::read(&game).unwrap(), left.as_bytes());
+        fixture.translate("one", left, "Otra");
+        fixture
+            .inject()
+            .expect("every state is one that Locust knows");
+        assert_eq!(fs::read(&game).unwrap(), b"Otra");
+    }
+}
+
+#[test]
 fn direct_partial_restore_omits_reverted_files_from_recording_union() {
     let fixture = Fixture::new();
     let partial = fixture

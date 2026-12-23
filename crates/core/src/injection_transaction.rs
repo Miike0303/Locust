@@ -765,9 +765,88 @@ fn unrecorded_direct_output(
     Ok(None)
 }
 
+/// The latest injections of each file, oldest first, as long as each one started
+/// from the result of the one before it.
+fn output_chains(
+    generations: &[CommittedGeneration],
+) -> Result<BTreeMap<PathBuf, Vec<(usize, &Change)>>> {
+    let mut chains: BTreeMap<PathBuf, Vec<(usize, &Change)>> = BTreeMap::new();
+    for (index, generation) in generations.iter().enumerate() {
+        for change in &generation.plan.files {
+            let chain = chains
+                .entry(output_key(&safe_game_rel(&change.path)?))
+                .or_default();
+            // Those in between were undone before this one started.
+            while chain
+                .last()
+                .is_some_and(|(_, previous)| change.original.as_ref() != Some(&previous.result))
+            {
+                chain.pop();
+            }
+            chain.push((index, change));
+        }
+    }
+    Ok(chains)
+}
+
+/// Undoing the last of several Direct injections puts back the result of an
+/// earlier one, with the same original game behind it. Returns the recording with
+/// the state of those files, and whether there are any. Any other content keeps
+/// the recorded state, so the caller's check refuses it.
+pub(crate) fn with_reinstated_direct_files(
+    root: &Path,
+    mut recording: crate::database::InjectionRecording,
+) -> Result<(crate::database::InjectionRecording, bool)> {
+    let root = root.canonicalize()?;
+    let generations = committed_generations_with(&root, true)?;
+    let owners = committed_owners(&generations)?;
+    let chains = output_chains(&generations)?;
+    let active = load(&root)?;
+    let same_direct = |index: usize| -> Result<bool> {
+        let identity = committed_identity(&root, &generations[index], active.as_ref())?;
+        Ok(identity.is_some_and(|id| {
+            id.mode == Some(InjectionMode::Direct) && id.language == recording.lang
+        }))
+    };
+    let mut reinstated = Vec::new();
+    for (position, file) in recording.files.iter().enumerate() {
+        let relative = safe_game_rel(&file.rel)?;
+        let key = output_key(&relative);
+        let (Some(chain), Some((owner, change))) = (chains.get(&key), owners.get(&key)) else {
+            continue;
+        };
+        let Some((last, recorded)) = chain.last() else {
+            continue;
+        };
+        if last == owner
+            || !chain.iter().any(|(index, _)| index == owner)
+            || recorded.result.sha256 != file.hash
+            || recorded.result.size != file.size
+            || !same_direct(*owner)?
+            || !same_direct(*last)?
+        {
+            continue;
+        }
+        ensure_no_links(&root, &relative)?;
+        let live = sha256_file(&root.join(&relative));
+        if live.is_ok_and(|(hash, size)| hash == change.result.sha256 && size == change.result.size)
+        {
+            reinstated.push((position, change.result.clone()));
+        }
+    }
+    let changed = !reinstated.is_empty();
+    for (position, result) in reinstated {
+        recording.files[position].hash = result.sha256;
+        recording.files[position].size = result.size;
+    }
+    Ok((recording, changed))
+}
+
 /// Reconcile only completed Direct outputs explicitly retired by backup restore.
 /// A restored marker alone is insufficient: bind it to the saved output and
-/// verify the live pre-injection bytes (or absence for a generated file). Called
+/// verify the live pre-injection bytes (or absence for a generated file): those
+/// before the latest injection, or before the first of the injections that were
+/// written one on top of the other, whose backup is the untouched game. Called
 /// under GameLock before Direct creates its backup or recovery metadata.
 pub(crate) fn verified_reverted_direct_files(
     root: &Path,
@@ -776,17 +855,13 @@ pub(crate) fn verified_reverted_direct_files(
     let root = root.canonicalize()?;
     let generations = committed_generations_with(&root, true)?;
     let owners = committed_owners(&generations)?;
-    let mut latest = BTreeMap::new();
-    for (index, generation) in generations.iter().enumerate() {
-        for change in &generation.plan.files {
-            latest.insert(output_key(&safe_game_rel(&change.path)?), (index, change));
-        }
-    }
+    let chains = output_chains(&generations)?;
     let mut reverted = BTreeSet::new();
     for file in &recording.files {
         let relative = safe_game_rel(&file.rel)?;
         let key = output_key(&relative);
-        let Some((index, change)) = latest.get(&key) else {
+        let chain = chains.get(&key).map(Vec::as_slice).unwrap_or_default();
+        let (Some((_, first)), Some((index, change))) = (chain.first(), chain.last()) else {
             continue;
         };
         let generation = &generations[*index];
@@ -805,7 +880,7 @@ pub(crate) fn verified_reverted_direct_files(
         }
         ensure_no_links(&root, &relative)?;
         let current = root.join(&relative);
-        let matches_original = match &change.original {
+        let is_live = |original: &Option<Fingerprint>| match original {
             Some(original) => sha256_file(&current)
                 .is_ok_and(|(hash, size)| hash == original.sha256 && size == original.size),
             None => matches!(
@@ -813,7 +888,7 @@ pub(crate) fn verified_reverted_direct_files(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
             ),
         };
-        if matches_original {
+        if is_live(&change.original) || is_live(&first.original) {
             reverted.insert(key);
         }
     }
