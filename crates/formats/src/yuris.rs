@@ -96,7 +96,7 @@ impl YurisPlugin {
         {
             let p = entry.path();
             // Skip tool/backup trees (Injuu ships VNTranslationTools + res/ copies).
-            if path_is_yuris_noise_dir(p) {
+            if path_is_yuris_noise_dir(p.strip_prefix(root).unwrap_or(p)) {
                 continue;
             }
             if p.is_file() && Self::is_ybn(p) {
@@ -196,6 +196,7 @@ struct ExtractedString {
     attr_index: usize,
     text: String,
     attr_type: i16,
+    role: TextRole,
 }
 
 fn read_u32(data: &[u8], off: usize) -> Option<u32> {
@@ -968,11 +969,22 @@ fn fallback_command(op: u8) -> (&'static str, &'static [&'static str]) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum TextRole {
     Display,
     Technical,
     Indirect,
+}
+
+impl TextRole {
+    /// Whether a string in this role is offered for translation.
+    fn offers(self, text: &str) -> bool {
+        match self {
+            TextRole::Display => display_literal(text),
+            TextRole::Indirect => looks_player_visible(text),
+            TextRole::Technical => false,
+        }
+    }
 }
 
 fn attr_role(
@@ -1035,6 +1047,8 @@ struct DecryptedYstb {
     hdr: YstbHeader,
     key: u32,
     attrs: Vec<AttrDesc>,
+    /// Every string whose role can show text, offered for translation or not: a
+    /// translation may be a word that extraction would leave out.
     strings: Vec<ExtractedString>,
     caption: bool,
 }
@@ -1081,6 +1095,7 @@ fn load_ystb_with_commands(
                 attr_index: 0,
                 text: text.into_owned(),
                 attr_type: ATTR_RAW,
+                role: TextRole::Display,
             }],
             caption: true,
         }));
@@ -1177,16 +1192,13 @@ fn load_ystb_with_commands(
                 c.params.get(attr.id as usize).map_or("", String::as_str)
             });
             let role = attr_role(name, param, arg, &values, text_mode);
-            if let Some(text) = text.as_ref().filter(|t| match role {
-                TextRole::Display => display_literal(t),
-                TextRole::Indirect => looks_player_visible(t),
-                TextRole::Technical => false,
-            }) {
+            if let Some(text) = text.as_ref().filter(|_| role != TextRole::Technical) {
                 strings.push(ExtractedString {
                     arg_index: strings.len(),
                     attr_index: attr_index + arg,
                     text: text.clone(),
                     attr_type: attr.type_,
+                    role,
                 });
             }
         }
@@ -1415,7 +1427,7 @@ fn entries_with_commands(
     };
     let mut all = Vec::with_capacity(ystb.strings.len());
     let context = layout_context(&ystb);
-    for s in &ystb.strings {
+    for s in ystb.strings.iter().filter(|s| s.role.offers(&s.text)) {
         let id = if ystb.caption {
             format!("{rel}#caption")
         } else {
@@ -1500,7 +1512,9 @@ fn translations_with_skip_reasons(
                 .and_then(|(_, n)| n.parse::<usize>().ok())
         };
         if let Some(index) = index {
-            if let Some(s) = ystb.strings.iter().find(|s| s.attr_index == index) {
+            if let Some(s) = ystb.strings.iter().find(|s| {
+                s.attr_index == index && (s.role.offers(&s.text) || s.role.offers(&e.source))
+            }) {
                 // The current text is not compared with `e.source`: after a Direct
                 // injection it is the previous translation by design.
                 if e.context.as_deref() != Some(context.as_str()) {
@@ -2852,6 +2866,58 @@ mod tests {
         assert_eq!(after, ["Primera linea", "Segunda linea corregida"]);
     }
 
+    /// `Yes` looks like an engine token, so a fresh extraction would not offer it.
+    #[test]
+    fn a_short_translation_can_still_be_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let (answer, _, _) = encoding_rs::SHIFT_JIS.encode("はい");
+        let script = real_layout(
+            &[
+                (250, vec![(78, 0, answer.to_vec())]),
+                (250, vec![(78, 0, b"st01".to_vec())]),
+            ],
+            TRUE_KEY_B4626AD8,
+        );
+        fs::write(dir.path().join("story.ybn"), &script).unwrap();
+        let plugin = YurisPlugin::new();
+        let mut rows = plugin.extract(dir.path()).unwrap();
+        assert_eq!(rows.len(), 1);
+        // A row of an old project for a token that is no longer offered.
+        let mut token = rows[0].clone();
+        token.id = token.id.replace("#attr0", "#attr1");
+        token.source = "st01".into();
+        token.translation = Some("Station".into());
+        rows.push(token);
+        for text in ["Yes", "Yeah"] {
+            rows[0].translation = Some(text.into());
+            let report = plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!((report.strings_written, report.strings_skipped), (1, 1));
+            let bytes = fs::read(dir.path().join("story.ybn")).unwrap();
+            let ystb = load_ystb(&bytes, "story").unwrap().unwrap();
+            let texts: Vec<_> = ystb.strings.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(texts, [text, "st01"]);
+        }
+    }
+
+    /// Only folders inside the game can be copies that a tool left there.
+    #[test]
+    fn scripts_are_found_wherever_the_game_folder_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = real_layout(&[(108, vec![(0, 0, b"Good morning".to_vec())])], 0);
+        for parent in ["output", "game.bak", "gameupdate"] {
+            let game = dir.path().join(parent).join("My game");
+            for folder in ["ysbin", "output"] {
+                fs::create_dir_all(game.join(folder)).unwrap();
+                fs::write(game.join(folder).join("yst00000.ybn"), &script).unwrap();
+            }
+            let plugin = YurisPlugin::new();
+            assert!(plugin.detect(&game), "{parent}");
+            let rows = plugin.extract(&game).unwrap();
+            assert_eq!(rows.len(), 1, "{parent}");
+            assert!(rows[0].id.starts_with("ysbin/"), "{}", rows[0].id);
+        }
+    }
+
     #[test]
     fn vn02_changed_attribute_preserves_sections_gaps_tail_and_other_payloads() {
         let original = real_layout(
@@ -2920,7 +2986,6 @@ mod tests {
                 packed_size: 0,
                 offset: 0,
                 checksum: 0,
-                extra: Vec::new(),
             })
             .collect()
     }

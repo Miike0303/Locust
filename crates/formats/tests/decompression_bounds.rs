@@ -227,7 +227,7 @@ fn xp3_large_declared_totals_open_and_only_oversized_reads_fail() {
 
 #[test]
 fn ypf_large_declared_totals_open_and_only_oversized_reads_fail() {
-    let mut files: Vec<_> = ["a.movie", "b.movie", "c.movie"]
+    let mut files: Vec<_> = ["a.avi", "b.avi", "c.avi"]
         .into_iter()
         .map(|name| (name.to_owned(), Vec::new(), false))
         .collect();
@@ -240,10 +240,10 @@ fn ypf_large_declared_totals_open_and_only_oversized_reads_fail() {
         let mut pos = 0x20;
         for entry in &parsed.entries {
             let after_name = pos + 5 + entry.index_name.len();
-            if entry.name.ends_with(".movie") {
+            if entry.name.ends_with(".avi") {
                 data[after_name + 2..after_name + 6].copy_from_slice(&declared.to_le_bytes());
             }
-            pos = after_name + 18 + entry.extra.len();
+            pos = after_name + 22; // This version has 64-bit offsets.
         }
         let archive = yuris_ypf::YpfArchive::from_bytes(PathBuf::from("large.ypf"), data).unwrap();
         assert_eq!(archive.entries.len(), 4);
@@ -265,7 +265,7 @@ fn ypf_large_declared_totals_open_and_only_oversized_reads_fail() {
             let movie = archive
                 .entries
                 .iter()
-                .find(|e| e.name.ends_with(".movie"))
+                .find(|e| e.name.ends_with(".avi"))
                 .unwrap();
             assert!(archive
                 .read_entry(movie)
