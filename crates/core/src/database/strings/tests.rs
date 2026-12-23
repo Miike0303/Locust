@@ -613,6 +613,9 @@ fn selective_page_sql_is_byte_identical_to_pre_next06() {
                         limit,
                         offset,
                     };
+                    if filter.search.is_some() && text.contains(['%', '_']) {
+                        continue; // These no longer act as wildcards.
+                    }
                     let (where_clause, params) = entry_where_clause(&filter);
                     let (sql, bindings) = entry_page_sql(&filter, &where_clause, &params);
                     let (before, before_bindings) = pre_next06_page_sql(&filter);
@@ -624,7 +627,56 @@ fn selective_page_sql_is_byte_identical_to_pre_next06() {
             }
         }
     }
-    assert_eq!(comparisons, 630);
+    assert_eq!(comparisons, 486);
+}
+
+#[test]
+fn search_finds_accented_capitals_and_takes_wildcards_literally() {
+    let db = Database::open_in_memory().unwrap();
+    let rows = [
+        ("accent-upper", "Épico final"),
+        ("accent-lower", "un final épico"),
+        ("cyrillic", "ПРИВЕТ, мир"),
+        ("percent", "Descuento del 50% hoy"),
+        ("digits", "Descuento del 505 hoy"),
+        ("underscore", "save_slot"),
+        ("dash", "save-slot"),
+        ("glob", "¿Qué? [A-Z]* é"),
+    ];
+    let entries: Vec<_> = rows
+        .iter()
+        .map(|(id, translation)| {
+            let mut entry = StringEntry::new(*id, "source", "a.json".into());
+            entry.translation = Some((*translation).into());
+            entry.status = StringStatus::Translated;
+            entry
+        })
+        .collect();
+    db.save_entries(&entries).unwrap();
+    for (search, expected) in [
+        ("épico", &["accent-lower", "accent-upper"][..]),
+        ("ÉPICO", &["accent-lower", "accent-upper"]),
+        ("привет", &["cyrillic"]),
+        ("50%", &["percent"]),
+        ("Save_Slot", &["underscore"]),
+        // Pattern characters of the accent-aware search are literal too.
+        ("[a-z]* É", &["glob"]),
+        ("qué?", &["glob"]),
+        ("é*", &[]),
+        ("final", &["accent-lower", "accent-upper"]),
+    ] {
+        let filter = EntryFilter {
+            search: Some(search.into()),
+            ..Default::default()
+        };
+        let ids: Vec<_> = db
+            .get_entries(&filter)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(ids, expected, "{search}");
+    }
 }
 
 #[test]
@@ -1675,8 +1727,8 @@ fn test_get_entries_page_matches_entries_and_count() {
                 search: Some("source%only".into()),
                 ..Default::default()
             },
-            &["a"],
-            1,
+            &[],
+            0,
         ),
         (
             EntryFilter {

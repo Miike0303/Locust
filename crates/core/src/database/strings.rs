@@ -1869,12 +1869,56 @@ fn entry_where_clause(filter: &EntryFilter) -> (String, Vec<Value>) {
         params.push(Value::Text(format!("%\"{}\"%", tag)));
     }
     if let Some(ref search) = filter.search {
-        sql.push_str(" AND (source LIKE ? OR translation LIKE ?)");
-        let pattern = format!("%{}%", search);
+        let pattern = if let Some(pattern) = case_folding_glob(search) {
+            sql.push_str(" AND (source GLOB ? OR translation GLOB ?)");
+            pattern
+        } else {
+            sql.push_str(" AND (source LIKE ? OR translation LIKE ?)");
+            format!("%{}%", search)
+        };
         params.push(Value::Text(pattern.clone()));
         params.push(Value::Text(pattern));
     }
     (sql, params)
+}
+
+/// LIKE ignores case for ASCII letters only and reads `%` and `_` as wildcards.
+/// For text it would get wrong, a GLOB pattern that lists both cases of every
+/// letter (`épico` becomes `*[éÉ][pP][iI][cC][oO]*`); `None` keeps plain LIKE.
+fn case_folding_glob(search: &str) -> Option<String> {
+    let cases = |c: char| {
+        let single = |mut mapped: Vec<char>| (mapped.len() == 1).then(|| mapped.remove(0));
+        let upper = single(c.to_uppercase().collect()).unwrap_or(c);
+        let lower = single(c.to_lowercase().collect()).unwrap_or(c);
+        // Σ has two lowercase forms, σ and ς.
+        let lower_of_upper = single(upper.to_lowercase().collect()).unwrap_or(c);
+        let mut cases = vec![c];
+        for case in [lower, upper, lower_of_upper] {
+            if !cases.contains(&case) {
+                cases.push(case);
+            }
+        }
+        cases
+    };
+    if !search
+        .chars()
+        .any(|c| matches!(c, '%' | '_') || (!c.is_ascii() && cases(c).len() > 1))
+    {
+        return None;
+    }
+    let mut pattern = String::from("*");
+    for c in search.chars() {
+        let cases = cases(c);
+        if cases.len() > 1 || matches!(c, '*' | '?' | '[') {
+            pattern.push('[');
+            pattern.extend(cases);
+            pattern.push(']');
+        } else {
+            pattern.push(c);
+        }
+    }
+    pattern.push('*');
+    Some(pattern)
 }
 
 fn append_entry_pagination(sql: &mut String, params: &mut Vec<Value>, filter: &EntryFilter) {
