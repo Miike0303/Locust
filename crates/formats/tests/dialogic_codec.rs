@@ -415,6 +415,33 @@ fn character_variant_dictionary_is_inert() {
     assert_eq!(timeline.diagnostics.len(), 1);
 }
 
+/// `var_to_str` escapes only quotes and backslashes, and Godot 4.4 writes the
+/// keys of `inst_to_dict` as StringNames.
+#[test]
+fn characters_saved_by_godot_keep_raw_line_breaks_and_string_name_keys() {
+    for amp in ["", "&"] {
+        for line in ["\n", "\r\n"] {
+            let source = format!(
+                "{{\n{amp}\"@path\": \"res://character.gd\",\n\
+                 {amp}\"description\": \"Tall.{line}\tSays \\\"hi\\\".\",\n\
+                 {amp}\"display_name\": \"Hero{line}Two\",\n\
+                 {amp}\"nicknames\": [\"The\tOne\", &\"Alias\"],\n\
+                 {amp}\"portraits\": {{{amp}\"calm\": {{{amp}\"mirror\": false}}}}\n}}"
+            );
+            let info = parse_character(&source).unwrap_or_else(|e| panic!("{e}: {source}"));
+            assert_eq!(info.display_name, Some(format!("Hero{line}Two")));
+            assert_eq!(info.nicknames, ["The\tOne", "Alias"]);
+            assert_eq!(
+                rebuild_character(&source, &info, "Héroe").unwrap(),
+                source.replace(&format!("\"Hero{line}Two\""), "\"Héroe\"")
+            );
+        }
+    }
+    assert!(parse_character("{\"description\": \"a\u{0}b\"}").is_err());
+    assert!(parse_character("{&display_name: \"Hero\"}").is_err());
+    assert!(parse_character("{\"display_name\": \"a\\\nb\"}").is_err());
+}
+
 #[test]
 fn character_display_names_skip_nonliteral_expressions_and_empty_values() {
     for value in [
