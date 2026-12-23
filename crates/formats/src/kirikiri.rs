@@ -375,7 +375,38 @@ fn payload_boundaries(decoded: &DecodedKs) -> HashMap<usize, usize> {
     offsets
 }
 
-fn encode_ks_edits(decoded: &DecodedKs, edits: &[KsEdit]) -> Result<Vec<u8>> {
+/// Whether the engine will read `text` back from a script in this encoding.
+fn script_holds(decoded: &DecodedKs, text: &str) -> bool {
+    match decoded.encoding {
+        KsEncoding::Utf16Le => true,
+        // An ASCII script without a BOM is also valid Shift-JIS, and that is how
+        // many versions of the engine read it.
+        KsEncoding::Utf8 => decoded.bom || !decoded.plain.is_ascii() || text.is_ascii(),
+        KsEncoding::ShiftJis => {
+            let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(text);
+            let (roundtrip, _) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(&bytes);
+            !errors && roundtrip == text
+        }
+    }
+}
+
+fn encode_ks_edits(decoded: &DecodedKs, edits: &[KsEdit]) -> Vec<u8> {
+    if !edits
+        .iter()
+        .all(|edit| script_holds(decoded, &edit.replacement))
+    {
+        // Every version of the engine knows UTF-16 by its BOM, so the whole
+        // script changes encoding and no translation is lost.
+        let mut text = String::new();
+        let mut cursor = 0;
+        for edit in edits {
+            text.push_str(&decoded.text[cursor..edit.start]);
+            text.push_str(&edit.replacement);
+            cursor = edit.end;
+        }
+        text.push_str(&decoded.text[cursor..]);
+        return [vec![0xFF, 0xFE], utf16le_bytes_from_str(&text)].concat();
+    }
     let boundaries = payload_boundaries(decoded);
     let mut plain = Vec::new();
     let mut cursor = 0;
@@ -389,15 +420,7 @@ fn encode_ks_edits(decoded: &DecodedKs, edits: &[KsEdit]) -> Result<Vec<u8>> {
                 plain.extend_from_slice(&utf16le_bytes_from_str(&edit.replacement))
             }
             KsEncoding::ShiftJis => {
-                let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(&edit.replacement);
-                let (roundtrip, _) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(&bytes);
-                if errors || roundtrip != edit.replacement {
-                    return Err(parse_err(
-                        "ks",
-                        "translation cannot round-trip as Shift-JIS",
-                    ));
-                }
-                plain.extend_from_slice(&bytes);
+                plain.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(&edit.replacement).0);
             }
         }
         cursor = end;
@@ -436,7 +459,7 @@ fn encode_ks_edits(decoded: &DecodedKs, edits: &[KsEdit]) -> Result<Vec<u8>> {
             out.extend_from_slice(&decoded.tail);
         }
     }
-    Ok(out)
+    out
 }
 
 // ─── KAG line classification ───────────────────────────────────────────────
@@ -903,16 +926,34 @@ fn apply_translations(
     label: &str,
     file_entries: &[&StringEntry],
 ) -> Result<Option<(Vec<u8>, usize)>> {
-    apply_translations_classified(bytes, label, file_entries).map_err(|(_, error)| error)
+    let outcome = inject_script(bytes, label, file_entries).map_err(|(_, error)| error)?;
+    match outcome.rejected.into_iter().next() {
+        Some(rejected) => Err(parse_err(label, rejected.message)),
+        None => Ok(outcome.encoded.map(|encoded| (encoded, outcome.written))),
+    }
 }
 
-type KsInjectionResult = std::result::Result<Option<(Vec<u8>, usize)>, (&'static str, LocustError)>;
+/// What happened to the rows of one script.
+struct ScriptInjection {
+    /// The new file, or `None` when no row changes it.
+    encoded: Option<Vec<u8>>,
+    written: usize,
+    rejected: Vec<RejectedRow>,
+}
 
-fn apply_translations_classified(
+struct RejectedRow {
+    id: String,
+    reason: &'static str,
+    message: &'static str,
+}
+
+/// A row that cannot be written keeps its text and leaves the others alone. The
+/// error is for a script that cannot be read or written at all.
+fn inject_script(
     bytes: &[u8],
     label: &str,
     file_entries: &[&StringEntry],
-) -> KsInjectionResult {
+) -> std::result::Result<ScriptInjection, (&'static str, LocustError)> {
     let decoded = decode_ks_bytes(bytes, label).map_err(|error| {
         let reason = match &error {
             LocustError::ParseError { message, .. }
@@ -924,184 +965,266 @@ fn apply_translations_classified(
         };
         (reason, error)
     })?;
-    let reject = |reason, message| (reason, parse_err(label, message));
     let slots = kag_slots(&decoded.text);
-    let mut edits = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut written = 0;
+    let mut changed: Vec<(&str, &str, Vec<KsEdit>)> = Vec::new();
+    let mut rejected = Vec::new();
     for entry in file_entries {
-        let Some(translation) = entry.translation.as_deref() else {
-            continue;
-        };
-        let (rel, locator) = entry
-            .id
-            .rsplit_once('#')
-            .ok_or_else(|| reject("invalid_locator", "missing KAG locator"))?;
-        let normalized_label = label.replace('\\', "/");
-        let normalized_rel = rel.replace('\\', "/");
-        if normalized_label != normalized_rel
-            && !normalized_label.ends_with(&format!("/{normalized_rel}"))
-        {
-            return Err(reject(
-                "invalid_locator",
-                "locator addresses a different script",
-            ));
+        match script_row_edits(&decoded, &slots, label, entry) {
+            Ok(Some((locator, edits))) => changed.push((&entry.id, locator, edits)),
+            Ok(None) => {}
+            Err((reason, message)) => rejected.push(RejectedRow {
+                id: entry.id.clone(),
+                reason,
+                message,
+            }),
         }
-        let slot = if locator.starts_with("kag:") {
-            slots.iter().find(|slot| slot.locator == locator)
-        } else {
-            let no: usize = locator
-                .parse()
-                .map_err(|_| reject("invalid_locator", "invalid legacy KAG locator"))?;
-            let mut offset = 0;
-            let mut found = None;
-            for (i, raw) in decoded.text.split('\n').enumerate() {
-                let line = raw.strip_suffix('\r').unwrap_or(raw);
-                if i + 1 == no && !line.contains('\r') {
-                    found = slots.iter().find(|slot| {
-                        slot.start == offset
-                            && slot.end == offset + line.len()
-                            && matches!(slot.kind, KagSlotKind::Dialogue)
-                    });
-                    break;
-                }
-                offset += raw.len() + 1;
-            }
-            found
-        }
-        .ok_or_else(|| reject("invalid_locator", "stale or unsafe KAG locator"))?;
-        if slot.source != entry.source {
-            return Err(reject(
-                "source_changed",
-                "stale source or ambiguous KAG row",
-            ));
-        }
-        if !seen.insert(&slot.locator) {
-            return Err(reject(
-                "ambiguous_target",
-                "stale source or ambiguous KAG row",
-            ));
-        }
-        if translation == slot.source {
+    }
+    // Two rows for one place: neither is known to be the right one.
+    let mut owners: HashMap<&str, usize> = HashMap::new();
+    for (_, locator, _) in &changed {
+        *owners.entry(locator).or_default() += 1;
+    }
+    let mut edits = Vec::new();
+    let mut written = 0;
+    for (id, locator, row_edits) in changed {
+        if owners[locator] > 1 {
+            rejected.push(RejectedRow {
+                id: id.into(),
+                reason: "ambiguous_target",
+                message: "stale source or ambiguous KAG row",
+            });
             continue;
         }
-        if translation.contains(['\r', '\n', '\0']) {
-            return Err(reject(
-                "unsafe_controls",
-                "translation changes line delimiters",
-            ));
-        }
-        match slot.kind {
-            KagSlotKind::Attribute(quote) => {
-                if translation.trim().is_empty() || translation.starts_with(['&', '%']) {
-                    return Err(reject(
-                        "invalid_translation",
-                        "display attribute must remain a literal",
-                    ));
-                }
-                let raw = &decoded.text[slot.start..slot.end];
-                // Keep original spelling/escaping in the shared prefix/suffix.
-                // A raw spelling can differ from canonical escaping. In that
-                // case preserve unchanged displayed characters via raw offsets.
-                let prefix = slot
-                    .source
-                    .chars()
-                    .zip(translation.chars())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let source_chars: Vec<char> = slot.source.chars().collect();
-                let translated_chars: Vec<char> = translation.chars().collect();
-                let suffix = source_chars[prefix..]
-                    .iter()
-                    .rev()
-                    .zip(translated_chars[prefix..].iter().rev())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let mut boundaries = vec![0];
-                let mut it = raw.char_indices();
-                while let Some((_, ch)) = it.next() {
-                    let end = if ch == '`' {
-                        let (i, c) = it.next().unwrap();
-                        i + c.len_utf8()
-                    } else {
-                        boundaries.last().copied().unwrap() + ch.len_utf8()
-                    };
-                    boundaries.push(end);
-                }
-                let chars: Vec<char> = translation.chars().collect();
-                let middle: String = chars[prefix..chars.len() - suffix].iter().collect();
-                let replacement = format!(
-                    "{}{}{}",
-                    &raw[..boundaries[prefix]],
-                    escape_attribute(&middle, quote),
-                    &raw[boundaries[boundaries.len() - 1 - suffix]..]
-                );
-                add_text_edit(&mut edits, slot.start, raw, &replacement);
-            }
-            KagSlotKind::Dialogue => {
-                let old_tags = kag_tags(&slot.source);
-                let new_tags = kag_tags(translation);
-                if old_tags.len() != new_tags.len()
-                    || old_tags
-                        .iter()
-                        .zip(&new_tags)
-                        .any(|(a, b)| slot.source[a.start..a.end] != translation[b.start..b.end])
-                {
-                    return Err(reject(
-                        "invalid_placeholders",
-                        "translation changes protected KAG tags",
-                    ));
-                }
-                let old_text = text_between_tags(&slot.source, &old_tags);
-                let new_text = text_between_tags(translation, &new_tags);
-                let old_tail = slot.source.trim_end();
-                let new_tail = translation.trim_end();
-                if old_tail.ends_with('\\') != new_tail.ends_with('\\')
-                    || !is_player_text_line(translation)
-                {
-                    return Err(reject(
-                        "unsafe_controls",
-                        "translation changes continuation or command controls",
-                    ));
-                }
-                for ((offset, old), (_, new)) in old_text.iter().zip(new_text) {
-                    // A continuation and its trailing whitespace are protected.
-                    if old.trim_end().ends_with('\\') {
-                        let suffix = &old[old.trim_end().len() - 1..];
-                        if !new.ends_with(suffix) {
-                            return Err(reject(
-                                "unsafe_controls",
-                                "translation changes continuation",
-                            ));
-                        }
-                    }
-                    if has_unescaped_bracket(new) {
-                        return Err(reject(
-                            "unsupported_markup",
-                            "translation introduces an unterminated KAG tag",
-                        ));
-                    }
-                    add_text_edit(&mut edits, slot.start + offset, old, new);
-                }
-            }
-        }
+        edits.extend(row_edits);
         written += 1;
     }
     if edits.is_empty() {
-        return Ok(None);
+        return Ok(ScriptInjection {
+            encoded: None,
+            written: 0,
+            rejected,
+        });
     }
     edits.sort_by_key(|edit| (edit.start, edit.end));
     if edits
         .windows(2)
         .any(|pair| pair[0].end > pair[1].start || pair[0].start == pair[1].start)
     {
-        return Err(reject(
+        return Err((
             "overlapping_locators",
-            "overlapping KAG translations",
+            parse_err(label, "overlapping KAG translations"),
         ));
     }
-    let encoded = encode_ks_edits(&decoded, &edits).map_err(|error| ("not_encodable", error))?;
-    Ok(Some((encoded, written)))
+    let encoded = encode_ks_edits(&decoded, &edits);
+    Ok(ScriptInjection {
+        encoded: Some(encoded),
+        written,
+        rejected,
+    })
+}
+
+/// Why a row is not written: the reason code and what the person reads.
+type RowRefusal = (&'static str, &'static str);
+
+/// The slot that a row addresses and the edits that write its translation, or
+/// `None` when the row changes nothing.
+fn script_row_edits<'a>(
+    decoded: &DecodedKs,
+    slots: &'a [KagSlot],
+    label: &str,
+    entry: &StringEntry,
+) -> std::result::Result<Option<(&'a str, Vec<KsEdit>)>, RowRefusal> {
+    let reject = |reason, message| (reason, message);
+    let mut edits = Vec::new();
+    let Some(translation) = entry.translation.as_deref() else {
+        return Ok(None);
+    };
+    let (rel, locator) = entry
+        .id
+        .rsplit_once('#')
+        .ok_or_else(|| reject("invalid_locator", "missing KAG locator"))?;
+    let normalized_label = label.replace('\\', "/");
+    let normalized_rel = rel.replace('\\', "/");
+    if normalized_label != normalized_rel
+        && !normalized_label.ends_with(&format!("/{normalized_rel}"))
+    {
+        return Err(reject(
+            "invalid_locator",
+            "locator addresses a different script",
+        ));
+    }
+    let slot = if locator.starts_with("kag:") {
+        slots.iter().find(|slot| slot.locator == locator)
+    } else {
+        let no: usize = locator
+            .parse()
+            .map_err(|_| reject("invalid_locator", "invalid legacy KAG locator"))?;
+        let mut offset = 0;
+        let mut found = None;
+        for (i, raw) in decoded.text.split('\n').enumerate() {
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            if i + 1 == no && !line.contains('\r') {
+                found = slots.iter().find(|slot| {
+                    slot.start == offset
+                        && slot.end == offset + line.len()
+                        && matches!(slot.kind, KagSlotKind::Dialogue)
+                });
+                break;
+            }
+            offset += raw.len() + 1;
+        }
+        found
+    }
+    .ok_or_else(|| reject("invalid_locator", "stale or unsafe KAG locator"))?;
+    if slot.source != entry.source {
+        return Err(reject(
+            "source_changed",
+            "stale source or ambiguous KAG row",
+        ));
+    }
+    if translation == slot.source {
+        return Ok(None);
+    }
+    if translation.contains(['\r', '\n', '\0']) {
+        return Err(reject(
+            "unsafe_controls",
+            "translation changes line delimiters",
+        ));
+    }
+    match slot.kind {
+        KagSlotKind::Attribute(quote) => {
+            if translation.trim().is_empty() || translation.starts_with(['&', '%']) {
+                return Err(reject(
+                    "invalid_translation",
+                    "display attribute must remain a literal",
+                ));
+            }
+            let raw = &decoded.text[slot.start..slot.end];
+            // Keep original spelling/escaping in the shared prefix/suffix.
+            // A raw spelling can differ from canonical escaping. In that
+            // case preserve unchanged displayed characters via raw offsets.
+            let prefix = slot
+                .source
+                .chars()
+                .zip(translation.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let source_chars: Vec<char> = slot.source.chars().collect();
+            let translated_chars: Vec<char> = translation.chars().collect();
+            let suffix = source_chars[prefix..]
+                .iter()
+                .rev()
+                .zip(translated_chars[prefix..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let mut boundaries = vec![0];
+            let mut it = raw.char_indices();
+            while let Some((_, ch)) = it.next() {
+                let end = if ch == '`' {
+                    let (i, c) = it.next().unwrap();
+                    i + c.len_utf8()
+                } else {
+                    boundaries.last().copied().unwrap() + ch.len_utf8()
+                };
+                boundaries.push(end);
+            }
+            let chars: Vec<char> = translation.chars().collect();
+            let middle: String = chars[prefix..chars.len() - suffix].iter().collect();
+            let replacement = format!(
+                "{}{}{}",
+                &raw[..boundaries[prefix]],
+                escape_attribute(&middle, quote),
+                &raw[boundaries[boundaries.len() - 1 - suffix]..]
+            );
+            add_text_edit(&mut edits, slot.start, raw, &replacement);
+        }
+        KagSlotKind::Dialogue => {
+            let old_tags = kag_tags(&slot.source);
+            let new_tags = kag_tags(translation);
+            if old_tags.len() != new_tags.len()
+                || old_tags
+                    .iter()
+                    .zip(&new_tags)
+                    .any(|(a, b)| slot.source[a.start..a.end] != translation[b.start..b.end])
+            {
+                return Err(reject(
+                    "invalid_placeholders",
+                    "translation changes protected KAG tags",
+                ));
+            }
+            let old_text = text_between_tags(&slot.source, &old_tags);
+            let new_text = text_between_tags(translation, &new_tags);
+            let old_tail = slot.source.trim_end();
+            let new_tail = translation.trim_end();
+            if old_tail.ends_with('\\') != new_tail.ends_with('\\')
+                || !is_player_text_line(translation)
+            {
+                return Err(reject(
+                    "unsafe_controls",
+                    "translation changes continuation or command controls",
+                ));
+            }
+            for ((offset, old), (_, new)) in old_text.iter().zip(new_text) {
+                // A continuation and its trailing whitespace are protected.
+                if old.trim_end().ends_with('\\') {
+                    let suffix = &old[old.trim_end().len() - 1..];
+                    if !new.ends_with(suffix) {
+                        return Err(reject(
+                            "unsafe_controls",
+                            "translation changes continuation",
+                        ));
+                    }
+                }
+                if has_unescaped_bracket(new) {
+                    return Err(reject(
+                        "unsupported_markup",
+                        "translation introduces an unterminated KAG tag",
+                    ));
+                }
+                add_text_edit(&mut edits, slot.start + offset, old, new);
+            }
+        }
+    }
+    Ok(Some((&slot.locator, edits)))
+}
+
+/// Count the rows that were not written, and name the first ones per reason.
+fn report_unwritten_rows(
+    report: &mut InjectionReport,
+    label: &str,
+    file_entries: &[&StringEntry],
+    outcome: &ScriptInjection,
+) {
+    const NAMED_ROWS: usize = 5;
+    let mut reasons: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+    for row in &outcome.rejected {
+        reasons
+            .entry((row.reason, row.message))
+            .or_default()
+            .push(&row.id);
+    }
+    for ((reason, message), ids) in reasons {
+        report.skip(reason, ids.len());
+        let more = if ids.len() > NAMED_ROWS { ", ..." } else { "" };
+        report.warnings.push(format!(
+            "{label}: {} row(s) were not changed ({message}): {}{more}",
+            ids.len(),
+            ids[..ids.len().min(NAMED_ROWS)].join(", ")
+        ));
+    }
+    // Only a wholly unchanged file counts its untranslated and unchanged rows.
+    if outcome.encoded.is_none() && outcome.rejected.is_empty() {
+        for entry in file_entries {
+            report.skip(
+                if entry.translation.is_none() {
+                    "untranslated"
+                } else {
+                    "unchanged"
+                },
+                1,
+            );
+        }
+    }
 }
 
 /// Split `data.xp3/scenario/foo.ks` into (`data.xp3`, `scenario/foo.ks`).
@@ -1887,22 +2010,12 @@ impl FormatPlugin for KirikiriPlugin {
                     }
                 };
                 let label = format!("{archive_name}/{inner}");
-                match apply_translations_classified(&bytes, &label, file_entries) {
-                    Ok(Some((encoded, written))) => {
-                        patch_files.push((inner.replace('\\', "/"), encoded));
-                        pending_patch_strings += written;
-                    }
-                    Ok(None) => {
-                        // Only a wholly unchanged file counted these rows before.
-                        for entry in file_entries {
-                            report.skip(
-                                if entry.translation.is_none() {
-                                    "untranslated"
-                                } else {
-                                    "unchanged"
-                                },
-                                1,
-                            );
+                match inject_script(&bytes, &label, file_entries) {
+                    Ok(outcome) => {
+                        report_unwritten_rows(&mut report, &label, file_entries, &outcome);
+                        if let Some(encoded) = outcome.encoded {
+                            patch_files.push((inner.replace('\\', "/"), encoded));
+                            pending_patch_strings += outcome.written;
                         }
                     }
                     Err((reason, e)) => {
@@ -1945,24 +2058,14 @@ impl FormatPlugin for KirikiriPlugin {
                 }
             };
             let label = actual.display().to_string();
-            match apply_translations_classified(&bytes, &label, file_entries) {
-                Ok(Some((encoded, written))) => {
-                    std::fs::write(&actual, &encoded)?;
-                    report.files_modified += 1;
-                    report.files_written.push(actual);
-                    report.strings_written += written;
-                }
-                Ok(None) => {
-                    // Only a wholly unchanged file counted these rows before.
-                    for entry in file_entries {
-                        report.skip(
-                            if entry.translation.is_none() {
-                                "untranslated"
-                            } else {
-                                "unchanged"
-                            },
-                            1,
-                        );
+            match inject_script(&bytes, &label, file_entries) {
+                Ok(outcome) => {
+                    report_unwritten_rows(&mut report, &label, file_entries, &outcome);
+                    if let Some(encoded) = outcome.encoded {
+                        std::fs::write(&actual, &encoded)?;
+                        report.files_modified += 1;
+                        report.files_written.push(actual);
+                        report.strings_written += outcome.written;
                     }
                 }
                 Err((reason, e)) => {
@@ -2355,29 +2458,94 @@ for(var i = 2; ; i++) {
         }
     }
 
+    /// One translation that cannot be written must not cost the rest of the script.
     #[test]
-    fn c123_named_skips_for_kag_encoding_and_stale_source() {
+    fn a_rejected_row_does_not_discard_the_other_rows_of_its_script() {
+        let source = "こんにちは。\nさようなら。\nまた明日。\nありがとう。\n";
+        for packed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(source);
+            if packed {
+                let archive =
+                    kirikiri_xp3::write_xp3(&[("story.ks".into(), bytes.to_vec())]).unwrap();
+                std::fs::write(dir.path().join("data.xp3"), archive).unwrap();
+            } else {
+                std::fs::write(dir.path().join("story.ks"), &bytes).unwrap();
+            }
+            let plugin = KirikiriPlugin::new();
+            let mut rows = plugin.extract(dir.path()).unwrap();
+            assert_eq!(rows.len(), 4);
+            for (row, text) in rows.iter_mut().zip([
+                "Hola.",
+                "Hasta luego.",
+                "*suspiro* Hasta luego.",
+                "Gracias.",
+            ]) {
+                row.translation = Some(text.into());
+            }
+            let report = plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!((report.strings_written, report.strings_skipped), (3, 1));
+            assert_eq!(report.skip_reasons, [("unsafe_controls".into(), 1)].into());
+            let names_row = |w: &String| w.contains(&rows[2].id);
+            assert!(report.warnings.iter().any(names_row), "{report:?}");
+            let written = plugin.extract(dir.path()).unwrap();
+            let texts: Vec<_> = written.iter().map(|row| row.source.as_str()).collect();
+            assert_eq!(texts, ["Hola.", "Hasta luego.", "また明日。", "Gracias."]);
+        }
+    }
+
+    /// Without a BOM the engine reads its own default encoding, Shift-JIS or
+    /// UTF-8. It always knows UTF-16 by the BOM.
+    #[test]
+    fn a_script_that_cannot_hold_a_translation_becomes_utf16() {
+        let sjis = |text: &str| encoding_rs::SHIFT_JIS.encode(text).0.into_owned();
+        let utf8_with_bom = |text: &str| [b"\xEF\xBB\xBF", text.as_bytes()].concat();
+        let utf16 = |text: &str| [vec![0xFF, 0xFE], utf16le_bytes_from_str(text)].concat();
+        for (source, original, translation, expected) in [
+            (
+                "やあ。",
+                sjis("やあ。\n; memo\n"),
+                "¿Qué tal?",
+                utf16("¿Qué tal?\n; memo\n"),
+            ),
+            ("やあ。", sjis("やあ。\n"), "Hi.", b"Hi.\n".to_vec()),
+            ("Hello.", b"Hello.\n".to_vec(), "¡Hola!", utf16("¡Hola!\n")),
+            ("Hello.", b"Hello.\n".to_vec(), "Hey.", b"Hey.\n".to_vec()),
+            (
+                "Hello.",
+                utf8_with_bom("Hello.\n"),
+                "¡Hola!",
+                utf8_with_bom("¡Hola!\n"),
+            ),
+            // Not ASCII and valid UTF-8: the game reads UTF-8 by default.
+            ("やあ。", "やあ。\n".into(), "¡Hola!", "¡Hola!\n".into()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("story.ks");
+            std::fs::write(&path, &original).unwrap();
+            let plugin = KirikiriPlugin::new();
+            let mut rows = plugin.extract(&path).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].source, source);
+            rows[0].translation = Some(translation.into());
+            let report = plugin.inject(&path, &rows).unwrap();
+            assert_eq!(report.strings_written, 1, "{report:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), expected, "{translation}");
+            assert_eq!(plugin.extract(&path).unwrap()[0].source, translation);
+        }
+    }
+
+    #[test]
+    fn c123_named_skips_for_kag_stale_source() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("story.ks");
         let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode("こんにちは世界\n");
         std::fs::write(&path, &bytes).unwrap();
         let plugin = KirikiriPlugin::new();
         let entry = plugin.extract(&path).unwrap().remove(0);
-        for reason in [
-            "not_encodable",
-            "source_changed",
-            "invalid_locator",
-            "ambiguous_target",
-        ] {
+        for reason in ["source_changed", "invalid_locator", "ambiguous_target"] {
             let mut row = entry.clone();
-            row.translation = Some(
-                if reason == "not_encodable" {
-                    "\u{1f600}"
-                } else {
-                    "Hello"
-                }
-                .into(),
-            );
+            row.translation = Some("Hello".into());
             if reason == "source_changed" {
                 row.source = "Old source".into();
             }
