@@ -101,7 +101,7 @@ function initialOptions(project: ProjectInfo, samples: readonly string[], locale
 	const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 	return {
 		sourceLang, targetLang, englishPivot: false, providerId: "google",
-		injectMode: defaultInjectMode(project.supported_modes), compression: "fast",
+		injectMode: defaultInjectMode(project.supported_modes, project.format_id), compression: "fast",
 		outputDir: `${base}-translated-${targetLang}`,
 		patchOutputPath: `${base}-patch-${targetLang}-${runId}.zip`,
 		pivotOutputPath: `${base}-english-${runId}.locust.db`,

@@ -1079,7 +1079,7 @@ export const es: Record<keyof typeof en, string> = {
   "inject.mode.direct": "Directo — escribir en la carpeta del juego (se crea una copia de seguridad primero)",
   "inject.hint.replace": "Copia el juego a una carpeta nueva con las traducciones aplicadas — el original no se toca. Crea: [salida]/{gameName}-[lang]/",
   "inject.hint.binarySlotFit": "Los límites conocidos de los espacios binarios se comprueban antes de crear la copia de seguridad o la copia traducida. Esto no garantiza una traducción completa.",
-  "inject.hint.add": "Añade la traducción como un idioma extra al que el juego puede cambiar (una carpeta tl/[lang]/ dentro del juego)",
+  "inject.hint.add": "Añade la traducción como un idioma extra al que el juego puede cambiar (en Ren'Py, una carpeta tl/[lang]/ dentro del juego). La mayoría de los juegos de RPG Maker no tienen un complemento para esto.",
   "inject.hint.direct": "Modifica la carpeta del juego seleccionada (primero se crea una copia de seguridad). Cree una copia traducida para conservarla sin cambios. Una copia traducida con registro de inyección también se puede empaquetar como parche.",
   "inject.hint.noAdd": "Este formato no admite paquetes de idioma Añadir. Use Reemplazar para crear una copia traducida o elija Directo explícitamente para modificar el original.",
   "inject.direct.warnTitle": "El modo directo modifica los archivos originales del juego",
