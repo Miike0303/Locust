@@ -160,8 +160,9 @@ the expected semantic source, as documented above; `--lang` asserts the target.
 
 Successful imports print `Imported N translations from …`; N includes identical
 non-pending rows. Additional `Unchanged`, `Kept` and `Skipped` lines explain the
-result. `Skipped` separates outdated sources, unknown IDs and empty/missing/fuzzy
-entries (the shared label includes TMX review-marked targets). Empty targets never
+result. `Skipped` separates outdated sources, unknown IDs and empty, fuzzy or
+unfinished entries (the shared label includes TMX review-marked targets and XLIFF
+targets in state `new` or `needs-*`). Empty targets never
 erase saved text. A whitespace-only target is nonempty and remains exact; this is
 not a completeness or linguistic-quality gate. Preview uses `Would replace` and
 `Would fill` instead of `Imported`, followed by `Dry run: nothing was saved.`

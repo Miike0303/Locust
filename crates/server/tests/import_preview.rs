@@ -196,6 +196,7 @@ async fn preview_is_read_only_and_reports_core_counts_for_every_format_and_polic
                 ("kept_existing", usize::from(keep)),
                 ("imported", if keep { 2 } else { 3 }),
                 ("skipped", if keep { 4 } else { 3 }),
+                ("unfinished", 1),
             ] {
                 assert_eq!(plan[name], expected, "{format}, keep={keep}, {name}");
             }

@@ -25,24 +25,25 @@ function memStorage(): StringStorage & { data: Map<string, string> } {
 }
 
 const store = memStorage();
-assert.equal(loadRegLabelOverride(store), "");
-assert.equal(loadRegLabelOverride(null), "");
+assert.equal(loadRegLabelOverride("es", store), "");
+assert.equal(loadRegLabelOverride("es", null), "");
 
-rememberRegLabelOverride("  Español  ", store);
-assert.equal(loadRegLabelOverride(store), "Español");
-assert.equal(store.data.get("locust.inject.regLabel"), "Español");
+rememberRegLabelOverride("es", "  Español  ", store);
+assert.equal(loadRegLabelOverride("es", store), "Español");
+assert.equal(store.data.get("locust.inject.regLabel.es"), "Español");
 
-rememberRegLabelOverride("Português BR", store);
-assert.equal(loadRegLabelOverride(store), "Português BR");
+rememberRegLabelOverride("pt-BR", "Português BR", store);
+assert.equal(loadRegLabelOverride("pt-BR", store), "Português BR");
+assert.equal(loadRegLabelOverride("es", store), "Español");
 
 // Clear on empty / whitespace
-rememberRegLabelOverride("   ", store);
-assert.equal(loadRegLabelOverride(store), "");
-assert.equal(store.data.has("locust.inject.regLabel"), false);
+rememberRegLabelOverride("es", "   ", store);
+assert.equal(loadRegLabelOverride("es", store), "");
+assert.equal(store.data.has("locust.inject.regLabel.es"), false);
+assert.equal(loadRegLabelOverride("pt-BR", store), "Português BR");
 
-rememberRegLabelOverride("日本語", store);
-assert.equal(loadRegLabelOverride(store), "日本語");
-rememberRegLabelOverride("", store);
-assert.equal(loadRegLabelOverride(store), "");
+// Older versions kept one label for every language: it is not known whose it was.
+store.setItem("locust.inject.regLabel", "Français");
+assert.equal(loadRegLabelOverride("es", store), "");
 
 console.log("registerLangPrefs.test.ts: ok");

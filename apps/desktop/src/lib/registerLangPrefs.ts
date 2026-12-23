@@ -1,19 +1,19 @@
 /**
  * Persist Inject modal register-lang preferences (menu label override).
- * Mirrors CLI `--label` convenience across sessions.
+ * Mirrors CLI `--label` convenience across sessions, one label per language.
  */
 
 import { browserStorage, type StringStorage } from "./storage";
 export type { StringStorage } from "./storage";
 
-const LS_REG_LABEL = "locust.inject.regLabel";
+const regLabelKey = (lang: string) => `locust.inject.regLabel.${lang}`;
 
-/** Last non-empty menu label override, or `""`. */
-export function loadRegLabelOverride(storage?: StringStorage | null): string {
+/** Last non-empty menu label override of this language, or `""`. */
+export function loadRegLabelOverride(lang: string, storage?: StringStorage | null): string {
   const s = storage === undefined ? browserStorage() : storage;
   if (!s) return "";
   try {
-    return (s.getItem(LS_REG_LABEL) || "").trim();
+    return (s.getItem(regLabelKey(lang)) || "").trim();
   } catch {
     return "";
   }
@@ -24,6 +24,7 @@ export function loadRegLabelOverride(storage?: StringStorage | null): string {
  * Empty / whitespace clears the stored value.
  */
 export function rememberRegLabelOverride(
+  lang: string,
   label: string,
   storage?: StringStorage | null
 ): void {
@@ -31,8 +32,8 @@ export function rememberRegLabelOverride(
   if (!s) return;
   try {
     const t = label.trim();
-    if (t) s.setItem(LS_REG_LABEL, t);
-    else s.removeItem(LS_REG_LABEL);
+    if (t) s.setItem(regLabelKey(lang), t);
+    else s.removeItem(regLabelKey(lang));
   } catch {
     /* ignore quota / private mode */
   }

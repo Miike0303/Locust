@@ -153,10 +153,9 @@ export default function InjectModal({
 		});
 		// Only the open transition re-derives the default; later renders keep the user's choice.
 	}, [open]);
-	/** Optional UI label override (CLI `--label`). Used when a single lang is selected. */
-	const [regLabelOverride, setRegLabelOverride] = useState(() =>
-		loadRegLabelOverride(),
-	);
+	/** Optional UI label override (CLI `--label`) of each language edited in this visit. */
+	const [regLabels, setRegLabels] = useState<Record<string, string>>({});
+	const regLabelFor = (code: string) => regLabels[code] ?? loadRegLabelOverride(code);
 	/** After Add inject, also run register-lang for RPG Maker multi-lang UI. */
 	const [autoRegisterAfterInject, setAutoRegisterAfterInject] = useState(() => {
 		try {
@@ -166,9 +165,9 @@ export default function InjectModal({
 		}
 	});
 
-	const setRegLabelAndRemember = (value: string) => {
-		setRegLabelOverride(value);
-		rememberRegLabelOverride(value);
+	const setRegLabelAndRemember = (code: string, value: string) => {
+		setRegLabels((labels) => ({ ...labels, [code]: value }));
+		rememberRegLabelOverride(code, value);
 	};
 
 	const toggleLang = (code: string) => {
@@ -177,14 +176,9 @@ export default function InjectModal({
 
 	const defaultLabelFor = (code: string) => languageLabel(code);
 
-	/** Resolve menu label for register-lang (override only when one language is selected). */
-	const labelForRegister = (code: string) => {
-		const override = regLabelOverride.trim();
-		if (override && selectedLangs.length === 1 && selectedLangs[0] === code) {
-			return override;
-		}
-		return defaultLabelFor(code);
-	};
+	/** Resolve menu label for register-lang. */
+	const labelForRegister = (code: string) =>
+		regLabelFor(code).trim() || defaultLabelFor(code);
 
 	if (!open || !project) return null;
 
@@ -639,8 +633,8 @@ export default function InjectModal({
 										</label>
 										<input
 											type="text"
-											value={regLabelOverride}
-											onChange={(e) => setRegLabelAndRemember(e.target.value)}
+											value={regLabelFor(selectedLangs[0])}
+											onChange={(e) => setRegLabelAndRemember(selectedLangs[0], e.target.value)}
 											placeholder={defaultLabelFor(selectedLangs[0])}
 											className="w-full mt-0.5 p-1.5 text-body border border-border rounded bg-surface text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg"
 										/>
@@ -856,8 +850,8 @@ export default function InjectModal({
 										</label>
 										<input
 											type="text"
-											value={regLabelOverride}
-											onChange={(e) => setRegLabelAndRemember(e.target.value)}
+											value={regLabelFor(selectedLangs[0])}
+											onChange={(e) => setRegLabelAndRemember(selectedLangs[0], e.target.value)}
 											placeholder={defaultLabelFor(selectedLangs[0])}
 											className="w-full mt-0.5 p-1.5 text-body border border-border rounded bg-surface text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg"
 										/>

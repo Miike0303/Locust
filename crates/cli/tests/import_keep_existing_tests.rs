@@ -123,7 +123,7 @@ fn cli_import_keep_existing_preserves_approved_and_fills_empty() {
         );
         assert!(
             output.contains(
-                "Skipped 3: 1 outdated source(s), 1 unknown id(s), 1 empty/missing/fuzzy entries"
+                "Skipped 3: 1 outdated source(s), 1 unknown id(s), 1 empty, fuzzy, unfinished or id-less entries"
             ),
             "{output}"
         );
@@ -209,7 +209,7 @@ fn cli_import_po_fuzzy_preserves_approved_and_imports_normal() {
         let output = import(&project, &input, "po", false, dry_run);
         assert!(
             output.contains(
-                "Skipped 1: 0 outdated source(s), 0 unknown id(s), 1 empty/missing/fuzzy entries"
+                "Skipped 1: 0 outdated source(s), 0 unknown id(s), 1 empty, fuzzy, unfinished or id-less entries"
             ),
             "{output}"
         );
@@ -313,7 +313,7 @@ fn check_dry_run_then_import(format: &str) {
             "{output}"
         );
         let skip_line =
-            "Skipped 3: 1 outdated source(s), 1 unknown id(s), 1 empty/missing/fuzzy entries";
+            "Skipped 3: 1 outdated source(s), 1 unknown id(s), 1 empty, fuzzy, unfinished or id-less entries";
         assert!(output.contains(skip_line), "{output}");
         assert!(
             output.trim_end().ends_with("Dry run: nothing was saved."),

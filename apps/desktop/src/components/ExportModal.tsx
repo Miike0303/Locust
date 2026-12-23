@@ -479,6 +479,7 @@ export default function ExportModal({
 											["export.preview.count.replace", preview.replace, replacing],
 											["export.preview.count.unchanged", preview.unchanged, false],
 											["export.preview.count.unknown", preview.unknown_ids, false],
+											["export.preview.count.unfinished", preview.unfinished, false],
 											...(keepExisting ? [["export.preview.count.kept", preview.kept_existing, false] as const] : []),
 										] as const).map(([label, value, destructive]) => (
 											<div key={label} className="contents">
