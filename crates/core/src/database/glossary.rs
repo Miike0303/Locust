@@ -136,11 +136,20 @@ impl Database {
     }
 
     pub fn get_glossary(&self, lang_pair: &str) -> Result<Vec<GlossaryEntry>> {
+        self.query_glossary("lang_pair = ?1", lang_pair)
+    }
+
+    /// Terms of every source language whose pair ends in `target` (`-es`).
+    pub(crate) fn get_glossary_into(&self, target: &str) -> Result<Vec<GlossaryEntry>> {
+        self.query_glossary("substr(lang_pair, -length(?1)) = ?1", target)
+    }
+
+    fn query_glossary(&self, filter: &str, value: &str) -> Result<Vec<GlossaryEntry>> {
         let conn = lock_connection(&self.conn);
-        let mut stmt = conn.prepare(
-            "SELECT term, translation, lang_pair, context, case_sensitive FROM glossary WHERE lang_pair = ?1",
-        )?;
-        let rows = stmt.query_map(params![lang_pair], |row| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT term, translation, lang_pair, context, case_sensitive FROM glossary WHERE {filter}"
+        ))?;
+        let rows = stmt.query_map(params![value], |row| {
             Ok(GlossaryEntry {
                 term: row.get(0)?,
                 translation: row.get(1)?,

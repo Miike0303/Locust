@@ -35,11 +35,60 @@ fn word_char(c: char) -> bool {
                 | '\u{ff5b}'..='\u{ff65}'))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Script {
+    Han,
+    Hiragana,
+    Katakana,
+    Other,
+}
+
+fn script(c: char) -> Script {
+    match c {
+        '\u{3005}'..='\u{3007}'
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{3ffff}' => Script::Han,
+        '\u{3041}'..='\u{309f}' => Script::Hiragana,
+        '\u{30a1}'..='\u{30fa}'
+        | '\u{30fc}'..='\u{30ff}'
+        | '\u{31f0}'..='\u{31ff}'
+        | '\u{ff66}'..='\u{ff9f}' => Script::Katakana,
+        _ => Script::Other,
+    }
+}
+
+/// True when the term that has `edge` at one end goes on with `next` in the
+/// text, so that it is only a part of a longer word.
+fn word_goes_on(edge: char, next: char, term: &str) -> bool {
+    match (script(edge), script(next)) {
+        // Japanese and Chinese have no spaces. Words of kanji and katakana end
+        // where the script changes, as in the particles after a name.
+        (Script::Han, Script::Han) => {
+            // Chinese shows no word ends at all. One character is too little to
+            // tell a term from a part of another word.
+            next == '々' || term.chars().filter(|c| script(*c) == Script::Han).count() < 2
+        }
+        (a, b) if a != b => false,
+        _ => word_char(edge) && word_char(next),
+    }
+}
+
+/// Whether terms saved for `saved` apply to a run over `pair`. With Auto-detect
+/// the source language is not known, so only the target has to match.
+fn pair_applies(saved: &str, pair: &str) -> bool {
+    saved == pair
+        || pair
+            .strip_prefix("auto")
+            .is_some_and(|target| target.starts_with('-') && saved.ends_with(target))
+}
+
 impl VisibleGlossary {
     pub(crate) fn compile(entries: &[GlossaryEntry], pair: &str) -> Self {
         let entries: Vec<_> = entries
             .iter()
-            .filter(|e| e.lang_pair == pair && !e.term.is_empty())
+            .filter(|e| pair_applies(&e.lang_pair, pair) && !e.term.is_empty())
             .cloned()
             .collect();
         let mut nodes = vec![TermNode::default()];
@@ -126,8 +175,10 @@ impl VisibleGlossary {
                     if entry.case_sensitive && text != entry.term {
                         continue;
                     }
-                    if word_char(chars[i].1) && i > 0 && word_char(chars[i - 1].1)
-                        || word_char(chars[j].1) && chars.get(j + 1).is_some_and(|c| word_char(c.1))
+                    if i > 0 && word_goes_on(chars[i].1, chars[i - 1].1, text)
+                        || chars
+                            .get(j + 1)
+                            .is_some_and(|c| word_goes_on(chars[j].1, c.1, text))
                     {
                         continue;
                     }
@@ -432,7 +483,32 @@ impl Glossary {
     pub fn get_all(&self, lang_pair: &str) -> Result<Vec<GlossaryEntry>> {
         #[cfg(test)]
         self.get_all_calls.fetch_add(1, Ordering::Relaxed);
-        self.db.get_glossary(lang_pair)
+        let mut entries = self.db.get_glossary(lang_pair)?;
+        if !lang_pair.starts_with("auto-") {
+            return Ok(entries);
+        }
+        // Terms saved for Auto-detect itself win. Of the others, a term with two
+        // translations is left out, whatever its case: neither is known to be right.
+        let mut terms: HashMap<String, Option<GlossaryEntry>> = HashMap::new();
+        for entry in self.db.get_glossary_into(&lang_pair["auto".len()..])? {
+            terms
+                .entry(entry.term.to_lowercase())
+                .and_modify(|known| {
+                    if known
+                        .as_ref()
+                        .is_some_and(|known| known.translation != entry.translation)
+                    {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(entry));
+        }
+        for own in &entries {
+            terms.remove(&own.term.to_lowercase());
+        }
+        entries.extend(terms.into_values().flatten());
+        entries.sort_by(|a, b| a.term.cmp(&b.term));
+        Ok(entries)
     }
 
     #[cfg(test)]
@@ -891,6 +967,42 @@ mod tests {
         );
     }
 
+    /// Japanese and Chinese have no spaces: the script tells where a word ends.
+    #[test]
+    fn terms_are_found_inside_japanese_and_chinese_sentences() {
+        let entries = [
+            ("リディア", "Lydia"),
+            ("アン", "Ann"),
+            ("魔王", "Demon King"),
+            ("凛", "Rin"),
+            ("さくら", "Sakura"),
+            ("HP", "Health"),
+            ("林动", "Lin Dong"),
+            ("人", "person"),
+        ]
+        .map(|(term, target)| explicit(term, target, false));
+        for (source, expected) in [
+            ("リディアは強い", "Lydiaは強い"),
+            ("リディア・ローズ", "Lydia・ローズ"),
+            ("大魔王と魔王城へ", "大Demon KingとDemon King城へ"),
+            ("凛が来た。", "Rinが来た。"),
+            ("HPが減った", "Healthが減った"),
+            ("他说林动来了", "他说Lin Dong来了"),
+            ("「さくら」が", "「Sakura」が"),
+        ] {
+            assert_eq!(canonical(&entries, source).unwrap(), expected);
+        }
+        // Parts of other words.
+        for source in [
+            "アンナとアンー",
+            "凛々しい人々と大人",
+            "さくらんぼ",
+            "XHPが",
+        ] {
+            assert_eq!(canonical(&entries, source).unwrap(), source);
+        }
+    }
+
     #[test]
     fn visible_terms_do_not_consume_recognized_speaker_delimiters() {
         let entries = vec![
@@ -1072,6 +1184,47 @@ mod tests {
         let ja_entries = glossary.get_all("ja-en").unwrap();
         assert_eq!(ja_entries.len(), 1);
         assert_eq!(ja_entries[0].term, "HP");
+    }
+
+    #[test]
+    fn auto_detect_drops_terms_with_contradictory_translations() {
+        let (_db, glossary) = setup();
+        for (term, translation, pair) in [
+            ("勇者", "Héroe", "ja-es"),
+            ("HP", "PV", "ja-es"),
+            ("HP", "PV", "en-es"),
+            ("Guard", "Guardia", "en-es"),
+            ("Guard", "Proteger", "de-es"),
+            ("Die", "Morir", "en-es"),
+            ("die", "la", "de-es"),
+            ("Inn", "Posada", "en-es"),
+            ("Inn", "Hostal", "auto-es"),
+            ("Inn", "Auberge", "en-fr"),
+            ("Bar", "Barra", "en-pt-es"),
+        ] {
+            glossary.add(term, translation, pair, None).unwrap();
+        }
+        let mut terms: Vec<_> = glossary
+            .get_all("auto-es")
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.term, entry.translation))
+            .collect();
+        terms.sort();
+        let expected = [
+            ("Bar", "Barra"),
+            ("HP", "PV"),
+            ("Inn", "Hostal"),
+            ("勇者", "Héroe"),
+        ];
+        assert_eq!(
+            terms,
+            expected.map(|(term, text)| (term.to_string(), text.to_string()))
+        );
+        let hint = glossary.build_hint_for_text("auto", "es", "勇者").unwrap();
+        assert!(hint.contains("勇者 → Héroe"), "{hint}");
+        // A run with a known language keeps to its own terms.
+        assert_eq!(glossary.get_all("en-fr").unwrap().len(), 1);
     }
 
     #[test]
