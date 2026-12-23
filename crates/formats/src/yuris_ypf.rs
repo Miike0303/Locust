@@ -5,10 +5,15 @@
 //!   https://raw.githubusercontent.com/morkt/GARbro/master/ArcFormats/YuRis/ArcYPF.cs
 //!   (header `YPF\0` + version + count + dir_size/data_offset at +12; index from 0x20;
 //!   per entry: CRC32 name hash, obfuscated name length, XOR'd CP932 name, type, pack
-//!   flag, unpacked/packed size, offset, Adler-32 checksum; optional extra trailer by version).
+//!   flag, unpacked/packed size, offset, Adler-32 checksum).
+//! - 64-bit offsets and MurmurHash2 in place of both checksums:
+//!   https://github.com/shimamura-sakura/yuri (`yuri/fileformat/ypf.py`)
+//!   and https://github.com/dreamsavior/ypf-repacker (`YPFHeader.cs`), checked against
+//!   the archives of a commercial version 500 game. GARbro reads only the low half of
+//!   the offset and calls the remaining four bytes an extra header.
 //!
 //! # Supported versions
-//! Practical modern range including `0x1E4` (ExtraHeaderSize 4 when `version >= 0x1D9`).
+//! Practical modern range, including `0x1E4` and `0x1F4`.
 //! Unsupported versions return `Err` naming the version number.
 //!
 //! # Out of scope
@@ -28,8 +33,9 @@ use crate::util::{inflate_zlib_bounded, read_bounded, MAX_ENTRY_DECODED};
 pub const YPF_MAGIC: &[u8; 4] = b"YPF\0";
 const HEADER_SIZE: usize = 0x20;
 
-/// Fixed trailer after name: type(1) + pack(1) + unpacked(4) + packed(4) + offset(4) + adler(4) = 0x12.
-const ENTRY_FIXED_AFTER_NAME: usize = 0x12;
+/// Fixed part after the name: type(1) + pack(1) + unpacked(4) + packed(4). The
+/// offset and the checksum follow (see [`Layout`]).
+const ENTRY_FIXED_AFTER_NAME: usize = 10;
 
 // ─── Swap tables (GARbro YpfOpener) ────────────────────────────────────────
 
@@ -81,6 +87,28 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// MurmurHash2 (32-bit, seed 0).
+fn murmur2(data: &[u8]) -> u32 {
+    const M: u32 = 0x5BD1_E995;
+    let mut hash = data.len() as u32;
+    let mut blocks = data.chunks_exact(4);
+    for block in &mut blocks {
+        let mut k = u32::from_le_bytes([block[0], block[1], block[2], block[3]]).wrapping_mul(M);
+        k ^= k >> 24;
+        hash = hash.wrapping_mul(M) ^ k.wrapping_mul(M);
+    }
+    let tail = blocks.remainder();
+    if !tail.is_empty() {
+        for (index, &byte) in tail.iter().enumerate() {
+            hash ^= u32::from(byte) << (8 * index);
+        }
+        hash = hash.wrapping_mul(M);
+    }
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(M);
+    hash ^ (hash >> 15)
+}
+
 static CRC32_TABLE: [u32; 256] = make_crc32_table();
 
 const fn make_crc32_table() -> [u32; 256] {
@@ -121,13 +149,64 @@ fn swap_table_for(version: u32) -> &'static [u8] {
     }
 }
 
-fn extra_header_size(version: u32) -> usize {
-    if version >= 0x1D9 {
-        4
-    } else if version == 0xDE {
-        8
-    } else {
-        0
+/// How an index record ends, and which hashes it holds.
+#[derive(Clone, Copy)]
+enum Layout {
+    /// 32-bit offset, Adler-32 of the stored bytes, CRC-32 of the name.
+    Classic,
+    /// 64-bit offset, MurmurHash2 of the stored bytes and of the name.
+    Modern,
+}
+
+impl Layout {
+    fn of(version: u32) -> Self {
+        // Sources differ on where between 473 and 479 this layout starts.
+        if version >= 0x1D9 {
+            Self::Modern
+        } else {
+            Self::Classic
+        }
+    }
+
+    /// Bytes of a record after the name.
+    fn record_size(self) -> usize {
+        ENTRY_FIXED_AFTER_NAME
+            + match self {
+                Self::Classic => 8,
+                Self::Modern => 12,
+            }
+    }
+
+    fn name_hash(self, name: &[u8]) -> u32 {
+        match self {
+            Self::Classic => crc32(name),
+            Self::Modern => murmur2(name),
+        }
+    }
+
+    fn data_hash(self, stored: &[u8]) -> u32 {
+        match self {
+            Self::Classic => adler32(stored),
+            Self::Modern => murmur2(stored),
+        }
+    }
+
+    /// Write the offset and the checksum at the end of a record.
+    fn put_location(self, record: &mut [u8], offset: u64, checksum: u32) -> Result<(), YpfError> {
+        let checksum = checksum.to_le_bytes();
+        match self {
+            Self::Classic => {
+                let offset =
+                    u32::try_from(offset).map_err(|_| err("ypf", "payload offset overflow"))?;
+                record[10..14].copy_from_slice(&offset.to_le_bytes());
+                record[14..18].copy_from_slice(&checksum);
+            }
+            Self::Modern => {
+                record[10..18].copy_from_slice(&offset.to_le_bytes());
+                record[18..22].copy_from_slice(&checksum);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -174,8 +253,6 @@ pub struct YpfEntry {
     pub packed_size: u32,
     pub offset: u32,
     pub checksum: u32,
-    /// Version-dependent trailer after checksum (0, 4, or 8 bytes).
-    pub extra: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -233,24 +310,21 @@ impl YpfArchive {
             .ok_or_else(|| err(&label, "YPF index size exceeds file"))?;
 
         let table = swap_table_for(version);
-        let extra_sz = extra_header_size(version);
+        let layout = Layout::of(version);
         let mut pos = HEADER_SIZE;
         let mut entries = Vec::with_capacity(count);
         let mut name_key: Option<u8> = None;
 
         for i in 0..count {
             let remaining = index_end.saturating_sub(pos);
-            let min_need = 5usize
-                .checked_add(ENTRY_FIXED_AFTER_NAME)
-                .and_then(|n| n.checked_add(extra_sz))
-                .ok_or_else(|| err(&label, "size overflow"))?;
+            let min_need = 5 + layout.record_size();
             if remaining < min_need {
                 return Err(err(
                     &label,
                     format!("truncated index at entry {i} (need {min_need}, have {remaining})"),
                 ));
             }
-            let name_hash = read_u32(&data, pos)?;
+            let mut name_hash = read_u32(&data, pos)?;
             let stored_len = data[pos + 4];
             let name_len = decrypt_length(table, stored_len ^ 0xFF) as usize;
             if name_len == 0 || name_len > 0xFF {
@@ -309,7 +383,7 @@ impl YpfArchive {
 
             let after = name_end;
             let fixed_end = after
-                .checked_add(ENTRY_FIXED_AFTER_NAME + extra_sz)
+                .checked_add(layout.record_size())
                 .filter(|e| *e <= index_end)
                 .ok_or_else(|| err(&label, format!("entry trailer exceeds index at {i}")))?;
 
@@ -318,8 +392,7 @@ impl YpfArchive {
             let unpacked_size = read_u32(&data, after + 2)?;
             let packed_size = read_u32(&data, after + 6)?;
             let offset = read_u32(&data, after + 10)?;
-            let checksum = read_u32(&data, after + 14)?;
-            let extra = data[after + 18..fixed_end].to_vec();
+            let mut checksum = read_u32(&data, fixed_end - 4)?;
 
             // Bounds for payload
             let off = offset as usize;
@@ -333,6 +406,20 @@ impl YpfArchive {
                     ),
                 ));
             }
+            // Locust up to 0.3 wrote a checksum over the upper half of the offset
+            // and left the hashes of the older layout. The low half is right, so
+            // read the entry and let the next injection write a valid record.
+            if matches!(layout, Layout::Modern) {
+                let upper = u64::from(read_u32(&data, after + 14)?);
+                if (upper << 32) + u64::from(offset) + psz as u64 <= data.len() as u64 {
+                    if upper != 0 {
+                        return Err(err(&label, "archives over 4 GiB are not supported"));
+                    }
+                } else {
+                    name_hash = layout.name_hash(&plain_name);
+                    checksum = 0; // Unknown: `rebuild_ypf` computes it.
+                }
+            }
 
             let name = decode_cp932_lossy(&plain_name).replace('\\', "/");
             entries.push(YpfEntry {
@@ -345,7 +432,6 @@ impl YpfArchive {
                 packed_size,
                 offset,
                 checksum,
-                extra,
             });
             pos = fixed_end;
         }
@@ -359,7 +445,7 @@ impl YpfArchive {
         })
     }
 
-    /// Read entry payload; inflate zlib when packed. Adler mismatch → warn only.
+    /// Read entry payload; inflate zlib when packed. Checksum mismatch → warn only.
     pub fn read_entry(&self, entry: &YpfEntry) -> Result<Vec<u8>, YpfError> {
         let label = self.path.display().to_string();
         if u64::from(entry.unpacked_size) > MAX_ENTRY_DECODED {
@@ -386,16 +472,17 @@ impl YpfArchive {
         }
         .map_err(|e| err(&label, format!("decode {}: {e}", entry.name)))?;
         if entry.checksum != 0 {
-            let got = adler32(&plain);
+            let layout = Layout::of(self.version);
+            let got = layout.data_hash(&plain);
             // GARbro checksums the written stream (compressed when packed). Try both.
-            let got_stored = adler32(slice);
+            let got_stored = layout.data_hash(slice);
             if got != entry.checksum && got_stored != entry.checksum {
                 warn!(
                     archive = %self.path.display(),
                     entry = %entry.name,
                     expected = entry.checksum,
-                    adler_plain = got,
-                    adler_stored = got_stored,
+                    plain = got,
+                    stored = got_stored,
                     "YPF entry checksum mismatch; using payload anyway"
                 );
             }
@@ -443,7 +530,7 @@ pub fn write_ypf(
         ));
     }
     let table = swap_table_for(version);
-    let extra_sz = extra_header_size(version);
+    let layout = Layout::of(version);
 
     struct Planned {
         plain_name: Vec<u8>,
@@ -461,14 +548,13 @@ pub fn write_ypf(
         if plain_name.len() > 0xFF {
             return Err(err("ypf", "file name too long"));
         }
-        let name_hash = crc32(&plain_name);
+        let name_hash = layout.name_hash(&plain_name);
         let packed_data = if *is_packed {
             miniz_oxide::deflate::compress_to_vec_zlib(payload, 6)
         } else {
             payload.clone()
         };
-        // GARbro Create checksums the written stream via Adler32 on the sink.
-        let checksum = adler32(&packed_data);
+        let checksum = layout.data_hash(&packed_data);
         planned.push(Planned {
             plain_name,
             name_hash,
@@ -489,7 +575,7 @@ pub fn write_ypf(
     let mut index_len = 0usize;
     for p in &planned {
         index_len = index_len
-            .checked_add(5 + p.plain_name.len() + ENTRY_FIXED_AFTER_NAME + extra_sz)
+            .checked_add(5 + p.plain_name.len() + layout.record_size())
             .ok_or_else(|| err("ypf", "index size overflow"))?;
     }
     let data_offset = HEADER_SIZE
@@ -523,13 +609,8 @@ pub fn write_ypf(
         out[idx + 2..idx + 6].copy_from_slice(&p.unpacked.to_le_bytes());
         let psz = p.packed_data.len() as u32;
         out[idx + 6..idx + 10].copy_from_slice(&psz.to_le_bytes());
-        out[idx + 10..idx + 14].copy_from_slice(&data_cursor.to_le_bytes());
-        out[idx + 14..idx + 18].copy_from_slice(&p.checksum.to_le_bytes());
-        // extra zeros
-        for j in 0..extra_sz {
-            out[idx + 18 + j] = 0;
-        }
-        idx += ENTRY_FIXED_AFTER_NAME + extra_sz;
+        layout.put_location(&mut out[idx..], u64::from(data_cursor), p.checksum)?;
+        idx += layout.record_size();
 
         payloads.push((data_cursor, p.packed_data.clone()));
         data_cursor = data_cursor
@@ -552,7 +633,7 @@ pub fn rebuild_ypf(
     let label = original.path.display().to_string();
     let version = original.version;
     let table = swap_table_for(version);
-    let extra_sz = extra_header_size(version);
+    let layout = Layout::of(version);
     let name_key = original.name_key;
 
     #[derive(Clone)]
@@ -564,11 +645,15 @@ pub fn rebuild_ypf(
         unpacked: u32,
         packed: Vec<u8>,
         checksum: u32,
-        extra: Vec<u8>,
     }
 
     let mut built = Vec::with_capacity(original.entries.len());
     for e in &original.entries {
+        // Recover plaintext name from stored index_name
+        let mut plain_name = e.index_name.clone();
+        for b in &mut plain_name {
+            *b ^= name_key;
+        }
         let key = e.name.replace('\\', "/");
         if let Some(new_payload) = replacements.get(&key) {
             let packed = if e.is_packed {
@@ -576,16 +661,14 @@ pub fn rebuild_ypf(
             } else {
                 new_payload.clone()
             };
-            let plain_name = encode_cp932(&e.name.replace('/', "\\"))?;
             built.push(Built {
-                name_hash: crc32(&plain_name),
+                name_hash: e.name_hash,
                 plain_name,
                 file_type: e.file_type,
                 is_packed: e.is_packed,
                 unpacked: new_payload.len() as u32,
-                checksum: adler32(&packed),
+                checksum: layout.data_hash(&packed),
                 packed,
-                extra: vec![0u8; extra_sz],
             });
         } else {
             let start = e.offset as usize;
@@ -594,11 +677,10 @@ pub fn rebuild_ypf(
                 .filter(|x| *x <= original.data.len())
                 .ok_or_else(|| err(&label, format!("cannot copy entry {}", e.name)))?;
             let packed = original.data[start..end].to_vec();
-            // Recover plaintext name from stored index_name
-            let mut plain_name = e.index_name.clone();
-            for b in &mut plain_name {
-                *b ^= name_key;
-            }
+            let checksum = match layout {
+                Layout::Modern if e.checksum == 0 => layout.data_hash(&packed),
+                _ => e.checksum,
+            };
             built.push(Built {
                 name_hash: e.name_hash,
                 plain_name,
@@ -606,12 +688,7 @@ pub fn rebuild_ypf(
                 is_packed: e.is_packed,
                 unpacked: e.unpacked_size,
                 packed,
-                checksum: e.checksum,
-                extra: if e.extra.len() == extra_sz {
-                    e.extra.clone()
-                } else {
-                    vec![0u8; extra_sz]
-                },
+                checksum,
             });
         }
     }
@@ -620,7 +697,7 @@ pub fn rebuild_ypf(
     let mut index_len = 0usize;
     for b in &built {
         index_len = index_len
-            .checked_add(5 + b.plain_name.len() + ENTRY_FIXED_AFTER_NAME + extra_sz)
+            .checked_add(5 + b.plain_name.len() + layout.record_size())
             .ok_or_else(|| err(&label, "index size overflow"))?;
     }
     let data_offset = HEADER_SIZE
@@ -651,12 +728,8 @@ pub fn rebuild_ypf(
         out[idx + 2..idx + 6].copy_from_slice(&b.unpacked.to_le_bytes());
         let psz = b.packed.len() as u32;
         out[idx + 6..idx + 10].copy_from_slice(&psz.to_le_bytes());
-        out[idx + 10..idx + 14].copy_from_slice(&data_cursor.to_le_bytes());
-        out[idx + 14..idx + 18].copy_from_slice(&b.checksum.to_le_bytes());
-        for j in 0..extra_sz {
-            out[idx + 18 + j] = b.extra.get(j).copied().unwrap_or(0);
-        }
-        idx += ENTRY_FIXED_AFTER_NAME + extra_sz;
+        layout.put_location(&mut out[idx..], u64::from(data_cursor), b.checksum)?;
+        idx += layout.record_size();
         data_cursor = data_cursor
             .checked_add(psz)
             .ok_or_else(|| err(&label, "payload offset overflow"))?;
@@ -831,5 +904,72 @@ mod tests {
         let b = again.entries.iter().find(|e| e.name == "b.ybn").unwrap();
         assert_eq!(again.read_entry(a).unwrap(), b"ZZZZ");
         assert_eq!(again.read_entry(b).unwrap(), b"BBBB");
+    }
+
+    /// Index record of `name` as the engine reads it: name hash, type, packed
+    /// flag, unpacked and stored size, 64-bit offset, data hash. Walks the bytes
+    /// on its own, so it does not share a mistake with the reader above.
+    fn modern_record(bytes: &[u8], name: &[u8]) -> (u32, u8, u8, u32, u32, u64, u32) {
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let at = bytes[..u32_at(12) as usize]
+            .windows(name.len())
+            .position(|window| window.iter().zip(name).all(|(a, b)| a ^ b == 0xC9))
+            .expect("name in the index");
+        let end = at + name.len();
+        (
+            u32_at(at - 5),
+            bytes[end],
+            bytes[end + 1],
+            u32_at(end + 2),
+            u32_at(end + 6),
+            u64::from_le_bytes(bytes[end + 10..end + 18].try_into().unwrap()),
+            u32_at(end + 18),
+        )
+    }
+
+    /// The hashes come from the index of a commercial game's archive (version
+    /// 500), not from this crate.
+    #[test]
+    fn a_rebuilt_modern_archive_has_the_records_the_engine_reads() {
+        let names = [r"ysbin\yst00034.ybn", r"ysbin\yst00542.ybn"];
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| (name.to_string(), b"YSTB original".to_vec(), false))
+            .collect();
+        for version in [484, 500] {
+            let original = write_ypf(version, 0xC9, &files).unwrap();
+            let archive = YpfArchive::from_bytes(PathBuf::from("ysbin.ypf"), original).unwrap();
+            let replaced = HashMap::from([("ysbin/yst00034.ybn".to_string(), b"abcd".to_vec())]);
+            let rebuilt = rebuild_ypf(&archive, &replaced).unwrap();
+            let index_end = u32::from_le_bytes(rebuilt[12..16].try_into().unwrap()) as u64;
+            assert_eq!(
+                modern_record(&rebuilt, names[0].as_bytes()),
+                (0x0033_AE52, 0, 0, 4, 4, index_end, 0x2687_3021),
+                "version {version}"
+            );
+            let (hash, _, _, unpacked, stored, offset, _) =
+                modern_record(&rebuilt, names[1].as_bytes());
+            assert_eq!(
+                (hash, unpacked, stored, offset),
+                (0x00CD_F210, 13, 13, index_end + 4)
+            );
+            assert_eq!(&rebuilt[offset as usize..], b"YSTB original");
+        }
+    }
+
+    /// Locust 0.3 wrote an Adler-32 checksum where the upper half of the offset
+    /// belongs. Such an archive is read, and injecting again repairs it.
+    #[test]
+    fn an_archive_damaged_by_an_older_version_is_repaired() {
+        let files = vec![("a.ybn".into(), b"AAAA".to_vec(), false)];
+        let intact = write_ypf(500, 0xC9, &files).unwrap();
+        let mut damaged = intact.clone();
+        let record = HEADER_SIZE + 5 + b"a.ybn".len();
+        damaged[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(&crc32(b"a.ybn").to_le_bytes());
+        damaged[record + 14..record + 18].copy_from_slice(&adler32(b"AAAA").to_le_bytes());
+        damaged[record + 18..record + 22].fill(0);
+        let archive = YpfArchive::from_bytes(PathBuf::from("d.ypf"), damaged).unwrap();
+        assert_eq!(archive.read_entry(&archive.entries[0]).unwrap(), b"AAAA");
+        assert_eq!(rebuild_ypf(&archive, &HashMap::new()).unwrap(), intact);
     }
 }
