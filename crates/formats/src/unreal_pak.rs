@@ -30,7 +30,8 @@
 //! and IoStore remain unsupported. No archive-wide scan is used for them.
 //!
 //! # Writer support
-//! Uncompressed patch PAKs in versions 3, 7 and 8. Modern bases map to v8;
+//! Uncompressed patch PAKs in versions 1 to 8, never newer than the base.
+//! Bases from v9 on map to v8;
 //! whether a particular game mounts the overlay remains game-dependent.
 
 use std::io::{Read, Seek, SeekFrom};
@@ -765,14 +766,13 @@ pub struct PakWriteFile {
 /// Map a base pak version to a version we can write.
 pub fn writable_version(base_version: u32) -> Result<u32, PakError> {
     match base_version {
-        1..=3 => Ok(3), // write v3 for 1–3
-        4..=7 => Ok(7),
-        8 => Ok(8),
+        // An engine refuses versions newer than its own.
+        1..=8 => Ok(base_version),
         // v9–11: emit v8 which modern UE still loads for patch paks.
         9..=11 => Ok(WRITE_VERSION_MODERN),
         v => Err(err(
             "pak",
-            format!("unsupported pak version {v} for writing (supported base 1–11 → write 3/7/8)"),
+            format!("unsupported pak version {v} for writing (supported base 1–11 → write 1–8)"),
         )),
     }
 }
@@ -780,7 +780,7 @@ pub fn writable_version(base_version: u32) -> Result<u32, PakError> {
 /// Build an uncompressed patch pak.
 ///
 /// `mount_point` should usually be `../../../` (UE default for content paks).
-/// `version` must be a writable version (3, 7, or 8).
+/// `version` must be a writable version (1 to 8).
 pub fn write_pak(
     mount_point: &str,
     version: u32,
@@ -809,11 +809,11 @@ fn write_pak_inner(
     compression_method: u32,
     file_label: &str,
 ) -> Result<Vec<u8>, PakError> {
-    if !matches!(version, 3 | 7 | 8) {
+    if !matches!(version, 1..=8) {
         return Err(err(
             file_label,
             format!(
-                "write_pak only supports versions 3, 7, 8 (got {version}); \
+                "write_pak only supports versions 1 to 8 (got {version}); \
                  use writable_version() to map the base pak"
             ),
         ));
@@ -1028,6 +1028,36 @@ mod tests {
     fn unsupported_write_version_errors() {
         let e = write_pak(DEFAULT_MOUNT_POINT, 11, &sample_files(), "x.pak").unwrap_err();
         assert!(e.message.contains("only supports"), "{}", e.message);
+    }
+
+    /// An engine refuses a PAK with a version newer than its own.
+    #[test]
+    fn a_patch_is_never_newer_than_the_game() {
+        for version in 1..=11 {
+            let patch = writable_version(version).unwrap();
+            assert_eq!(patch, version.min(8));
+            let bytes = write_pak(DEFAULT_MOUNT_POINT, patch, &sample_files(), "p.pak").unwrap();
+            let footer = read_footer(&bytes, "p.pak").unwrap();
+            assert_eq!(footer.version, patch);
+            // What the footer has before its magic, and after the index hash.
+            let (prefix, methods) = match patch {
+                1..=3 => (0, 0),
+                4..=6 => (1, 0),
+                7 => (17, 0),
+                _ => (17, 5 * 32),
+            };
+            assert_eq!(
+                footer.index_offset + footer.index_size + prefix + 44 + methods,
+                bytes.len() as u64,
+                "version {version}"
+            );
+            for file in sample_files() {
+                let index = read_index(&bytes, "p.pak").unwrap();
+                let record = index.records.iter().find(|r| r.name == file.name).unwrap();
+                let start = payload_offset(record, patch) as usize;
+                assert_eq!(bytes[start..start + file.data.len()], file.data[..]);
+            }
+        }
     }
 
     #[test]

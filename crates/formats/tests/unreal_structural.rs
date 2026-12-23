@@ -171,6 +171,121 @@ fn base_patch_and_generated_override_by_resource() {
     );
 }
 
+/// The paths of a patch pak as the engine resolves them.
+fn pak_paths(path: &Path) -> Vec<String> {
+    let index = read_index(&fs::read(path).unwrap(), "patch.pak").unwrap();
+    index
+        .records
+        .iter()
+        .map(|record| format!("{}{}", index.mount_point, record.name))
+        .collect()
+}
+
+fn translate_all(plugin: &UnrealPlugin, root: &Path) -> Vec<StringEntry> {
+    let mut entries = plugin.extract(root).unwrap();
+    for entry in &mut entries {
+        entry.translation = Some(format!("ES {}", entry.source));
+    }
+    entries
+}
+
+/// UnrealPak mounts a pak at the deepest folder that all its files share.
+#[test]
+fn a_patch_for_a_deep_mount_point_overrides_the_same_path() {
+    for (mount, name) in [
+        (
+            "../../../",
+            "TestGame/Content/Localization/Game/en/Game.locres",
+        ),
+        (
+            "../../../TestGame/Content/",
+            "Localization/Game/en/Game.locres",
+        ),
+        (
+            "../../../TestGame/Content/Localization/Game/en/",
+            "Game.locres",
+        ),
+        (
+            "../../",
+            "../TestGame/Content/Localization/Game/en/Game.locres",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = write_pak_named_with(
+            dir.path(),
+            "Game.pak",
+            mount,
+            &[(name, locres("Dialog", &[("Greeting", "Hello")]))],
+            false,
+        );
+        let plugin = UnrealPlugin::new();
+        let entries = translate_all(&plugin, dir.path());
+        let report = plugin.inject(dir.path(), &entries).unwrap();
+        assert_eq!(report.strings_written, 1);
+        assert_eq!(pak_paths(&report.files_written[0]), pak_paths(&base));
+        let shown = plugin.extract(dir.path()).unwrap();
+        assert_eq!(greeting_of(&shown), ["ES Hello"], "{mount}");
+    }
+}
+
+/// `Game.pak` and `Game_P.pak` are both overridden by `Game_LOCUST_P.pak`.
+#[test]
+fn base_and_patch_paks_share_one_translated_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    write_pak_named(
+        dir.path(),
+        "Game.pak",
+        &[
+            (
+                inner("en", "Game").as_str(),
+                locres("Dialog", &[("Greeting", "Hello")]),
+            ),
+            (
+                inner("en", "Menu").as_str(),
+                locres("Menu", &[("Greeting", "Welcome")]),
+            ),
+        ],
+    );
+    write_pak_named_with(
+        dir.path(),
+        "Game_P.pak",
+        "../../../TestGame/Content/Localization/",
+        &[
+            (
+                "Game/en/Game.locres",
+                locres("Dialog", &[("Greeting", "Hello patch")]),
+            ),
+            (
+                "Extra/en/Extra.locres",
+                locres("Extra", &[("Greeting", "New quest")]),
+            ),
+        ],
+        false,
+    );
+    let plugin = UnrealPlugin::new();
+    let mut entries = translate_all(&plugin, dir.path());
+    let report = plugin.inject(dir.path(), &entries).unwrap();
+    assert_eq!((report.strings_written, report.files_modified), (3, 1));
+    assert_eq!(report.files_written.len(), 1);
+    assert_eq!(
+        greeting_of(&plugin.extract(dir.path()).unwrap()),
+        ["ES Hello patch", "ES New quest", "ES Welcome"]
+    );
+
+    // The shared patch goes away only when no source pak needs it any more.
+    entries.sort_by(|a, b| a.source.cmp(&b.source));
+    entries[0].translation = Some(entries[0].source.clone());
+    entries[1].translation = Some(entries[1].source.clone());
+    plugin.inject(dir.path(), &entries).unwrap();
+    assert_eq!(
+        greeting_of(&plugin.extract(dir.path()).unwrap()),
+        ["ES Welcome", "Hello patch", "New quest"]
+    );
+    entries[2].translation = Some(entries[2].source.clone());
+    plugin.inject(dir.path(), &entries).unwrap();
+    assert!(!report.files_written[0].exists());
+}
+
 #[test]
 fn shuffled_creation_order_does_not_change_winner() {
     let dir = tempfile::tempdir().unwrap();

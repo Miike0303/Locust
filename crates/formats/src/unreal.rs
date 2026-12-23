@@ -95,6 +95,23 @@ fn pak_patch_rank(stem: &str) -> (u8, i32) {
     (0, 0)
 }
 
+fn is_iostore_toc(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("utoc"))
+}
+
+/// Rows of the `.locres` files inside an archive.
+fn embedded_locres_entries<'a>(entries: &[&'a StringEntry]) -> Vec<&'a StringEntry> {
+    entries
+        .iter()
+        .copied()
+        .filter(|e| {
+            is_locres_entry(e)
+                && e.metadata.get("locres_embedded") == Some(&serde_json::Value::Bool(true))
+        })
+        .collect()
+}
+
 fn locres_resource_from_virtual(virtual_path: &str) -> String {
     let mut segs: Vec<&str> = virtual_path
         .split('/')
@@ -651,23 +668,24 @@ fn locres_group_key(entry: &StringEntry) -> String {
     }
 }
 
-/// Group embedded locres entries by virtual resource (legacy: offset), apply
-/// translations, write one `<base>_LOCUST_P.pak` beside the source pak.
-///
-/// Returns `(strings_written, strings_skipped, optional_patch_path)`.
-fn inject_embedded_locres_patch_pak(
+/// The translated resources of one base pak.
+struct TranslatedResources {
+    mount: String,
+    version: u32,
+    files: Vec<PakWriteFile>,
+    written: usize,
+    skipped: usize,
+    unchanged: usize,
+}
+
+/// Group embedded locres entries by virtual resource (legacy: offset) and apply
+/// their translations. The base pak is only read.
+fn translated_resources(
     pak_path: &Path,
-    game_root: &Path,
     entries: &[&StringEntry],
     warnings: &mut Vec<String>,
     skip_reasons: &mut std::collections::BTreeMap<String, usize>,
-) -> Result<(usize, usize, Option<PathBuf>)> {
-    if pak_path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("utoc"))
-    {
-        return inject_iostore_locres_patch(pak_path, game_root, entries, warnings, skip_reasons);
-    }
+) -> Result<TranslatedResources> {
     let label = pak_path.display().to_string();
     let mut file = std::fs::File::open(pak_path)?;
     let file_len = file.metadata()?.len();
@@ -729,6 +747,7 @@ fn inject_embedded_locres_patch_pak(
     groups.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (group_key, group) in groups {
+        let mut record_name = None;
         let loc_bytes = if let Some(ref idx) = index {
             let rec = group
                 .iter()
@@ -750,6 +769,7 @@ fn inject_embedded_locres_patch_pak(
                 *skip_reasons.entry("missing_target".into()).or_default() += group.len();
                 continue;
             };
+            record_name = Some(rec.name.clone());
             match read_payload(&mut file, rec, idx.footer.version, file_len, &label) {
                 Ok(b) => b,
                 Err(e) => {
@@ -816,27 +836,13 @@ fn inject_embedded_locres_patch_pak(
             message: format!("serialize locres {group_key}: {e}"),
         })?;
 
-        let inner_name = group
-            .iter()
-            .find_map(|e| {
-                e.metadata
-                    .get("locres_resource")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
-            .or_else(|| {
-                index.as_ref().and_then(|idx| {
-                    off.and_then(|o| find_record_for_locres_offset(idx, o))
-                        .map(|r| r.name.clone())
-                })
-            })
-            .unwrap_or_else(|| {
-                format!(
-                    "TestGame/Content/Localization/locres_{}.locres",
-                    off.unwrap_or(0)
-                )
-            });
-        let inner_name = match canonical_inner_name(&inner_name) {
+        let record_name = record_name.unwrap_or_else(|| {
+            format!(
+                "TestGame/Content/Localization/locres_{}.locres",
+                off.unwrap_or(0)
+            )
+        });
+        let inner_name = match patch_record_name(&mount, &record_name) {
             Ok(name) => name,
             Err(e) => {
                 warnings.push(format!("refusing unsafe locres record path: {e}"));
@@ -853,41 +859,121 @@ fn inject_embedded_locres_patch_pak(
         });
     }
 
+    Ok(TranslatedResources {
+        mount: patch_mount(&mount).to_string(),
+        version: write_ver,
+        files: pak_files,
+        written,
+        skipped,
+        unchanged,
+    })
+}
+
+/// Unreal content paths start at `../../../`, however deep a pak is mounted.
+fn patch_mount(mount: &str) -> &str {
+    if mount.starts_with("../") {
+        DEFAULT_MOUNT_POINT
+    } else {
+        mount
+    }
+}
+
+/// Name, below [`patch_mount`], of the record that overrides `name` in a pak
+/// mounted at `mount`.
+fn patch_record_name(mount: &str, name: &str) -> std::result::Result<String, unreal_pak::PakError> {
+    if !mount.starts_with("../") {
+        return canonical_inner_name(name);
+    }
+    let path = mounted_resource_path(mount, name)?;
+    canonical_inner_name(path.strip_prefix(DEFAULT_MOUNT_POINT).unwrap_or(&path))
+}
+
+/// The patch pak that overrides `pak_path`.
+fn patch_output(pak_path: &Path) -> PathBuf {
     let candidate = unreal_pak::patch_pak_path(pak_path);
-    let out_path = if candidate == pak_path {
+    if candidate == pak_path {
         let stem = pak_path.file_stem().unwrap_or_default().to_string_lossy();
         pak_path.with_file_name(format!("{stem}_NEXT_LOCUST_P.pak"))
     } else {
         candidate
-    };
-    if pak_files.is_empty() {
+    }
+}
+
+/// Write one patch pak with the translated resources of all the base paks that it
+/// overrides: `Game.pak` and `Game_P.pak` share `Game_LOCUST_P.pak`. `sources` go
+/// from the lowest override rank to the highest.
+fn write_patch_pak(
+    out_path: &Path,
+    game_root: &Path,
+    sources: &[(&Path, Vec<&StringEntry>)],
+    warnings: &mut Vec<String>,
+    skip_reasons: &mut std::collections::BTreeMap<String, usize>,
+) -> Result<(usize, usize, bool)> {
+    let mut target: Option<(String, u32)> = None;
+    let mut files = std::collections::BTreeMap::new();
+    let (mut written, mut skipped, mut unchanged) = (0, 0, 0);
+    for (pak_path, entries) in sources {
+        let part = match translated_resources(pak_path, entries, warnings, skip_reasons) {
+            Ok(part) => part,
+            Err(e) => {
+                warnings.push(format!(
+                    "embedded locres patch pak for {}: {e}",
+                    pak_path.display()
+                ));
+                skipped += entries.len();
+                *skip_reasons.entry("error".into()).or_default() += entries.len();
+                continue;
+            }
+        };
+        skipped += part.skipped;
+        unchanged += part.unchanged;
+        if part.files.is_empty() {
+            continue;
+        }
+        let (mount, version) = target.get_or_insert((part.mount.clone(), part.version));
+        if *mount != part.mount {
+            warnings.push(format!(
+                "{} is mounted at '{}' and cannot share {}",
+                pak_path.display(),
+                part.mount,
+                out_path.display()
+            ));
+            skipped += part.written;
+            *skip_reasons.entry("error".into()).or_default() += part.written;
+            continue;
+        }
+        *version = part.version.max(*version);
+        written += part.written;
+        files.extend(part.files.into_iter().map(|file| (file.name.clone(), file)));
+    }
+
+    let Some((mount, version)) = target else {
         // Only a fully processed source-equal submission resets the overlay.
         // Other no-output cases (untranslated, stale or invalid rows) stay inert.
-        if unchanged > 0 && unchanged == entries.len() && out_path.try_exists()? {
-            update_overlay_with(game_root, &out_path, warnings, |_| Ok(None))?;
+        let submitted: usize = sources.iter().map(|(_, entries)| entries.len()).sum();
+        if unchanged > 0 && unchanged == submitted && out_path.try_exists()? {
+            update_overlay_with(game_root, out_path, warnings, |_| Ok(None))?;
             warnings.push(format!(
                 "removed localization patch pak {}",
                 out_path.display()
             ));
         }
-        return Ok((written, skipped, None));
-    }
+        return Ok((written, skipped, false));
+    };
 
-    pak_files.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let patch_bytes =
-        write_pak(&mount, write_ver, &pak_files, &label).map_err(|e| LocustError::ParseError {
+    let files: Vec<PakWriteFile> = files.into_values().collect();
+    let label = out_path.display().to_string();
+    let bytes =
+        write_pak(&mount, version, &files, &label).map_err(|e| LocustError::ParseError {
             file: label.clone(),
             message: e.message,
         })?;
-
-    write_overlay(game_root, &out_path, &patch_bytes, warnings)?;
+    write_overlay(game_root, out_path, &bytes, warnings)?;
     warnings.push(format!(
-        "wrote localization patch pak {} (version {write_ver}, {} file(s))",
-        out_path.display(),
-        pak_files.len()
+        "wrote localization patch pak {label} (version {version}, {} file(s))",
+        files.len()
     ));
-    Ok((written, skipped, Some(out_path)))
+    Ok((written, skipped, true))
 }
 
 /// Validate the canonical destination against the selected game, including
@@ -1750,6 +1836,47 @@ impl FormatPlugin for UnrealPlugin {
                 .push(entry);
         }
 
+        // Patch paks first: IoStore containers add theirs to one that exists.
+        let mut patches = std::collections::BTreeMap::<PathBuf, Vec<_>>::new();
+        for (file_path, file_entries) in &by_file {
+            let embedded = embedded_locres_entries(file_entries);
+            if !embedded.is_empty()
+                && file_path.exists()
+                && !is_locres_path(file_path)
+                && !is_iostore_toc(file_path)
+            {
+                patches
+                    .entry(patch_output(file_path))
+                    .or_default()
+                    .push((file_path.as_path(), embedded));
+            }
+        }
+        for (patch_path, mut sources) in patches {
+            sources.sort_by_key(|(path, _)| pak_override_key(path));
+            match write_patch_pak(
+                &patch_path,
+                game_lock.root(),
+                &sources,
+                &mut warnings,
+                &mut skip_reasons,
+            ) {
+                Ok((written, skipped, has_patch)) => {
+                    strings_written += written;
+                    strings_skipped += skipped;
+                    if has_patch {
+                        files_modified += 1;
+                        files_written.push(patch_path);
+                    }
+                }
+                Err(e) => {
+                    let submitted: usize = sources.iter().map(|(_, rows)| rows.len()).sum();
+                    warnings.push(format!("{}: {e}", patch_path.display()));
+                    strings_skipped += submitted;
+                    *skip_reasons.entry("error".into()).or_default() += submitted;
+                }
+            }
+        }
+
         for (file_path, file_entries) in &by_file {
             if !file_path.exists() {
                 strings_skipped += file_entries.len();
@@ -1811,19 +1938,9 @@ impl FormatPlugin for UnrealPlugin {
             }
 
             if any_locres && !is_locres_path(file_path) {
-                // Embedded locres → rebuild into sibling *_LOCUST_P.pak (UE mounts
-                // patch paks over the base; no base rewrite).
-                let embedded: Vec<&StringEntry> = file_entries
-                    .iter()
-                    .copied()
-                    .filter(|e| {
-                        is_locres_entry(e)
-                            && e.metadata.get("locres_embedded")
-                                == Some(&serde_json::Value::Bool(true))
-                    })
-                    .collect();
-                if !embedded.is_empty() {
-                    match inject_embedded_locres_patch_pak(
+                let embedded = embedded_locres_entries(file_entries);
+                if !embedded.is_empty() && is_iostore_toc(file_path) {
+                    match inject_iostore_locres_patch(
                         file_path,
                         game_lock.root(),
                         &embedded,
