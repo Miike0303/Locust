@@ -21,7 +21,7 @@ locust apply 'C:/juegos/copia-limpia' 'C:/traduccion/texto-y-fuente.zip'
 locust patch-rollback 'C:/juegos/copia-limpia'
 ```
 
-La combinación conserva identificador, versión, idioma, motor y entradas originales del parche base, y añade la fuente con hashes de origen y destino. Verifica el parche base y rechaza conflictos de destino, archivos alterados, rutas inseguras y diferencias de idioma/motor. MV y MZ pertenecen al adaptador `rpgmaker-mv` de Locust; `rpgmaker-mz` y las variantes con guion bajo se aceptan como alias al combinar. El límite de combinación es 256 MiB descomprimidos y 10 000 entradas. El archivo de salida debe ser nuevo; no se sobrescribe uno existente.
+La combinación conserva versión, idioma, motor y entradas originales del parche base, y añade la fuente con hashes de origen y destino. Tiene un identificador propio: si el parche base ya estaba publicado, el combinado se reconoce como otro parche. Verifica el parche base y rechaza conflictos de destino, archivos alterados, rutas inseguras y diferencias de idioma/motor. MV y MZ pertenecen al adaptador `rpgmaker-mv` de Locust; `rpgmaker-mz` y las variantes con guion bajo se aceptan como alias al combinar. El límite de combinación es 256 MiB descomprimidos y 10 000 entradas. El archivo de salida debe ser nuevo; no se sobrescribe uno existente.
 
 `apply` conserva el respaldo y recibo habituales; `patch-rollback` restaura tanto el texto como la fuente. Para actualizar una instalación ya parcheada, vuelve a una copia limpia o revierte el parche anterior antes de aplicar el combinado. Locust registra un parche instalado por juego: no fuerces un parche de fuente independiente encima de otro de traducción. Si omites `--base-patch`, se genera únicamente el parche de fuente.
 

@@ -46,7 +46,7 @@ fn font_cli_combined_patch_check_apply_and_rollback() {
     zip.write_all(&serde_json::to_vec(&json!({"schema_version":1,"patch_id":"base-font-cli-test","game_name":"fixture","engine":"rpgmaker_mz","language":"es","patch_version":"1.0.0","generator_version":"0.1.0","created_at":"2026-09-11T00:00:00Z","files":[{"path":"dialogue.txt","size":4,"patched_sha256":locust_core::database::sha256_hex(b"Hola"),"original_sha256":locust_core::database::sha256_hex(b"Hello")}]})).unwrap()).unwrap();
     zip.finish().unwrap();
     let output = dir.path().join("combined.zip");
-    locust()
+    let created = locust()
         .arg("font-patch")
         .arg(&game)
         .arg("--font")
@@ -78,7 +78,10 @@ fn font_cli_combined_patch_check_apply_and_rollback() {
     assert_eq!(std::fs::read(game.join("dialogue.txt")).unwrap(), b"Hola");
     let receipt: Value =
         serde_json::from_slice(&std::fs::read(game.join(".locust/receipt.json")).unwrap()).unwrap();
-    assert_eq!(receipt["patch_id"], "base-font-cli-test");
+    // The base may be published already: this is another patch.
+    let report: Value = serde_json::from_slice(&created.get_output().stdout).unwrap();
+    assert_ne!(receipt["patch_id"], "base-font-cli-test");
+    assert_eq!(receipt["patch_id"], report["manifest"]["patch_id"]);
     assert_eq!(receipt["replaced"].as_array().unwrap().len(), 2);
     locust().arg("patch-rollback").arg(&game).assert().success();
     assert_eq!(std::fs::read(game.join("fonts/game.ttf")).unwrap(), old);

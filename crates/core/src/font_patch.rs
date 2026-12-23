@@ -250,8 +250,9 @@ impl Drop for FontPatchStaging {
     }
 }
 
-/// Merge into a verified translation patch, keeping its identity and all its
-/// original hashes. The base must verify cleanly on the supplied game tree.
+/// Merge into a verified translation patch, keeping its version, its game and all
+/// its original hashes. The result has its own id: an installed base with the same
+/// id and version could not be told from it. The base must verify cleanly on the supplied game tree.
 /// This deliberately bounds in-memory loose-engine patches to 256 MiB.
 pub fn combine_font_patch(
     game_path: &Path,
@@ -411,6 +412,8 @@ pub fn combine_font_patch(
         return Err(invalid("font payload hash mismatch"));
     }
     base.files.push(font_entry);
+    base.patch_id = report.manifest.patch_id.clone();
+    base.created_at = report.manifest.created_at.clone();
     output
         .start_file(PatchManifest::FILENAME, options)
         .map_err(|e| invalid(e.to_string()))?;
@@ -658,7 +661,8 @@ mod tests {
         )
         .unwrap();
         let combined = combine_font_patch(dir.path(), &base_path, &bytes, &mut report).unwrap();
-        assert_eq!(report.manifest.patch_id, base.patch_id);
+        assert_ne!(report.manifest.patch_id, base.patch_id);
+        assert_ne!(report.manifest.created_at, base.created_at);
         assert_eq!(report.manifest.patch_version, base.patch_version);
         assert_eq!(report.manifest.files[0], base.files[0]);
         assert_eq!(report.manifest.files.len(), 2);
