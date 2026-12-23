@@ -31,7 +31,7 @@ interface PatchPackTabProps {
 	setLanguages: Dispatch<SetStateAction<string>>;
 	recordings: RecordedLang[];
 	pristine: boolean;
-	setPristine: Dispatch<SetStateAction<boolean>>;
+	setPristine: (value: boolean) => void;
 	pristineRecordings: RecordedLang[];
 	initialBackupId: string | undefined;
 	gamePath: string;
