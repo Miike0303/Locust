@@ -51,6 +51,14 @@ async fn c139_patch_status_exposes_injections_and_preserves_patch_fields() {
     assert_eq!(applied["injections"][0]["mode"], "direct");
     assert_eq!(applied["injections"][0]["language"], "es");
     assert!(applied["injections"][0]["applied_at"].is_string());
+    // A project opened from its page asks about the page itself.
+    let page = client
+        .post(format!("{url}/api/patch/status"))
+        .json(&json!({"game_path": game.join("story.html")}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.json::<Value>().await.unwrap(), applied);
     let receipt = locust_core::patch::Receipt {
         schema_version: 1,
         patch_id: "zip".into(),

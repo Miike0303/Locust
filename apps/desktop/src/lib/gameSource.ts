@@ -15,6 +15,14 @@ export function formatSourceKind(formatId?: string): GameSourceKind | undefined 
   return formatId === "godot-dialogic" ? "file" : formatId ? "directory" : undefined;
 }
 
+/**
+ * Whether the project was opened from a file (one HTML page, or a project
+ * database), so that its path is no game folder to patch.
+ */
+export function projectIsFile(project?: { path: string; format_id: string } | null): boolean {
+  return !!project && (formatSourceKind(project.format_id) === "file" || /\.(html?|db)$/i.test(project.path));
+}
+
 let pending = false;
 let settle: ((kind: GameSourceKind | null) => void) | undefined;
 const listeners = new Set<() => void>();
