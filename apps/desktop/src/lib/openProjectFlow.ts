@@ -1,4 +1,5 @@
 import { useProjectStore } from "../stores/projectStore";
+import { ApiError } from "./apiError";
 import { draftProjectKey } from "./projectScope";
 import { cancelProjectData, queryClient as sharedQueryClient } from "./queryClient";
 import { isTauri } from "./runtime";
@@ -209,14 +210,45 @@ export interface FolderOpenOptions {
   signal?: AbortSignal;
 }
 
+let opensInFlight = 0;
+
 /** Disable reads synchronously, then revert in-flight reads before the backend switches. */
 export async function openProjectTransition(open: () => Promise<ProjectOpenResponse>): Promise<ProjectOpenResponse> {
   const state = useProjectStore.getState();
   state.beginProjectTransition();
-  if (state.project) await cancelProjectData(sharedQueryClient, draftProjectKey(state.project));
-  // On failure the backend's identity is unconfirmed. Keep reads disabled until
-  // a later successful open delivers state through setProject (or clearProject).
-  return open();
+  opensInFlight += 1;
+  let refused = false;
+  try {
+    if (state.project) await cancelProjectData(sharedQueryClient, draftProjectKey(state.project));
+    return await open();
+  } catch (error) {
+    // An unreachable backend may still be opening the project; only an answer
+    // means that it finished.
+    refused = error instanceof ApiError;
+    throw error;
+  } finally {
+    opensInFlight -= 1;
+    if (refused && opensInFlight === 0) await keepOpenProject();
+  }
+}
+
+/**
+ * After a refused open, enable reads again if the backend confirms that the
+ * project on screen is still the open one. Otherwise they stay disabled until
+ * a later successful open delivers state through setProject (or clearProject).
+ */
+async function keepOpenProject(): Promise<void> {
+  const { project } = useProjectStore.getState();
+  if (!project) return;
+  const { getCurrentProject } = await import("./api");
+  const current = await getCurrentProject().catch(() => null);
+  const state = useProjectStore.getState();
+  if (
+    current && opensInFlight === 0 && state.project === project
+    && draftProjectKey(current) === draftProjectKey(project)
+  ) {
+    state.setProject(project);
+  }
 }
 
 /** Folder opening only. Explicit DB and legacy recent opening bypass this flow. */

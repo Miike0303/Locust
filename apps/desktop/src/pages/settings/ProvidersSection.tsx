@@ -12,6 +12,13 @@ import ModelPolicySettings from "./ModelPolicySettings";
 import SectionState from "./SectionState";
 import useSettingsSave from "./useSettingsSave";
 
+// Suggestions, not a limit: any model id can be typed. The first one is the
+// model the backend uses when none is saved (openai.rs, claude.rs).
+const MODELS: Record<string, string[]> = {
+  openai: ["gpt-4o-mini", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"],
+  claude: ["claude-haiku-4-5-20251001", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
+};
+
 export default function ProvidersSection() {
   const t = useT();
   const providersQuery = useQuery({ queryKey: ["providers"], queryFn: getProviders });
@@ -148,26 +155,24 @@ export default function ProvidersSection() {
                 className={`mt-1 ${SETTINGS_INPUT_CLASS}`} />
             </label>
           )}
-          {(p.id === "openai" || p.id === "claude") && (
+          {MODELS[p.id] && (
             <div className="mb-3">
               <label htmlFor={fieldId("model")} className="text-body text-text-muted">{t("settings.providers.model")}</label>
-              <select
+              <input
+                key={config.providers?.[p.id]?.model ?? "default"}
                 id={fieldId("model")}
-                defaultValue={config?.providers?.[p.id]?.model || ""}
-                onChange={(e) => saveKey(p.id, "model", e.target.value)}
+                list={fieldId("models")}
+                defaultValue={config.providers?.[p.id]?.model || ""}
+                placeholder={MODELS[p.id][0]}
+                onBlur={(e) => {
+                  const value = e.target.value.trim();
+                  if (value && value !== config.providers?.[p.id]?.model) void saveKey(p.id, "model", value);
+                }}
                 className={`mt-1 ${SETTINGS_INPUT_CLASS}`}
-              >
-                {p.id === "openai" && <>
-                  <option value="gpt-4o-mini">gpt-4o-mini</option>
-                  <option value="gpt-4o">gpt-4o</option>
-                  <option value="gpt-4-turbo">gpt-4-turbo</option>
-                </>}
-                {p.id === "claude" && <>
-                  <option value="claude-haiku-4-5-20251001">Haiku</option>
-                  <option value="claude-sonnet-4-6">Sonnet</option>
-                  <option value="claude-opus-4-6">Opus</option>
-                </>}
-              </select>
+              />
+              <datalist id={fieldId("models")}>
+                {MODELS[p.id].map(model => <option key={model} value={model} />)}
+              </datalist>
             </div>
           )}
 
