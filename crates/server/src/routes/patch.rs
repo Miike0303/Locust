@@ -54,6 +54,7 @@ pub(crate) async fn patch_cancel(
 
 #[derive(Deserialize)]
 pub(crate) struct PatchPathsRequest {
+    #[serde(deserialize_with = "patch_folder")]
     game_path: String,
     zip_path: Option<String>,
     /// http(s) URL of a patch zip — downloaded to a temp file then applied/verified.
@@ -414,6 +415,20 @@ fn entry_game_root(game_path: &Path) -> PathBuf {
     } else {
         game_path.to_path_buf()
     }
+}
+
+/// A project opened from a single file has that file as its path, and its patch
+/// belongs to the folder. A project database may lie outside the game's folder.
+fn patch_folder<'de, D: serde::Deserializer<'de>>(path: D) -> Result<String, D::Error> {
+    let path = <String as serde::Deserialize>::deserialize(path)?;
+    let file = Path::new(&path);
+    let database = file
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("db"));
+    if database || !file.is_file() {
+        return Ok(path);
+    }
+    Ok(entry_game_root(file).to_string_lossy().into_owned())
 }
 
 pub(crate) async fn patch_pack(
@@ -987,6 +1002,21 @@ mod tests {
                 }))
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn the_patch_of_a_single_file_belongs_to_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, expected) in [
+            ("story.qsp", dir.path().to_path_buf()),
+            ("Game.locust.db", dir.path().join("Game.locust.db")),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"").unwrap();
+            let request: super::PatchPathsRequest =
+                serde_json::from_value(serde_json::json!({ "game_path": path })).unwrap();
+            assert_eq!(std::path::Path::new(&request.game_path), expected, "{name}");
         }
     }
 
