@@ -924,6 +924,25 @@ pub fn rebuild(
     Ok(output)
 }
 
+/// Decode a quoted Variant string. Godot writes line breaks and tabs inside it
+/// as they are; JSON, which shares every other escape, wants them escaped.
+fn decode_string(quoted: &str) -> Result<String> {
+    let mut json = String::with_capacity(quoted.len());
+    let mut escaped = false;
+    for c in quoted.chars() {
+        if c < ' ' {
+            if escaped {
+                return Err(invalid("unsupported character string escape"));
+            }
+            json.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            json.push(c);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    serde_json::from_str(&json).map_err(|_| invalid("unsupported character string escape"))
+}
+
 struct Scanner<'a> {
     text: &'a str,
     at: usize,
@@ -961,16 +980,20 @@ impl Scanner<'_> {
                 escaped = true;
             } else if byte == b'"' {
                 return Ok(start..self.at);
-            } else if byte < 32 {
-                return Err(invalid("control character in Variant string"));
+            } else if byte == 0 {
+                return Err(invalid("NUL in Variant string"));
             }
         }
         Err(invalid("unterminated Variant string"))
     }
+    /// A String, or a StringName such as `&"key"`.
     fn string(&mut self) -> Result<String> {
+        self.whitespace();
+        if self.peek() == Some(&b'&') && self.text.as_bytes().get(self.at + 1) == Some(&b'"') {
+            self.at += 1;
+        }
         let range = self.string_end()?;
-        serde_json::from_str(&self.text[range])
-            .map_err(|_| invalid("unsupported character string escape"))
+        decode_string(&self.text[range])
     }
     fn skip_value(&mut self) -> Result<()> {
         self.whitespace();
@@ -1038,10 +1061,7 @@ pub fn parse_character(text: &str) -> Result<CharacterInfo> {
                     let mut literal = Scanner { text, at: start };
                     let quoted = literal.string_end()?;
                     if quoted == range {
-                        display_name = Some(
-                            serde_json::from_str(&text[quoted.clone()])
-                                .map_err(|_| invalid("unsupported character string escape"))?,
-                        );
+                        display_name = Some(decode_string(&text[quoted.clone()])?);
                         display_name_range = Some(quoted);
                     }
                 }
