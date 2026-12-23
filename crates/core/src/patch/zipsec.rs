@@ -143,12 +143,47 @@ pub fn safe_entry_path(normalized: &str, original: &str) -> Result<PathBuf> {
     Ok(components.iter().collect())
 }
 
+/// Why Windows cannot create this name, or could take it for the recovery folder
+/// (`LOCUST~1` is a short name of `.locust`). [`safe_stored_rel`] does not ask:
+/// an undo must accept what an older version recorded.
+fn windows_refusal(normalized: &str) -> Option<&'static str> {
+    let bad_part = |part: &str| {
+        part.encode_utf16().count() > 255
+            || part.contains(|c: char| c < ' ' || matches!(c, '?' | '*' | '"' | '<' | '>' | '|'))
+    };
+    let short_name_of_store = |first: &str| {
+        let first = first.to_ascii_uppercase();
+        first.split_once('~').is_some_and(|(stem, number)| {
+            let hashed = stem.len() == 6 && stem.starts_with("LO") && stem.is_ascii();
+            let hashed = hashed && stem[2..].bytes().all(|b| b.is_ascii_hexdigit());
+            (stem == "LOCUST" || hashed)
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+        })
+    };
+    let mut parts = normalized
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."));
+    if parts.clone().any(bad_part) {
+        Some("Windows cannot create this name")
+    } else if parts.next().is_some_and(short_name_of_store) {
+        Some("reserved: short name of the recovery directory")
+    } else {
+        None
+    }
+}
+
 /// Canonical game-relative ZIP key, used identically for metadata and content.
 pub(crate) fn canonical_archive_name(raw: &str) -> Result<String> {
     let normalized = normalize_entry_name(raw);
-    Ok(safe_entry_path(&normalized, raw)?
-        .to_string_lossy()
-        .replace('\\', "/"))
+    let path = safe_entry_path(&normalized, raw)?;
+    if let Some(reason) = windows_refusal(&normalized).filter(|_| cfg!(windows)) {
+        return Err(LocustError::PatchUnsafeEntry(format!(
+            "{} ({reason})",
+            raw.escape_debug()
+        )));
+    }
+    Ok(path.to_string_lossy().replace('\\', "/"))
 }
 
 /// Case-insensitive path key for detecting duplicate zip entries that would
@@ -463,6 +498,25 @@ mod tests {
                 safe_entry_path(&normalized, path).is_ok(),
                 "refused ordinary name {path}"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn archives_keep_ordinary_names_that_resemble_refused_ones() {
+        let longest = "a".repeat(255);
+        for name in ["data/a~1.txt", "LOCUST~x/a", "data/LOCUST~1", &longest] {
+            assert_eq!(canonical_archive_name(name).unwrap(), name);
+        }
+        for name in [
+            "locust~2/a",
+            "LO3F2A~1/a",
+            "data/a*",
+            &format!("{longest}a"),
+        ] {
+            assert!(canonical_archive_name(name).is_err(), "accepted {name}");
+            // An older version may have recorded it, and must be able to undo it.
+            assert!(safe_stored_rel(name).is_ok(), "{name}");
         }
     }
 

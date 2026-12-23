@@ -1,13 +1,15 @@
 //! Rollback to the pristine (or pre-apply) state using RULE R1.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::database::sha256_path;
 use crate::error::{LocustError, Result};
 
-use super::manifest::{BackupBaseline, BackupManifest, JournalState, ReceiptReplaced};
+use super::manifest::{
+    BackupBaseline, BackupManifest, JournalState, ReceiptAdded, ReceiptReplaced,
+};
 use super::store::{PatchStatus, PatchStore};
 use super::zipsec::{case_fold_key, safe_stored_rel};
 
@@ -79,6 +81,9 @@ fn rollback_under_lock_impl(
                 LocustError::PatchBackupIncomplete(detail) => {
                     LocustError::PatchBackupIncomplete(format!("{detail} — nothing was changed"))
                 }
+                LocustError::PatchError(detail) => {
+                    LocustError::PatchError(format!("{detail} — nothing was changed"))
+                }
                 other => other,
             })?;
     }
@@ -90,7 +95,15 @@ fn rollback_under_lock_impl(
         _ => (&[][..], &[][..]),
     };
     for path in added.iter().map(|file| &file.path).chain(dirs.iter()) {
-        super::zipsec::ensure_no_links(game_root, &safe_stored_rel(path)?)?;
+        match super::zipsec::ensure_no_links(game_root, &safe_stored_rel(path)?) {
+            Err(LocustError::IoError(error)) if nothing_can_be_there(&error) => {}
+            Err(LocustError::IoError(error)) => {
+                return Err(LocustError::PatchError(format!(
+                    "cannot look at {path}: {error} — nothing was changed"
+                )));
+            }
+            checked => checked?,
+        }
     }
 
     match status {
@@ -130,39 +143,22 @@ fn rollback_under_lock_impl(
                     "interrupted apply has no valid backup/manifest.json — refusing".into(),
                 ));
             };
-            let mut edited = Vec::new();
-            let mut delete_set = Vec::new();
-            let manifest_paths: std::collections::HashSet<_> =
-                bm.files.iter().map(|f| f.path.clone()).collect();
-
-            for a in &journal.plan.added {
-                if manifest_paths.contains(&a.path) {
-                    continue; // R1 veto
-                }
-                let rel = safe_stored_rel(&a.path)?;
-                let target = game_root.join(&rel);
-                if target.is_file() {
-                    let h = sha256_path(&target)?;
-                    if h != a.patched_sha256 {
-                        // Interruption cannot prove ownership of changed bytes:
-                        // the user may have edited this file after the crash.
-                        edited.push(a.path.clone());
-                    }
-                    delete_set.push(a.path.clone());
-                } else {
-                    // Already absent — fine.
-                }
-            }
+            // Interruption cannot prove ownership of changed bytes: the user may
+            // have edited a file after the crash.
+            let (delete_set, edited, unreadable) =
+                classify_added(game_root, &journal.plan.added, bm)?;
 
             if !edited.is_empty() && !opts.delete_modified_added {
                 return Ok(RollbackReport {
                     restored: 0,
                     deleted: 0,
                     baseline: Some(bm.baseline),
-                    messages: vec![format!(
+                    messages: std::iter::once(format!(
                         "abort: {} added file(s) differ from the interrupted patch — pass --force to delete them",
                         edited.len()
-                    )],
+                    ))
+                    .chain(unreadable)
+                    .collect(),
                     aborted_edited: edited,
                     torn_deleted: vec![],
                 });
@@ -184,13 +180,7 @@ fn rollback_under_lock_impl(
             j.state = JournalState::RollingBack;
             store.write_journal(&j)?;
 
-            for p in &delete_set {
-                let rel = safe_stored_rel(p)?;
-                let target = game_root.join(&rel);
-                if target.is_file() {
-                    fs::remove_file(&target)?;
-                }
-            }
+            delete_added(game_root, &delete_set)?;
 
             let mut restored = 0usize;
             for entry in &bm.files {
@@ -223,37 +213,19 @@ fn rollback_under_lock_impl(
                 ));
             };
 
-            let manifest_paths: std::collections::HashSet<_> =
-                bm.files.iter().map(|f| f.path.clone()).collect();
-
-            // Deletion set = added[] minus manifest paths (R1).
-            let mut delete_set = Vec::new();
-            let mut edited = Vec::new();
-            for a in &receipt.added {
-                if manifest_paths.contains(&a.path) {
-                    continue;
-                }
-                let rel = safe_stored_rel(&a.path)?;
-                let target = game_root.join(&rel);
-                if !target.is_file() {
-                    continue;
-                }
-                let h = sha256_path(&target)?;
-                if h != a.patched_sha256 {
-                    edited.push(a.path.clone());
-                }
-                delete_set.push(a.path.clone());
-            }
+            let (delete_set, edited, unreadable) = classify_added(game_root, &receipt.added, bm)?;
 
             if !edited.is_empty() && !opts.delete_modified_added {
                 return Ok(RollbackReport {
                     restored: 0,
                     deleted: 0,
                     baseline: Some(bm.baseline),
-                    messages: vec![format!(
+                    messages: std::iter::once(format!(
                         "abort: {} added file(s) were edited after apply — pass --force to delete them",
                         edited.len()
-                    )],
+                    ))
+                    .chain(unreadable)
+                    .collect(),
                     aborted_edited: edited,
                     torn_deleted: vec![],
                 });
@@ -273,13 +245,7 @@ fn rollback_under_lock_impl(
             // Journal rolling-back.
             // (receipt path has no journal usually; optional)
 
-            for p in &delete_set {
-                let rel = safe_stored_rel(p)?;
-                let target = game_root.join(&rel);
-                if target.is_file() {
-                    fs::remove_file(&target)?;
-                }
-            }
+            delete_added(game_root, &delete_set)?;
 
             let mut restored = 0usize;
             for entry in &bm.files {
@@ -309,6 +275,60 @@ fn rollback_under_lock_impl(
             })
         }
     }
+}
+
+/// The system refuses the name, or a parent is a file now (Unix says so; Windows
+/// says "not found"). An older version could record such a file but not create it.
+fn nothing_can_be_there(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidFilename | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// The added files to delete, those that are not as the patch left them, and a
+/// message for each one that cannot be read. Those are deleted first: what
+/// blocks the reading often blocks the deletion too, and then nothing else has
+/// changed. A file that the backup lists is restored instead (R1).
+fn classify_added(
+    game_root: &Path,
+    added: &[ReceiptAdded],
+    backup: &BackupManifest,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+    let saved: HashSet<_> = backup.files.iter().map(|file| &file.path).collect();
+    let (mut delete, mut edited, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
+    for file in added.iter().filter(|file| !saved.contains(&file.path)) {
+        let target = game_root.join(safe_stored_rel(&file.path)?);
+        if !target.is_file() {
+            continue;
+        }
+        match sha256_path(&target) {
+            Ok(hash) if hash == file.patched_sha256 => {}
+            Ok(_) => edited.push(file.path.clone()),
+            Err(error) => {
+                edited.push(file.path.clone());
+                unreadable.push(format!("{} cannot be read: {error}", file.path));
+                delete.insert(0, file.path.clone());
+                continue;
+            }
+        }
+        delete.push(file.path.clone());
+    }
+    Ok((delete, edited, unreadable))
+}
+
+fn delete_added(game_root: &Path, paths: &[String]) -> Result<()> {
+    for path in paths {
+        let target = game_root.join(safe_stored_rel(path)?);
+        if target.is_file() {
+            fs::remove_file(&target).map_err(|error| {
+                LocustError::PatchError(format!(
+                    "cannot delete {path}: {error}. Close what uses it and undo again to finish"
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove the folders that the install created, if nothing else is in them.
