@@ -1,14 +1,53 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::Result;
 use crate::fuzzy::{candidate_length_bounds, MAX_CHARS};
 
-use super::{lock_connection, Database, MemoryEntry};
+use super::strings::case_folding_glob;
+use super::{lock_connection, sha256_hex, Database, MemoryEntry};
 #[cfg(test)]
 use super::{MEMORY_LOOKUP_QUERIES, MEMORY_TRANSACTIONS};
+
+/// Give the memory the text that the user put in the place of `previous`, where it
+/// holds exactly that text for the language of the last run. An emptied one is
+/// forgotten.
+pub(super) fn correct_memory(
+    conn: &Connection,
+    source: &str,
+    previous: Option<&str>,
+    corrected: &str,
+) -> Result<()> {
+    let Some(previous) = previous.filter(|previous| *previous != corrected) else {
+        return Ok(());
+    };
+    // The rows hold the language of the last run; names can be equal in two of them.
+    let target: Option<String> = conn
+        .prepare_cached(
+            "SELECT '-' || target_lang FROM translation_runs
+             ORDER BY started_at DESC, id DESC LIMIT 1",
+        )?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    let hash = sha256_hex(source.as_bytes());
+    if corrected.trim().is_empty() {
+        conn.prepare_cached(
+            "DELETE FROM translation_memory WHERE source_hash = ?1 AND translation = ?2
+             AND (?3 IS NULL OR substr(lang_pair, -length(?3)) = ?3)",
+        )?
+        .execute(params![hash, previous, target])?;
+    } else {
+        conn.prepare_cached(
+            "UPDATE translation_memory SET translation = ?4
+             WHERE source_hash = ?1 AND translation = ?2
+             AND (?3 IS NULL OR substr(lang_pair, -length(?3)) = ?3)",
+        )?
+        .execute(params![hash, previous, target, corrected])?;
+    }
+    Ok(())
+}
 
 impl Database {
     /// Bounded, threshold-derived candidates for fuzzy TM suggestions.
@@ -248,13 +287,14 @@ impl Database {
         let mut params_vec: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
         if let Some(s) = search {
-            let like = format!("%{}%", s);
-            params_vec.push(Box::new(like.clone()));
-            params_vec.push(Box::new(like));
+            let (operator, pattern) = match case_folding_glob(s) {
+                Some(glob) => ("GLOB", glob),
+                None => ("LIKE", format!("%{s}%")),
+            };
+            params_vec.push(Box::new(pattern));
+            let n = params_vec.len();
             where_clauses.push(format!(
-                "(source LIKE ?{} OR translation LIKE ?{})",
-                params_vec.len() - 1,
-                params_vec.len()
+                "(source {operator} ?{n} OR translation {operator} ?{n})"
             ));
         }
         if let Some(lp) = lang_pair {
@@ -681,6 +721,122 @@ mod tests {
         let (past_end, total) = db.list_memory(None, None, 50, 3).unwrap();
         assert!(past_end.is_empty());
         assert_eq!(total, 3);
+    }
+
+    #[tokio::test]
+    async fn memory_search_is_literal_and_ignores_case() {
+        let db = Database::open_in_memory().unwrap();
+        for (hash, source, translation) in [
+            ("a", "100% sure", "Épico"),
+            ("b", "100 coins", "Monedas"),
+            ("c", "my_name", "Nombre"),
+            ("d", "my name", "Nombre"),
+        ] {
+            db.save_memory(hash, source, translation, "en-es")
+                .await
+                .unwrap();
+        }
+        for (search, expected) in [("100%", 1), ("épico", 1), ("my_", 1), ("nombre", 2)] {
+            let (rows, total) = db.list_memory(Some(search), Some("en-es"), 50, 0).unwrap();
+            assert_eq!((rows.len(), total), (expected, expected), "{search}");
+        }
+    }
+
+    /// Otherwise the next row with the same source gets the text the user rejected.
+    #[tokio::test]
+    async fn a_correction_reaches_the_memory() {
+        let entry = crate::models::StringEntry::new("row", "Attack", "a.json".into());
+        let hash = entry.source_hash();
+        let edit = |text: &str| crate::database::TranslationBatchItem {
+            id: "row".into(),
+            translation: text.into(),
+            expected_translation: Some(Some("Ataque".into())),
+        };
+        for (way, text, expected) in [
+            ("edit", "Atacar", Some("Atacar")),
+            ("edit", "", None),
+            ("replace", "Atacar", Some("Atacar")),
+            ("replace", " ", None),
+            ("import", "Atacar", Some("Atacar")),
+            ("edit", "Ataque", Some("Ataque")),
+        ] {
+            let db = Database::open_in_memory().unwrap();
+            db.save_entries(std::slice::from_ref(&entry)).unwrap();
+            db.save_translation("row", "Ataque", "google")
+                .await
+                .unwrap();
+            db.save_memory(&hash, "Attack", "Ataque", "en-es")
+                .await
+                .unwrap();
+            // Names and short words can be equal in two languages.
+            db.save_memory(&hash, "Attack", "Ataque", "en-gl")
+                .await
+                .unwrap();
+            db.record_translation_run(&crate::database::TranslationRun {
+                source_lang: "en".into(),
+                target_lang: "es".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            match way {
+                "edit" => {
+                    let saved = db.save_translation("row", text, "manual").await;
+                    assert!(saved.unwrap());
+                }
+                "replace" => {
+                    let report = db
+                        .save_translations_batch_if_unchanged(vec![edit(text)], "cli-replace")
+                        .await
+                        .unwrap();
+                    assert_eq!(report.applied, 1);
+                }
+                _ => {
+                    let row = crate::export::ImportedTranslation {
+                        id: "row".into(),
+                        source: "Attack".into(),
+                        translation: text.into(),
+                    };
+                    let report = db.save_imported_translations_batch(vec![row]).await;
+                    assert_eq!(report.unwrap().imported, 1);
+                }
+            }
+            let memory = |pair| db.lookup_memory(&hash, pair).unwrap();
+            assert_eq!(memory("en-es").as_deref(), expected, "{way} {text:?}");
+            // The same text in another language is not the one that was corrected.
+            assert_eq!(memory("en-gl").as_deref(), Some("Ataque"));
+            // A text that did not come from the memory leaves it alone.
+            db.save_translation("row", "Golpear", "manual")
+                .await
+                .unwrap();
+            db.save_memory(&hash, "Attack", "Ataque", "en-es")
+                .await
+                .unwrap();
+            db.save_translation("row", "Pegar", "manual").await.unwrap();
+            assert_eq!(memory("en-es").as_deref(), Some("Ataque"));
+        }
+    }
+
+    /// A save that is refused changes nothing.
+    #[tokio::test]
+    async fn a_refused_correction_does_not_reach_the_memory() {
+        let db = Database::open_in_memory().unwrap();
+        let entry = crate::models::StringEntry::new("row", "Attack", "a.json".into());
+        let hash = entry.source_hash();
+        db.save_entries(&[entry]).unwrap();
+        db.save_translation("row", "Ataque", "google")
+            .await
+            .unwrap();
+        db.save_memory(&hash, "Attack", "Ataque", "en-es")
+            .await
+            .unwrap();
+        let outcome = db
+            .save_translation_if_unchanged("row", "Atacar", "manual", Some(Some("Otro".into())))
+            .await
+            .unwrap();
+        assert_eq!(outcome, crate::database::TranslationSaveOutcome::Conflict);
+        let memory = db.lookup_memory(&hash, "en-es").unwrap();
+        assert_eq!(memory.as_deref(), Some("Ataque"));
     }
 
     #[tokio::test]
