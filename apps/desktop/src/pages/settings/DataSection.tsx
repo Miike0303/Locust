@@ -127,6 +127,8 @@ export default function DataSection() {
     id: string; restored: number; kept: BackupRestoreReport["kept"];
   } | null>(null);
 
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+
   const gameLabel = (sourcePath: string) =>
     gameFolderName(sourcePath) || t("settings.data.unknownGame");
 
@@ -145,11 +147,14 @@ export default function DataSection() {
         if (request !== previewRequest.current) return;
         cancelPendingAction();
         restoring = true;
+        setRestoringId(id);
         const report = await restoreBackup(id);
         // Core writes every inventoried file, including those already identical.
         const restored = report.replaced.length + report.recreated.length + report.identical.length;
         if (report.kept.length > 0) {
           setRestoreResult({ id, restored, kept: report.kept });
+          // The list above is lost when the user leaves this page meanwhile.
+          addToast("warning", t("settings.data.toast.restoredKept", { id, count: restored, kept: report.kept.length }));
         } else {
           addToast("success", t("settings.data.toast.restored", { id, count: restored }));
         }
@@ -157,6 +162,8 @@ export default function DataSection() {
         if (restoring || request === previewRequest.current) {
           addToast("error", t("settings.data.toast.restoreFailed", { error: e.message }));
         }
+      } finally {
+        if (restoring) setRestoringId(null);
       }
     } else {
       cancelPendingAction();
@@ -176,6 +183,9 @@ export default function DataSection() {
   return (
     <div className="space-y-6">
       <h2 className="text-page font-bold">{t("settings.data.title")}</h2>
+      {restoringId !== null && (
+        <p role="status" className="text-body text-text-muted">{t("settings.data.restoring", { id: restoringId })}</p>
+      )}
       {restoreResult && (
         <div role="alert" className="p-4 border border-warning bg-warning-muted text-warning rounded-xl space-y-2">
           <p className="font-semibold">
@@ -237,8 +247,8 @@ export default function DataSection() {
                     <td className="px-3 py-2 whitespace-nowrap">{formatDateTime(b.created_at, locale)}</td>
                     <td className="px-3 py-2 tabular-nums">{b.file_count}</td>
                     <td className="px-3 py-2 flex gap-2">
-                      <button onClick={() => openRestore({ kind: "restore", ...pending })} className="inline-flex items-center justify-center rounded-md p-2 text-accent-fg hover:bg-accent-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg" title={t("settings.data.restore")}><RotateCcw size={14} /></button>
-                      <button onClick={() => setPendingAction({ kind: "delete", ...pending })} className="inline-flex items-center justify-center rounded-md p-2 text-danger hover:bg-danger-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger" title={t("settings.data.delete")}><Trash2 size={14} /></button>
+                      <button onClick={() => openRestore({ kind: "restore", ...pending })} disabled={restoringId !== null} className="inline-flex items-center justify-center rounded-md p-2 disabled:opacity-50 text-accent-fg hover:bg-accent-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg" title={t("settings.data.restore")}><RotateCcw size={14} /></button>
+                      <button onClick={() => setPendingAction({ kind: "delete", ...pending })} disabled={restoringId !== null} className="inline-flex items-center justify-center rounded-md p-2 disabled:opacity-50 text-danger hover:bg-danger-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger" title={t("settings.data.delete")}><Trash2 size={14} /></button>
                     </td>
                   </tr>
                 );

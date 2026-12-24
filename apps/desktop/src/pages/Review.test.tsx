@@ -477,6 +477,43 @@ for (const revisited of [false, true]) {
   });
 }
 
+test("a review that ends with skipped texts says so and offers them again", async () => {
+  button(t("review.skip")).props.onClick();
+  await settle();
+  assert.equal(textarea().props.value, "Translation B");
+  assert.equal(button(t("review.skip")).props.disabled, true, "nothing comes after the last text");
+  await approve();
+  const end = text(render());
+  assert.ok(end.includes(t("review.end")) && end.includes(t("review.skippedHint", { count: 1 })), end);
+  assert.ok(!end.includes(t("review.completeHint")));
+  button(t("review.reviewSkipped")).props.onClick();
+  await settle();
+  assert.equal(textarea().props.value, "Translation A");
+  progress(1, 0, 1);
+  await approve();
+  assert.ok(text(render()).includes(t("review.completeHint")));
+});
+
+test("a failed next page shows a Retry that continues the review", async () => {
+  const page = JSON.stringify(["", "translated", 50]);
+  const failure = Promise.reject(new Error("Page unavailable"));
+  failure.catch(() => {});
+  h.fetchWaits = { [page]: failure };
+  await startWith(Array.from({ length: 60 }, (_, index) => row(`N${String(index).padStart(2, "0")}`)));
+  for (let index = 0; index < 50; index++) {
+    button(t("review.skip")).props.onClick();
+    await settle();
+  }
+  await settle();
+  assert.equal(textarea().props.value, "Translation N49");
+  assert.ok(text(render()).includes("Page unavailable"));
+  h.fetchWaits = {};
+  button(t("common.retry")).props.onClick();
+  await settle();
+  assert.equal(textarea().props.value, "Translation N50");
+  assert.ok(!text(render()).includes("Page unavailable"));
+});
+
 test("a revised approval waits for persistence before advancing", async () => {
   await approve();
   button(t("review.previous")).props.onClick();
@@ -543,7 +580,8 @@ test("pending approval disables actions and synchronously blocks stale clicks an
   }
   assert.equal(textarea().props.value, "Translation C");
   progress(3, 1, 3);
-  for (const key of actions) assert.equal(button(t(key)).props.disabled, false, key);
+  // C is the last text, so there is nothing to skip to.
+  for (const key of actions) assert.equal(button(t(key)).props.disabled, key === "review.skip", key);
 });
 
 test("a failed delayed approval releases the guard and retries the same row", async () => {

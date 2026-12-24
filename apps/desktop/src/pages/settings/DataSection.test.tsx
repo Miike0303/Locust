@@ -18,6 +18,7 @@ const label = (key: string, params?: Record<string, string | number>) => t(key a
 const h = {
   t, getLocale, slots: [] as any[], cursor: 0, calls: [] as { url: string; method: string }[], toasts: [] as unknown[][],
   preview: report, failure: "", restoreFailure: "", wait: null as Promise<void> | null,
+  restoreWait: null as Promise<void> | null,
   query: null as Record<string, unknown> | null,
   setTauri: (_value: boolean) => {},
   state(initial: any) {
@@ -67,6 +68,7 @@ globalThis.fetch = async (url, init) => {
     if (h.wait) await h.wait;
     return new Response(failure || JSON.stringify(preview), { status: failure ? 409 : 200 });
   }
+  if (h.restoreWait) await h.restoreWait;
   return new Response(h.restoreFailure || JSON.stringify(report), { status: h.restoreFailure ? 409 : 200 });
 };
 const api = await import("../../lib/api.ts");
@@ -97,7 +99,7 @@ function previewCalls() { return h.calls.filter(call => call.url.endsWith("?dry_
 function writes() { return h.calls.filter(call => call.url.endsWith("/restore")); }
 
 beforeEach(() => {
-  h.slots = []; h.calls = []; h.toasts = []; h.preview = report; h.failure = ""; h.restoreFailure = ""; h.wait = null;
+  h.slots = []; h.calls = []; h.toasts = []; h.preview = report; h.failure = ""; h.restoreFailure = ""; h.wait = null; h.restoreWait = null;
   h.query = null; h.setTauri(true); setLocale("en");
 });
 
@@ -189,6 +191,34 @@ test("Confirm sends the normal restore request after preview so core revalidates
   assert.equal(previewCalls().length, 1);
   assert.deepEqual(writes(), [{ url: "http://localhost:7842/api/backups/before%20injection/restore", method: "POST" }]);
   assert.ok(!nodes(tree()).some(node => node.props?.open));
+});
+
+for (const failure of ["", "disk full"]) {
+  test(`a running restore is shown and blocks the other actions until it ends (failure=${!!failure})`, async () => {
+    const actions = () => nodes(tree()).filter(node =>
+      node.type === "button" && [t("settings.data.restore"), t("settings.data.delete")].includes(node.props.title));
+    const running = t("settings.data.restoring", { id: backup.id });
+    let finish!: () => void;
+    h.restoreFailure = failure;
+    h.restoreWait = new Promise(resolve => { finish = resolve; });
+    await open();
+    assert.ok(!markup().includes(running));
+    const restore = dialog().props.onConfirm();
+    while (!writes().length) await new Promise(resolve => setTimeout(resolve));
+    assert.ok(markup().includes(running));
+    assert.deepEqual(actions().map(node => node.props.disabled), [true, true]);
+    finish();
+    await restore;
+    assert.ok(!markup().includes(running));
+    assert.deepEqual(actions().map(node => node.props.disabled), [false, false]);
+  });
+}
+
+test("files that a restore keeps are also reported outside this page", async () => {
+  await open();
+  await dialog().props.onConfirm();
+  assert.deepEqual(h.toasts, [["warning", t("settings.data.toast.restoredKept", { id: backup.id, count: 3, kept: 1 })]]);
+  assert.ok(markup().includes("save.dat"), "the page still lists them with the reasons");
 });
 
 test("a successful advisory preview does not hide a failure from the real restore", async () => {

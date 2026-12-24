@@ -16,6 +16,7 @@ import {
 	type StringStatus,
 } from "../lib/api";
 import { LANGUAGES } from "../lib/languages";
+import { readLastUsedTranslationPrefs } from "../lib/translationDefaults";
 import { useProjectStore } from "../stores/projectStore";
 import { addLog } from "../stores/logStore";
 import { addToast } from "../stores/toastStore";
@@ -40,6 +41,12 @@ function relativeFilePath(file: string, projectPath: string): string {
 	return path.startsWith(root) ? path.slice(root.length) : path;
 }
 
+/** The last translation target, as the other dialogs use, or Spanish. */
+function defaultExportLanguage(): string {
+	const target = readLastUsedTranslationPrefs().target;
+	return LANGUAGES.find((l) => l.code === target)?.code ?? "es";
+}
+
 interface ExportModalProps {
 	open: boolean;
 	onClose: () => void;
@@ -55,7 +62,7 @@ export default function ExportModal({
 	const { project } = useProjectStore();
 	const [mode, setMode] = useState<Mode>("export");
 	const [format, setFormat] = useState<ImportFormat>("po");
-	const [lang, setLang] = useState("es");
+	const [lang, setLang] = useState(defaultExportLanguage);
 	const [sourceLang, setSourceLang] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [file, setFile] = useState("");
@@ -102,6 +109,10 @@ export default function ExportModal({
 		staleTime: 0,
 		retry: false,
 	});
+	// The dialog stays mounted, so each visit takes the language of the last translation.
+	useEffect(() => {
+		if (open) setLang(defaultExportLanguage());
+	}, [open]);
 	useEffect(() => {
 		setFile("");
 		setStatuses(STATUSES);
@@ -184,7 +195,7 @@ export default function ExportModal({
 		}
 	};
 
-	const reportImport = (result: ImportCounts, name: string) => {
+	const reportImport = (result: ImportCounts, name: string, dialogOpen: boolean) => {
 		const message = result.skipped
 			? t("export.toast.importedSkipped", { count: result.imported, skipped: result.skipped })
 			: t("export.toast.imported", { count: result.imported });
@@ -198,7 +209,7 @@ export default function ExportModal({
 				outdated: t("activity.import.outdated", { count: result.stale_sources ?? 0 }),
 			}), name, "import");
 		onImported?.();
-		onClose();
+		if (dialogOpen) onClose();
 	};
 
 	const clearImportPreview = () => {
@@ -280,15 +291,18 @@ export default function ExportModal({
 		setImportError("");
 		try {
 			const result = await applyImportPreview(format, importSource.value, keepExisting, preview.plan_token, allowUndeclaredLanguage);
-			if (isCurrentImport(generation)) {
-				setPreview(null);
-				reportImport(result, importSource.name);
-			}
+			// Closing the dialog does not stop the import: say how it ended.
+			const current = isCurrentImport(generation);
+			if (current) setPreview(null);
+			reportImport(result, importSource.name, current);
 		} catch (err: unknown) {
-			if (!isCurrentImport(generation)) return;
-			setPreview(null);
 			const raw = err instanceof ApiError ? err.raw : err instanceof Error ? err.message : String(err);
 			addLog("error", t("activity.import.failed"), raw, "import");
+			if (!isCurrentImport(generation)) {
+				addToast("error", t("export.toast.importFailed", { error: err instanceof Error ? err.message : String(err) }));
+				return;
+			}
+			setPreview(null);
 			const stale = /stale/i.test(raw);
 			setStalePlan(stale);
 			setImportError(stale ? t("export.preview.stale") : err instanceof Error ? err.message : String(err));
@@ -559,7 +573,8 @@ export default function ExportModal({
 					<button
 						type="button"
 						onClick={() => { clearImportPreview(); onClose(); }}
-						className="px-3 py-2 text-body rounded border border-border bg-surface text-text hover:bg-surface-muted focus:outline-none focus:ring-2 focus:ring-accent-fg"
+						disabled={mode === "import" && loading}
+						className="px-3 py-2 text-body rounded border border-border bg-surface text-text hover:bg-surface-muted focus:outline-none focus:ring-2 focus:ring-accent-fg disabled:opacity-50"
 					>
 						{t("common.cancel")}
 					</button>
