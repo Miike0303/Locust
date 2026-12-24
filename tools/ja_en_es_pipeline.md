@@ -296,8 +296,8 @@ including RPA, RPYC, XP3, ZIP, 7z, RAR, ASAR, NW and JSONO. KiriKiri is
 sniffer or a claim of complete extraction from arbitrary deployments.
 
 Current loose Ren'Py/KAG extraction rows may lack explicit `format_id` metadata;
-absence is accepted only for recognized `.rpy#<line>` / `.ks#kag:<line>...` physical
-locators. An explicit malformed/wrong format stamp always refuses. Duplicate
+absence is accepted only for recognized `.rpy#<line>` (`.rpy#<line>.<n>` from the
+second text of a line) / `.ks#kag:<line>...` physical locators. An explicit malformed/wrong format stamp always refuses. Duplicate
 texts remain separate resources. Locust extraction/filtering is the inventory
 boundary: exact preservation of extracted slots does not prove every visible
 runtime string was discovered.

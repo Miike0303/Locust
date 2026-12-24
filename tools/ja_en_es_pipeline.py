@@ -976,7 +976,7 @@ def inventory(rows, root, format_id):
         else:
             # Current loose Ren'Py/KAG extractors predate the explicit stamp.
             # Accept absence ONLY for their unambiguous physical locators.
-            legacy = ((format_id == "renpy" and path.endswith(".rpy") and re.search(r"#\d+$", value["id"]))
+            legacy = ((format_id == "renpy" and path.endswith(".rpy") and re.search(r"#\d+(?:\.\d+)?$", value["id"]))
                       or (format_id == "kirikiri" and path.endswith(".ks") and re.search(r"#kag:\d+(?::attr:\d+:[\w]+)?$", value["id"])))
             require(legacy or format_id == "html-game", "Missing recognized format provenance")
         require("locust_stale_translation" not in metadata, "Stale/malformed translation provenance")
