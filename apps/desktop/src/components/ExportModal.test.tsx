@@ -741,6 +741,47 @@ test("apply consumes the preview before another click can submit it", async () =
   assert.equal(h.imported, 1);
 });
 
+for (const failure of ["", "disk is full"]) {
+  test(`an import that ends after the dialog closed reports its ${failure ? "error" : "result"}`, async () => {
+    await chooseImport(true); await click("export.preview.action");
+    h.failure = failure;
+    button("export.preview.apply").props.onClick();
+    // It cannot be cancelled any more, so the dialog does not offer it.
+    assert.equal(button("common.cancel").props.disabled, true);
+    render(false);
+    const closed = h.closed;
+    await flush();
+    assert.equal(h.toasts.length, 1);
+    assert.equal(h.toasts[0][0], failure ? "error" : "warning");
+    assert.equal(h.logs.length, 1);
+    assert.equal(h.imported, failure ? 0 : 1);
+    assert.equal(h.closed, closed, "a dialog opened again meanwhile stays open");
+  });
+}
+
+test("an export starts with the language of the last translation", () => {
+  let target = "fr";
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: () => JSON.stringify({ source: "ja", target }), setItem() {},
+  } });
+  const language = () => nodes(render()).find(node => node.type === "select" && node.props.id === "export-scope-lang").props.value;
+  try {
+    assert.equal(language(), "fr");
+    // The editor keeps the closed dialog mounted while the user translates again.
+    render(false);
+    target = "de";
+    assert.equal(language(), "de");
+    select("lang", "it");
+    assert.equal(language(), "it", "the choice of the user stays while the dialog is open");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+  h.states = [];
+  assert.equal(language(), "es");
+});
+
 test("format, database, close and mode changes discard in-flight previews", async () => {
   for (const change of ["format", "database", "close", "mode"] as const) {
     h.states = []; h.effects = []; h.project = project;

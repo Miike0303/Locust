@@ -84,6 +84,7 @@ export default function Review() {
     return unsubscribe;
   }, []);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [approving, setApproving] = useState(false);
   const [speakers, setSpeakers] = useState<Record<string, string>>({});
@@ -142,6 +143,7 @@ export default function Review() {
     setShowDiff(false);
     setLoadError(null);
     setInitialLoading(true);
+    setPageError(null);
     fetchingRef.current = false;
     setContext(null);
     contextPages.current.clear();
@@ -211,6 +213,7 @@ export default function Review() {
           );
           queueRef.current = next;
           setQueue(next);
+          setPageError(null);
           setById((prev) => mergeEntriesById(prev, res.entries));
         }
       }
@@ -218,7 +221,8 @@ export default function Review() {
       if (gen !== loadGenRef.current) return;
       failed = true;
       const message = err instanceof Error ? err.message : String(err);
-      setLoadError(message);
+      if (state.bootstrapped) setPageError(message);
+      else setLoadError(message);
       setInitialLoading(false);
     } finally {
       if (gen === loadGenRef.current) fetchingRef.current = false;
@@ -491,6 +495,8 @@ export default function Review() {
 
   const showComplete = queue.complete && progress.total > 0;
   const showNothing = queue.bootstrapped && progress.total === 0;
+  const skipped = queue.items.length - queue.approvedIds.length;
+  const atEnd = queue.translatedExhausted && queue.reviewedExhausted && queue.index >= queue.items.length - 1;
 
   if (showComplete || showNothing) {
     return (
@@ -498,13 +504,24 @@ export default function Review() {
         <div className="border-b border-border p-4">{scopePicker}</div>
         <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
           <h1 className="text-page font-semibold text-text">
-            {showComplete ? t("review.complete") : t("review.nothing")}
+            {!showComplete ? t("review.nothing") : skipped > 0 ? t("review.end") : t("review.complete")}
           </h1>
           <p className="mt-2 mb-4 text-text-muted">
-            {showComplete
-              ? t("review.completeHint")
-              : t("review.nothingHint")}
+            {!showComplete
+              ? t("review.nothingHint")
+              : skipped > 0 ? t("review.skippedHint", { count: skipped }) : t("review.completeHint")}
           </p>
+          {showComplete && skipped > 0 && (
+            <button
+              onClick={() => {
+                resetSession();
+                void loadMore();
+              }}
+              className="mb-3 rounded border border-border bg-surface-muted px-4 py-2 font-medium hover:bg-surface"
+            >
+              {t("review.reviewSkipped")}
+            </button>
+          )}
           <button
             onClick={() => navigate("/editor")}
             className="rounded bg-accent px-4 py-2 font-medium text-white hover:bg-accent-hover"
@@ -548,6 +565,21 @@ export default function Review() {
 
       {loadError && (
         <p role="alert" className="px-6 pt-4 text-body text-danger">{loadError}</p>
+      )}
+
+      {pageError && (
+        <div role="alert" className="px-6 pt-4 flex items-center gap-3 text-body text-danger">
+          <p className="min-w-0 break-words">{pageError}</p>
+          <button
+            onClick={() => {
+              setPageError(null);
+              void loadMore();
+            }}
+            className="text-accent-fg hover:underline"
+          >
+            {t("common.retry")}
+          </button>
+        </div>
       )}
 
       {/* Content */}
@@ -650,7 +682,7 @@ export default function Review() {
           className="flex items-center gap-1.5 px-4 py-2 bg-surface-muted hover:bg-surface rounded text-body font-medium disabled:opacity-50">
           <ArrowLeft size={16} /> {t("review.previous")} <kbd className="text-caption text-text-muted ml-1">{REVIEW_KEYS.previous.toUpperCase()}</kbd>
         </button>
-        <button onClick={handleSkip} disabled={approving}
+        <button onClick={handleSkip} disabled={approving || atEnd}
           className="flex items-center gap-1.5 px-4 py-2 bg-surface-muted hover:bg-surface rounded text-body font-medium disabled:opacity-50">
           <SkipForward size={16} /> {t("review.skip")} <kbd className="text-caption text-text-muted ml-1">{REVIEW_KEYS.skip.toUpperCase()}</kbd>
         </button>
