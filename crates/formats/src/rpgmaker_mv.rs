@@ -7,6 +7,7 @@ use locust_core::error::{LocustError, Result};
 use locust_core::extraction::{Extraction, FormatPlugin, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
 
+use crate::rpgmaker_plugins;
 use crate::util::{decode_lzstring_base64_bounded, parse_err, MAX_ENTRY_DECODED};
 
 const ARRAY_FILES: &[&str] = &[
@@ -701,6 +702,18 @@ impl RpgMakerMvPlugin {
             }
         }
 
+        // A letter such as "G" is a symbol, not a name to translate.
+        if let Some(currency) = json.get("currencyUnit").and_then(|v| v.as_str()) {
+            if !currency.trim().is_empty() && (currency.len() > 2 || !currency.is_ascii()) {
+                let id = format!("{filename}#currencyUnit");
+                entries.push(
+                    StringEntry::new(id, currency, file_path.to_path_buf())
+                        .with_format_id("rpgmaker-mv")
+                        .with_tags(vec!["ui_label".to_string()]),
+                );
+            }
+        }
+
         if let Some(terms) = json.get("terms").and_then(|v| v.as_object()) {
             // terms.basic[]
             if let Some(basic) = terms.get("basic").and_then(|v| v.as_array()) {
@@ -957,11 +970,11 @@ impl RpgMakerMvPlugin {
             }
         }
 
-        // System: "gameTitle"
-        if parts.len() == 1 && parts[0] == "gameTitle" {
+        // System: "gameTitle", "currencyUnit"
+        if parts.len() == 1 && matches!(parts[0], "gameTitle" | "currencyUnit") {
             if let Some(obj) = json.as_object_mut() {
                 obj.insert(
-                    "gameTitle".to_string(),
+                    parts[0].to_string(),
                     serde_json::Value::String(translation.to_string()),
                 );
             }
@@ -2617,6 +2630,11 @@ impl FormatPlugin for RpgMakerMvPlugin {
             }
         }
 
+        match rpgmaker_plugins::extract(&rpgmaker_plugins::file_beside(&data_dir)) {
+            Ok(entries) => all_entries.extend(entries),
+            Err(error) => warnings.push(format!("skipped js/plugins.js: {error}")),
+        }
+
         Ok(Extraction {
             complete: warnings.is_empty(),
             entries: all_entries,
@@ -2663,11 +2681,22 @@ impl FormatPlugin for RpgMakerMvPlugin {
             return Self::inject_add_iavra_packs(game_root, &data_dir, lang, entries);
         }
 
+        // No language plugin reads the parameters of the other plugins.
+        let (plugin_rows, entries): (Vec<&StringEntry>, Vec<&StringEntry>) = entries
+            .iter()
+            .partition(|entry| rpgmaker_plugins::is_plugin_row(entry));
         let version = Self::detect_version(game_root);
         let mut strings_written = 0;
-        let mut strings_skipped = 0;
+        let mut strings_skipped = plugin_rows.len();
         let mut files_written: Vec<PathBuf> = Vec::new();
         let mut warnings = Vec::new();
+        if plugin_rows.iter().any(|row| row.translation.is_some()) {
+            warnings.push(
+                "The texts of js/plugins.js are not in the added language. Replace and Direct mode \
+                 translate them."
+                    .to_string(),
+            );
+        }
 
         match version {
             MvMzVersion::Mz | MvMzVersion::Unknown => {
@@ -2776,6 +2805,10 @@ impl RpgMakerMvPlugin {
         let mut skip_reasons = std::collections::BTreeMap::new();
         let warnings = Vec::new();
         let mut files_written: Vec<PathBuf> = Vec::new();
+
+        let (plugin_rows, entries): (Vec<&StringEntry>, Vec<&StringEntry>) = entries
+            .iter()
+            .partition(|entry| rpgmaker_plugins::is_plugin_row(entry));
 
         // First-seen file order governs reports, errors and coordinator writes;
         // the HashMap is only a lookup, never an iteration order.
@@ -2971,6 +3004,18 @@ impl RpgMakerMvPlugin {
                     files_modified += 1;
                     files_written.push(file_path.clone());
                 }
+            }
+        }
+
+        if !plugin_rows.is_empty() {
+            let file = rpgmaker_plugins::file_beside(&data_dir);
+            let report = rpgmaker_plugins::inject(&file, &plugin_rows, originals.get(&file))?;
+            files_modified += report.files_modified;
+            strings_written += report.strings_written;
+            strings_skipped += report.strings_skipped;
+            files_written.extend(report.files_written);
+            for (reason, count) in report.skip_reasons {
+                *skip_reasons.entry(reason).or_default() += count;
             }
         }
 
@@ -3305,6 +3350,33 @@ mod tests {
             } else {
                 fs::copy(entry.path(), &dest).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn the_name_of_the_currency_is_offered() {
+        let dir = temp_game_dir();
+        let data = RpgMakerMvPlugin::find_data_dir(dir.path()).unwrap();
+        let file = data.join("System.json");
+        for (name, offered) in [
+            ("ゴールド", true),
+            ("円", true),
+            ("Coins", true),
+            ("G", false),
+        ] {
+            let system = serde_json::json!({"gameTitle": "Game", "currencyUnit": name});
+            fs::write(&file, system.to_string()).unwrap();
+            let mut rows = RpgMakerMvPlugin::extract_file(&file).unwrap();
+            rows.retain(|row| row.id == "System.json#currencyUnit");
+            assert_eq!(rows.len(), usize::from(offered), "{name}");
+            for row in &mut rows {
+                row.translation = Some("Monedas".into());
+            }
+            RpgMakerMvPlugin::new().inject(dir.path(), &rows).unwrap();
+            let written = RpgMakerMvPlugin::read_data_json(&file).unwrap();
+            let expected = if offered { "Monedas" } else { name };
+            assert_eq!(written["currencyUnit"], expected);
+            assert_eq!(written["gameTitle"], "Game");
         }
     }
 

@@ -1,12 +1,16 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use locust_core::backup::{BackupManager, RevisionOriginal};
-use locust_core::database::Database;
+use locust_core::database::{Database, EntryFilter};
 use locust_core::error::Result;
-use locust_core::extraction::{inject_direct, DirectInjectReport, FormatPlugin, FormatRegistry};
-use locust_core::models::StringEntry;
+use locust_core::extraction::{
+    inject_direct, DirectInjectReport, FormatPlugin, FormatRegistry, MultiLangInjector,
+};
+use locust_core::models::{OutputMode, StringEntry};
+use locust_formats::rpgmaker_lang::register_language_with_db;
 use locust_formats::rpgmaker_mv::RpgMakerMvPlugin;
 use serde_json::json;
 
@@ -212,6 +216,104 @@ fn direct_revision_por_iavra_www_jsono() {
 #[test]
 fn direct_revision_por_iavra_data_jsono() {
     repeated_direct(false, true);
+}
+
+#[tokio::test]
+async fn direct_injections_keep_a_language_registered_after_adding_it() {
+    let f = Fixture::new(false, false);
+    let js = f.game.join("js");
+    fs::create_dir_all(&js).unwrap();
+    let file = js.join("plugins.js");
+    let plugins = r#"var $plugins = [
+{"name":"Iavra","status":true,"parameters":{"Languages":"jp, en","Language Labels":"en:English, jp:日本語"}},
+{"name":"YEP_SaveCore","status":true,"parameters":{"Save Command":"Save"}}
+];
+"#;
+    fs::write(&file, plugins).unwrap();
+    let (db, store, registry) = (Arc::new(f.db), Arc::new(f.store), Arc::new(f.registry));
+    let translate = |pass: &str| {
+        let mut rows = RpgMakerMvPlugin::new().extract(&f.game).unwrap();
+        rows.retain(|row| row.source == "Save" || row.source == "Pack greeting");
+        assert_eq!(rows.len(), 2);
+        for row in &mut rows {
+            row.translation = Some(format!("{pass} {}", row.source));
+        }
+        db.save_entries(&rows).unwrap();
+    };
+    translate("First");
+    let (sender, _receiver) = tokio::sync::mpsc::channel(100);
+    let added = MultiLangInjector::new(registry.clone(), db.clone(), store.clone())
+        .inject(
+            &f.game,
+            "rpgmaker-mv",
+            OutputMode::Add,
+            vec!["es".into()],
+            None,
+            sender,
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.languages_processed, ["es"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), plugins);
+    register_language_with_db(&f.game, "es", "Español", Some(&db)).unwrap();
+    for pass in ["Second", "Third"] {
+        let mut rows = db.get_entries(&EntryFilter::default()).unwrap();
+        for row in &mut rows {
+            row.translation = Some(format!("{pass} {}", row.source));
+        }
+        db.save_entries(&rows).unwrap();
+        let langs = ["es".to_string()];
+        inject_direct(&registry, &db, &store, &f.game, "rpgmaker-mv", &langs).unwrap();
+        let live = fs::read_to_string(&file).unwrap();
+        for expected in [
+            r#""Languages":"jp, en, es""#,
+            "es:Español",
+            format!(r#""Save Command":"{pass} Save""#).as_str(),
+        ] {
+            assert!(live.contains(expected), "{expected}\n{live}");
+        }
+    }
+}
+
+#[test]
+fn direct_revision_of_plugin_texts_starts_from_the_original() {
+    for www in [false, true] {
+        let mut f = Fixture::new(www, false);
+        let js = f.files[0].0.parent().unwrap().with_file_name("js");
+        fs::create_dir_all(&js).unwrap();
+        let file = js.join("plugins.js");
+        let original = r#"var $plugins = [
+{"name":"YEP_SaveCore","status":true,"parameters":{"Load Command":"Load","Save Command":"Save","Local Save":"file%1"}}
+];
+"#;
+        fs::write(&file, original).unwrap();
+        let extraction = RpgMakerMvPlugin::new()
+            .extract_with_diagnostics(&f.game)
+            .unwrap();
+        assert!(extraction.complete, "{:?}", extraction.warnings);
+        assert_eq!(extraction.entries.len(), 32);
+        f.rows = extraction.entries;
+        f.translate(1);
+        // This text looks like one that is not offered. It must not get stuck.
+        let load = f.rows.iter().position(|row| row.source == "Load").unwrap();
+        f.rows[load].translation = Some("Untitled".into());
+        f.db.save_entries(&f.rows).unwrap();
+        f.inject().unwrap();
+        let first = fs::read_to_string(&file).unwrap();
+        assert!(first.contains(r#""Load Command":"Untitled","Save Command":"Pass 1 "#));
+        assert!(first.contains(r#""Local Save":"file%1""#), "{first}");
+        for row in &mut f.rows {
+            row.translation = Some(row.source.clone());
+        }
+        f.rows[load].translation = Some("Cargar".into());
+        f.db.save_entries(&f.rows).unwrap();
+        let second = f.inject().unwrap();
+        assert_eq!(second.strings_written, f.rows.len(), "{second:?}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            original.replace(r#""Load""#, r#""Cargar""#)
+        );
+    }
 }
 
 #[test]
