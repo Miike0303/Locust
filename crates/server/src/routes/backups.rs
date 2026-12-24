@@ -26,6 +26,7 @@ pub(crate) async fn list_backups(
             let unreadable: Vec<_> = listing
                 .unreadable
                 .into_iter()
+                .chain(listing.unfinished)
                 .map(|(id, error)| serde_json::json!({"id": id, "error": error}))
                 .collect();
             Ok(serde_json::json!({"entries": listing.entries, "unreadable": unreadable}))

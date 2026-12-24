@@ -23,6 +23,9 @@ pub(crate) fn cmd_backups() -> anyhow::Result<()> {
     for (id, error) in &report.unreadable {
         eprintln!("warning: backup {id} has an unreadable manifest.json: {error}");
     }
+    for (id, message) in &report.unfinished {
+        eprintln!("warning: backup {id}: {message}");
+    }
     if report.entries.is_empty() {
         if !report.unreadable.is_empty() {
             anyhow::bail!("No readable injection backups found.");

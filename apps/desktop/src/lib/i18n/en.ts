@@ -823,7 +823,7 @@ export const en = {
   "settings.data.noBackups": "No backups found.",
   "settings.data.loadFailed": "Could not load backups: {error}",
   "settings.data.damagedBackups": "Damaged backups",
-  "settings.data.damagedHint": "These backups have unreadable manifests and cannot be restored here.",
+  "settings.data.damagedHint": "These backups are damaged or were never completed, and cannot be restored here.",
   "settings.data.col.game": "Game",
   "settings.data.col.id": "ID",
   "settings.data.col.created": "Created",
