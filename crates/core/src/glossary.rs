@@ -40,6 +40,7 @@ enum Script {
     Han,
     Hiragana,
     Katakana,
+    Hangul,
     Other,
 }
 
@@ -55,6 +56,7 @@ fn script(c: char) -> Script {
         | '\u{30fc}'..='\u{30ff}'
         | '\u{31f0}'..='\u{31ff}'
         | '\u{ff66}'..='\u{ff9f}' => Script::Katakana,
+        '\u{ac00}'..='\u{d7a3}' => Script::Hangul,
         _ => Script::Other,
     }
 }
@@ -73,6 +75,22 @@ fn word_goes_on(edge: char, next: char, term: &str) -> bool {
         (a, b) if a != b => false,
         _ => word_char(edge) && word_char(next),
     }
+}
+
+/// True when `rest` goes on with a Korean particle and nothing else, as after the
+/// name in `용사에게`. After one syllable it could be a part of the word.
+fn starts_with_korean_particle(term: &str, rest: &str) -> bool {
+    const PARTICLES: &str = "은 는 이 가 을 를 의 에 에서 에게 에게서 에는 에도 에게는 에게도 와 과 도 로 으로 로서 으로서 로써 으로써 만 부터 까지 께 께서 \
+        한테 처럼 보다 라고 이라고 라는 이라는 아 야 여 이여 나 이나 랑 이랑 하고 마다 밖에 조차 뿐 인 다 이다 였다 이었다 입니다 님 씨 들";
+    let hangul = |c: &char| script(*c) == Script::Hangul;
+    if term.chars().rev().take_while(hangul).count() < 2 {
+        return false;
+    }
+    let rest: String = rest.chars().take_while(hangul).collect();
+    let is_particle = |rest: &str| PARTICLES.split(' ').any(|particle| particle == rest);
+    // `용사님은`, `용사들이`: a title or a plural first.
+    let after_suffix = |suffix: &&str| rest.strip_prefix(*suffix).is_some_and(is_particle);
+    is_particle(&rest) || ["님", "씨", "들"].iter().any(after_suffix)
 }
 
 /// Whether terms saved for `saved` apply to a run over `pair`. With Auto-detect
@@ -176,9 +194,10 @@ impl VisibleGlossary {
                         continue;
                     }
                     if i > 0 && word_goes_on(chars[i].1, chars[i - 1].1, text)
-                        || chars
-                            .get(j + 1)
-                            .is_some_and(|c| word_goes_on(chars[j].1, c.1, text))
+                        || chars.get(j + 1).is_some_and(|c| {
+                            word_goes_on(chars[j].1, c.1, text)
+                                && !starts_with_korean_particle(text, &sanitized[end..])
+                        })
                     {
                         continue;
                     }
@@ -999,6 +1018,26 @@ mod tests {
             "さくらんぼ",
             "XHPが",
         ] {
+            assert_eq!(canonical(&entries, source).unwrap(), source);
+        }
+    }
+
+    /// Korean writes its particles after a word without a space.
+    #[test]
+    fn korean_terms_are_found_before_a_particle() {
+        let entries = [("용사", "Hero"), ("검", "sword"), ("HP", "Health")]
+            .map(|(term, target)| explicit(term, target, false));
+        for (source, expected) in [
+            ("용사는 강하다", "Hero는 강하다"),
+            ("용사에게 검 두 개", "Hero에게 sword 두 개"),
+            ("용사님은 용사들이", "Hero님은 Hero들이"),
+            ("용사!", "Hero!"),
+            ("HP가 줄었다", "Health가 줄었다"),
+        ] {
+            assert_eq!(canonical(&entries, source).unwrap(), expected);
+        }
+        // Parts of other words: `검은` means black.
+        for source in ["대용사는", "용사단이", "용사나무", "검은 고양이"] {
             assert_eq!(canonical(&entries, source).unwrap(), source);
         }
     }
