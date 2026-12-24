@@ -440,6 +440,137 @@ fn visible_text_that_looks_like_code_is_offered() {
     }
 }
 
+fn passage(name: &str, text: &str) -> String {
+    let text = text.replace('&', "&amp;").replace('<', "&lt;");
+    let text = text.replace('>', "&gt;").replace('"', "&quot;");
+    format!(r#"<tw-passagedata pid="1" name="{name}" tags="">{text}</tw-passagedata>"#)
+}
+
+#[test]
+fn an_apostrophe_in_a_macro_link_or_a_comment_does_not_hide_the_text_after_it() {
+    let (_dir, path) = write_game(&passage(
+        "Start",
+        concat!(
+            "Before.\n",
+            "<<link [[Don't go|Next]]>><</link>>\n",
+            "<!-- the author's note -->One.\n",
+            "/* another's note */Two.\n",
+            "/% a third's note %/Three.\n",
+            "<<set $a to 'x>>y', $b to [[1, 2], [3]]>>Four.\n",
+            "<<print $c /* can't */>>Five.\n",
+        ),
+    ));
+    let entries = SugarCubePlugin::new().extract(&path).unwrap();
+    // The texts that were hidden are numbered apart, so the others keep their ids.
+    assert_eq!(
+        by_id(&entries),
+        vec![
+            ("passage_1#Start#0", "Before."),
+            ("passage_1#Start#x0", "Don't go"),
+            ("passage_1#Start#x1", "One."),
+            ("passage_1#Start#x2", "Two."),
+            ("passage_1#Start#x3", "Three."),
+            ("passage_1#Start#1", "Four."),
+            ("passage_1#Start#x4", "Five."),
+        ]
+    );
+}
+
+#[test]
+fn labels_of_link_macros_are_offered() {
+    let original = passage(
+        "Start",
+        concat!(
+            r#"<<link "Go to the \"inn\"" "Inn">><</link>>"#,
+            r#"<<button 'Don\'t'>><<set $a to "code">><</button>>"#,
+            r#"<<linkreplace "Hi $name" t8n>>Hello<</linkreplace>>"#,
+            "<<link [[Shop|Market]]>><</link>>\n",
+            // The label comes from the game, has markup or is not a label.
+            r#"<<link $label "P">><</link>><<link "$label">><</link>>"#,
+            r#"<<link "<b>Bold</b>">><</link>><<link `"a" + $b`>><</link>>"#,
+            r#"<<textbox "$name" "Your name">><<link [[Market]]>><</link>>"#,
+        ),
+    );
+    let (_dir, path) = write_game(&original);
+    let plugin = SugarCubePlugin::new();
+    let mut entries = plugin.extract(&path).unwrap();
+    assert_eq!(
+        by_id(&entries),
+        vec![
+            ("passage_1#Start#x0", r#"Go to the "inn""#),
+            ("passage_1#Start#x1", "Don't"),
+            ("passage_1#Start#x2", "Hi {0}"),
+            ("passage_1#Start#0", "Hello"),
+            ("passage_1#Start#x3", "Shop"),
+        ]
+    );
+    let texts = r#"Ir a la "posada"|No >> aún|Hola, {0}|Buenas|Tienda"#.split('|');
+    for (entry, text) in entries.iter_mut().zip(texts) {
+        entry.translation = Some(text.into());
+    }
+    let report = plugin.inject(&path, &entries).unwrap();
+    assert_eq!(report.strings_written, 5, "{:?}", report.skip_reasons);
+    let changed = fs::read_to_string(&path).unwrap();
+    for part in [
+        r#"<<link "Ir a la \"posada\"" "Inn">><</link>>"#,
+        r#"<<button "No >> aún">><<set $a to "code">><</button>>"#,
+        r#"<<linkreplace "Hola, $name" t8n>>Buenas<</linkreplace>>"#,
+        r#"<<link [["Tienda"|Market]]>><</link>>"#,
+        r#"<<textbox "$name" "Your name">><<link [[Market]]>><</link>>"#,
+    ] {
+        let part = passage("", part);
+        let start = part.find('>').unwrap() + 1;
+        let end = part.rfind('<').unwrap();
+        assert!(changed.contains(&part[start..end]), "{part}\n{changed}");
+    }
+    let again = plugin.extract(&path).unwrap();
+    let texts: Vec<_> = again.iter().map(|entry| entry.source.as_str()).collect();
+    assert!(texts.contains(&"No >> aún"), "{texts:?}");
+}
+
+#[test]
+fn special_passages_that_the_player_sees_are_offered() {
+    let names = "StoryCaption StoryMenu StoryBanner StorySubtitle StoryAuthor StoryShare \
+                 PassageHeader PassageFooter StoryInitial";
+    let hidden = "StoryInit StoryInterface StoryTitle PassageReady PassageDone";
+    let story: String = names
+        .split(' ')
+        .chain(hidden.split(' '))
+        .map(|name| passage(name, "Day one"))
+        .collect();
+    let (_dir, path) = write_game(&story);
+    let entries = SugarCubePlugin::new().extract(&path).unwrap();
+    let found: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| entry.context.as_deref())
+        .collect();
+    assert_eq!(found.join(" "), names);
+}
+
+#[test]
+fn a_translation_keeps_the_spaces_between_its_line_and_a_link() {
+    let (_dir, path) = write_game(&passage("Start", "Please [[wait|Next]] a little."));
+    let plugin = SugarCubePlugin::new();
+    let entries = plugin.extract(&path).unwrap();
+    let inject = |first: &str, last: &str| {
+        let rows = [
+            translated(&entries, "passage_1#Start#0#f0", first),
+            translated(&entries, "passage_1#Start#0#f2", last),
+        ];
+        let copy = path.with_file_name("copy.html");
+        fs::copy(&path, &copy).unwrap();
+        let report = plugin.inject(&copy, &rows).unwrap();
+        assert_eq!(report.strings_written, 2, "{:?}", report.skip_reasons);
+        fs::read_to_string(copy).unwrap()
+    };
+    assert!(inject("Por favor", "un poco.").contains(">Por favor [[wait|Next]] un poco.<"));
+    assert!(inject("Por favor ", " un poco.").contains(">Por favor [[wait|Next]] un poco.<"));
+    assert!(inject("Por favor", ", un poco.").contains(">Por favor [[wait|Next]], un poco.<"));
+    assert!(inject("잠시", "만요.").contains(">잠시 [[wait|Next]] 만요.<"));
+    // Chinese and Japanese write no spaces.
+    assert!(inject("请", "一下。").contains(">请[[wait|Next]]一下。<"));
+}
+
 #[test]
 fn whitespace_entities_and_untranslated_bytes_are_preserved() {
     let original = concat!(
