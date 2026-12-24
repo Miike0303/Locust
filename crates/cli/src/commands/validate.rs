@@ -130,12 +130,18 @@ pub(crate) async fn cmd_replace(
 
     let mut updates = Vec::new();
     let mut occurrences = 0usize;
+    let mut outdated = 0usize;
     for e in &entries {
         let Some(ref t) = e.translation else {
             continue;
         };
         let (next, n) = replace_in_translation(t, &find, &replace, case_sensitive);
         if n == 0 || next == *t {
+            continue;
+        }
+        // Saving marks a row as current, but its source changed and nobody checked it.
+        if e.require_current_translation().is_err() {
+            outdated += 1;
             continue;
         }
         occurrences += n;
@@ -146,6 +152,12 @@ pub(crate) async fn cmd_replace(
         });
     }
 
+    if outdated > 0 {
+        println!(
+            "Left {outdated} outdated translation(s) as they are: their source changed. \
+             Translate or review them first (`locust validate` lists them)."
+        );
+    }
     if updates.is_empty() {
         println!("No matching translations for {find:?}.");
         return Ok(());

@@ -1422,6 +1422,8 @@ export const en = {
   "replace.caseSensitive": "Case sensitive",
   "replace.hint": "Only translations are modified (sources stay fixed). Scope is the open project; uses server search then exact replace.",
   "replace.preview": "{entries} string(s), {occurrences} occurrence(s)",
+  "replace.outdated.one": "{count} outdated translation is left as it is: its source changed. Translate or review it first.",
+  "replace.outdated.other": "{count} outdated translations are left as they are: their source changed. Translate or review them first.",
   "replace.previewBtn": "Preview",
   "replace.replacing": "Replacing…",
   "replace.replaceAll": "Replace all",

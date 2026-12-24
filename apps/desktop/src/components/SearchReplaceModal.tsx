@@ -1,7 +1,7 @@
 import { useState } from "react";
 import clsx from "clsx";
 import { X, Replace, AlertCircle } from "lucide-react";
-import { batchPatchStrings, getStrings } from "../lib/api";
+import { batchPatchStrings, getStrings, type StringEntry } from "../lib/api";
 import { addLog } from "../stores/logStore";
 import { addToast } from "../stores/toastStore";
 import {
@@ -73,6 +73,7 @@ export default function SearchReplaceModal({
 	const [preview, setPreview] = useState<{
 		entries: number;
 		occurrences: number;
+		outdated: number;
 		samples: { id: string; before: string; after: string }[];
 	} | null>(null);
 	const { dialogRef, dialogProps, titleProps } = useModalA11y({
@@ -96,6 +97,11 @@ export default function SearchReplaceModal({
 		return res.entries;
 	};
 
+	// Saving marks a row as current. Its source changed and nobody checked it, so
+	// it stays as it is and is only counted.
+	const isOutdated = (entry: StringEntry) =>
+		Object.prototype.hasOwnProperty.call(entry.metadata ?? {}, "locust_stale_translation");
+
 	const runPreview = async () => {
 		if (!find) {
 			addToast("error", t("replace.toast.enterFind"));
@@ -107,6 +113,7 @@ export default function SearchReplaceModal({
 			const entries = await loadMatches();
 			if (!entries) return;
 			let entriesHit = 0;
+			let outdated = 0;
 			let occurrences = 0;
 			const samples: { id: string; before: string; after: string }[] = [];
 			for (const e of entries) {
@@ -114,6 +121,10 @@ export default function SearchReplaceModal({
 				if (!target) continue;
 				const nTr = countMatches(target, find, caseSensitive);
 				if (nTr === 0) continue;
+				if (isOutdated(e)) {
+					outdated++;
+					continue;
+				}
 				entriesHit++;
 				occurrences += nTr;
 				if (samples.length < 5) {
@@ -127,8 +138,8 @@ export default function SearchReplaceModal({
 					});
 				}
 			}
-			setPreview({ entries: entriesHit, occurrences, samples });
-			if (entriesHit === 0) {
+			setPreview({ entries: entriesHit, occurrences, outdated, samples });
+			if (entriesHit === 0 && outdated === 0) {
 				addToast("info", t("replace.toast.noMatches"));
 			}
 		} catch (err: unknown) {
@@ -150,6 +161,7 @@ export default function SearchReplaceModal({
 			const entries = await loadMatches();
 			if (!entries) return;
 			let occurrences = 0;
+			let outdated = 0;
 			const updates: { id: string; translation: string; expected_translation: string }[] = [];
 			for (const e of entries) {
 				if (!e.translation) continue;
@@ -157,11 +169,15 @@ export default function SearchReplaceModal({
 				if (n === 0) continue;
 				const next = replaceAll(e.translation, find, replace, caseSensitive);
 				if (next === e.translation) continue;
+				if (isOutdated(e)) {
+					outdated++;
+					continue;
+				}
 				updates.push({ id: e.id, translation: next, expected_translation: e.translation });
 				occurrences += n;
 			}
 			if (updates.length === 0) {
-				addToast("info", t("replace.toast.nothing"));
+				addToast("info", outdated ? t("replace.outdated", { count: outdated }) : t("replace.toast.nothing"));
 				return;
 			}
 			const result = await batchPatchStrings(updates, "search-replace");
@@ -180,6 +196,7 @@ export default function SearchReplaceModal({
 					})
 					: t("replace.toast.replaced", { applied: result.applied, occurrences });
 			addToast(partial ? "warning" : "success", summary);
+			if (outdated) addToast("info", t("replace.outdated", { count: outdated }));
 			addLog(
 				partial ? "warning" : "info",
 				partial ? summary : t("activity.replace.completed", {
@@ -275,6 +292,9 @@ export default function SearchReplaceModal({
 									occurrences: preview.occurrences,
 								})}
 							</p>
+							{preview.outdated > 0 && (
+								<p className="mt-1 text-caption text-text-muted">{t("replace.outdated", { count: preview.outdated })}</p>
+							)}
 							{preview.samples.length > 0 && (
 								<ul className="mt-2 space-y-2 text-caption font-mono max-h-32 overflow-y-auto">
 									{preview.samples.map((s) => (

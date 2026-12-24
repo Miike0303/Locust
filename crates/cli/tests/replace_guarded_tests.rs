@@ -22,6 +22,44 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, Database, Connection) {
     (dir, path, db, conn)
 }
 
+/// Its source changed after it was translated: rewriting a word does not make it current.
+#[test]
+fn replace_leaves_outdated_translations_for_review() {
+    let (_dir, path, db, conn) = fixture();
+    let hash = db.get_entry("b").unwrap().unwrap().source_hash();
+    conn.execute(
+        "UPDATE strings SET status = 'pending', metadata = json_object('locust_stale_translation',
+            json_object('version', 1, 'translated_source_sha256', ?1, 'current_source_sha256', ?1))
+         WHERE id = 'b'",
+        [&hash],
+    )
+    .unwrap();
+    let before = serde_json::to_value(db.get_entry("b").unwrap()).unwrap();
+    let replace = |args: &[&str]| {
+        let assertion = locust()
+            .arg("replace")
+            .arg(&path)
+            .args(["--find", "old", "--replace", "new"])
+            .args(args)
+            .assert()
+            .success();
+        String::from_utf8_lossy(&assertion.get_output().stdout).into_owned()
+    };
+    for (args, expected) in [
+        (&["--dry-run"][..], "would update 2 string(s)"),
+        (&[][..], "Updated 2 string(s)"),
+        (&[][..], "No matching translations"),
+    ] {
+        let output = replace(args);
+        assert!(output.contains(expected), "{output}");
+        assert!(output.contains("1 outdated"), "{output}");
+    }
+    assert_eq!(
+        serde_json::to_value(db.get_entry("b").unwrap()).unwrap(),
+        before
+    );
+}
+
 #[test]
 fn replace_preserves_an_edit_after_read_and_reports_conflicts() {
     let (_dir, path, db, conn) = fixture();

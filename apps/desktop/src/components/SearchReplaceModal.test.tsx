@@ -120,6 +120,27 @@ for (const tauri of [true, false]) {
   });
 }
 
+for (const locale of ["en", "es"] as const) {
+  test(`${locale}: outdated translations are left for review and reported`, async () => {
+    reset(locale);
+    const stale = { ...row, id: "stale", metadata: { locust_stale_translation: {} } };
+    h.entries = [row, stale]; h.total = 2;
+    await click("replace.previewBtn");
+    const shown = nodes(render()).filter(n => n.type === "p").map(n => n.props.children);
+    assert.ok(shown.includes(t("replace.preview", { entries: 1, occurrences: 1 })));
+    assert.ok(shown.includes(t("replace.outdated", { count: 1 })));
+    await click("replace.replaceAll");
+    assert.deepEqual(h.writes[0].updates.map((u: any) => u.id), ["row"]);
+    assert.deepEqual(h.toasts.map(([kind]) => kind), ["success", "info"]);
+    assert.equal(h.toasts[1][1], t("replace.outdated", { count: 1 }));
+
+    reset(locale); h.entries = [stale];
+    await click("replace.replaceAll");
+    assert.equal(h.writes.length, 0);
+    assert.deepEqual(h.toasts, [["info", t("replace.outdated", { count: 1 })]]);
+  });
+}
+
 const conflictMessages = {
   en: "Applied 1 of 2 translation(s). 1 row(s) changed meanwhile and were left untouched. Run the preview again before retrying.",
   es: "Se aplicaron 1 de 2 traducción(es). 1 fila(s) cambiaron mientras tanto y se dejaron intactas. Ejecute de nuevo la vista previa antes de reintentar.",
