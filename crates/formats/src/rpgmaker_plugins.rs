@@ -572,8 +572,15 @@ fn rewrite_file(content: &str, visit: &mut Visit) -> Result<Option<String>> {
 
 fn texts(content: &str) -> Result<Vec<(String, String)>> {
     let mut texts = Vec::new();
+    // Some places name both forms of a text. A JSON string is visited without its quotes
+    // first; the raw form would be the same text again.
+    let mut decoded = String::new();
     rewrite_file(content, &mut |id, text| {
-        if is_offered(text) {
+        if id.ends_with('~') {
+            decoded = id.to_string();
+        }
+        let repeated = decoded.strip_suffix('~') == Some(id);
+        if !repeated && is_offered(text) {
             texts.push((id.to_string(), text.to_string()));
         }
         None
@@ -814,6 +821,41 @@ mod tests {
             _ => None,
         });
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn a_text_kept_as_a_json_string_is_offered_once() {
+        let quest = nested(json!({
+            "descriptions:strA": nested(json!([nested(json!("Ask \\N[6].")), "Go home."])),
+        }));
+        let content = list(json!([{"name": "PKD_SimpleQuestSystem", "status": true,
+            "parameters": {"sqsQuests:structA": nested(json!([quest]))}}]));
+        let id = "plugins.js#plugins#0#PKD_SimpleQuestSystem#sqsQuests:structA/0/descriptions:strA";
+        assert_eq!(
+            texts(&content).unwrap(),
+            [
+                (format!("{id}/0~"), "Ask \\N[6].".to_string()),
+                (format!("{id}/1"), "Go home.".to_string()),
+            ]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        std::fs::write(&file, &content).unwrap();
+        let mut rows = extract(&file).unwrap();
+        rows[0].translation = Some("Pregunta a \\N[6].".to_string());
+        // Wholly in quotes, so the file then holds what looks like a JSON string.
+        rows[1].translation = Some("\"Vete.\"".to_string());
+        let report = inject(&file, &rows.iter().collect::<Vec<_>>(), None).unwrap();
+        assert_eq!(report.strings_written, 2);
+        // A second injection knows the original, and must still change that text.
+        let kept = dir.path().join("original.js");
+        std::fs::write(&kept, &content).unwrap();
+        let original = RevisionOriginal::capture(&kept).unwrap();
+        rows[1].translation = Some("Vete ya.".to_string());
+        inject(&file, &rows.iter().collect::<Vec<_>>(), Some(&original)).unwrap();
+        let changed = texts(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let changed: Vec<&str> = changed.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(changed, ["Pregunta a \\N[6].", "Vete ya."]);
     }
 
     #[test]
