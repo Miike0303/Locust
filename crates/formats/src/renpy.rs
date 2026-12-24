@@ -5281,11 +5281,11 @@ impl FormatPlugin for RenPyPlugin {
 
         let code = lang;
         let lang = &renpy_language(code);
-        if code != lang && has_foreign_script(&game_dir.join("tl").join(lang)) {
+        if has_foreign_script(&game_dir.join("tl").join(lang)) {
             return Err(locust_core::error::LocustError::InjectionError(format!(
-                "Ren'Py knows {code} as {lang}, and this game already has that language in \
-                 game/tl/{lang}. Locust does not write over it: use Replace \
-                 or Direct mode. If only .rpyc files of an undone translation are there, delete them."
+                "This game already has its own translation in game/tl/{lang}. \
+                 Locust does not write over it: use Replace or Direct mode. \
+                 If only .rpyc files of an undone translation are there, delete them."
             )));
         }
         let tl_dir = game_dir.join("tl").join(lang);
@@ -5648,18 +5648,20 @@ fn is_generated_script(file: &Path) -> bool {
 /// Whether a language folder came with the game: it has scripts, also when only
 /// compiled, and none by Locust.
 fn has_foreign_script(folder: &Path) -> bool {
-    let mut foreign = false;
+    let (mut foreign, mut compiled, mut undone) = (false, false, false);
     for file in walkdir::WalkDir::new(folder).into_iter().flatten() {
         let file = file.path();
         match file.extension().and_then(|ext| ext.to_str()) {
             // Locust made the folder; the author may have added fonts to it.
             Some("rpy") if is_generated_script(file) => return false,
             Some("rpy") => foreign = true,
-            Some("rpyc") if !file.with_extension("rpy").exists() => foreign = true,
+            // The game compiled it; undoing the translation left the compiled files there.
+            Some("rpyc") if file.ends_with("locust_strings.rpyc") => undone = true,
+            Some("rpyc") if !file.with_extension("rpy").exists() => compiled = true,
             _ => {}
         }
     }
-    foreign
+    foreign || (compiled && !undone)
 }
 
 /// Earlier versions wrote `tl/pt-BR`, which stops the game. Its files belong to
