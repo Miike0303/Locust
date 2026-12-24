@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +11,13 @@ pub struct OllamaProvider {
     base_url: String,
     model: String,
     client: reqwest::Client,
+    /// A batch did not fit in the context that the server chose.
+    needs_larger_context: AtomicBool,
 }
+
+/// Room for any batch and its answer. Only used when the context of the server is too
+/// small (4096 tokens on most computers), because it takes memory.
+const LARGER_CONTEXT: u32 = 16_384;
 
 impl OllamaProvider {
     pub fn new(base_url: Option<String>, model: Option<String>) -> Self {
@@ -17,6 +25,7 @@ impl OllamaProvider {
             base_url: base_url.unwrap_or_else(|| "http://localhost:11434".to_string()),
             model: model.unwrap_or_else(|| "llama3.2".to_string()),
             client: reqwest::Client::new(),
+            needs_larger_context: AtomicBool::new(false),
         }
     }
 }
@@ -27,13 +36,23 @@ impl Default for OllamaProvider {
     }
 }
 
-use crate::openai::{build_batch_prompt, parse_json_array};
+use crate::openai::{build_batch_prompt, parse_json_array, CUT_OFF};
 
 #[derive(Serialize)]
 struct OllamaRequest {
     model: String,
     messages: Vec<OllamaMessage>,
     stream: bool,
+    /// Without these two the server drops part of a long prompt and does not say so.
+    truncate: bool,
+    shift: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<OllamaOptions>,
+}
+
+#[derive(Serialize)]
+struct OllamaOptions {
+    num_ctx: u32,
 }
 
 #[derive(Serialize)]
@@ -45,6 +64,8 @@ struct OllamaMessage {
 #[derive(Deserialize)]
 struct OllamaResponse {
     message: OllamaRespMessage,
+    /// `length` when the answer was cut off.
+    done_reason: Option<String>,
     /// Output tokens generated.
     eval_count: Option<u32>,
     /// Input tokens (prompt) evaluated.
@@ -95,7 +116,7 @@ impl TranslationProvider for OllamaProvider {
 
         let (system_prompt, user_content) = build_batch_prompt(requests)?;
 
-        let body = OllamaRequest {
+        let mut body = OllamaRequest {
             model: self.model.clone(),
             messages: vec![
                 OllamaMessage {
@@ -108,41 +129,64 @@ impl TranslationProvider for OllamaProvider {
                 },
             ],
             stream: false,
+            truncate: false,
+            shift: false,
+            options: None,
         };
 
-        let resp = self
-            .client
-            .post(format!("{}/api/chat", self.base_url))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                LocustError::ProviderError(format!(
-                    "Ollama connection failed: {}",
-                    crate::error_sanitizer::sanitize_provider_error(&e.to_string(), &[])
+        let ollama_resp = loop {
+            let larger = self.needs_larger_context.load(Ordering::Relaxed);
+            body.options = larger.then_some(OllamaOptions {
+                num_ctx: LARGER_CONTEXT,
+            });
+            let resp = self
+                .client
+                .post(format!("{}/api/chat", self.base_url))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| {
+                    LocustError::ProviderError(format!(
+                        "Ollama connection failed: {}",
+                        crate::error_sanitizer::sanitize_provider_error(&e.to_string(), &[])
+                    ))
+                })?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body_text = crate::error_sanitizer::sanitize_provider_error(
+                    &resp.text().await.unwrap_or_default(),
+                    &[],
+                );
+                if !larger && body_text.contains("context length") {
+                    self.needs_larger_context.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                return Err(LocustError::ProviderError(
+                    crate::error_sanitizer::sanitize_provider_error(
+                        &format!("Ollama returned status {}: {}", status, body_text),
+                        &[],
+                    ),
+                ));
+            }
+
+            let answer: OllamaResponse = resp.json().await.map_err(|e| {
+                LocustError::ProviderError(crate::error_sanitizer::sanitize_provider_error(
+                    &format!("Ollama malformed response: {}", e),
+                    &[],
                 ))
             })?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body_text = crate::error_sanitizer::sanitize_provider_error(
-                &resp.text().await.unwrap_or_default(),
-                &[],
-            );
-            return Err(LocustError::ProviderError(
-                crate::error_sanitizer::sanitize_provider_error(
-                    &format!("Ollama returned status {}: {}", status, body_text),
-                    &[],
-                ),
-            ));
-        }
-
-        let ollama_resp: OllamaResponse = resp.json().await.map_err(|e| {
-            LocustError::ProviderError(crate::error_sanitizer::sanitize_provider_error(
-                &format!("Ollama malformed response: {}", e),
-                &[],
-            ))
-        })?;
+            if answer.done_reason.as_deref() != Some("length") {
+                break answer;
+            }
+            // The server may have more room than that already.
+            let counts = (answer.prompt_eval_count, answer.eval_count);
+            let used = counts.0.unwrap_or(0).saturating_add(counts.1.unwrap_or(0));
+            if larger || used >= LARGER_CONTEXT {
+                return Err(LocustError::ProviderError(CUT_OFF.into()));
+            }
+            self.needs_larger_context.store(true, Ordering::Relaxed);
+        };
 
         let translations = parse_json_array(&ollama_resp.message.content).map_err(|error| {
             LocustError::ProviderError(crate::error_sanitizer::sanitize_provider_error(&error, &[]))
@@ -289,8 +333,71 @@ mod tests {
                 },
             ],
             stream: false,
+            truncate: false,
+            shift: false,
+            options: None,
         })
         .unwrap()
+    }
+
+    /// Ollama cuts a long prompt without a word, so rows would be lost or invented.
+    #[tokio::test]
+    async fn a_batch_that_does_not_fit_gets_a_larger_context() {
+        let long_prompt = (
+            400,
+            serde_json::json!({"error": "the prompt is longer than the context length currently available to the model"}),
+        );
+        let cut_answer = (
+            200,
+            serde_json::json!({"message": {"content": "[\"Ho"}, "done_reason": "length"}),
+        );
+        for (status, answer) in [long_prompt, cut_answer] {
+            let server = MockServer::start();
+            let larger = server.mock(|when, then| {
+                when.method(POST).path("/api/chat").body_contains("16384");
+                then.status(200).json_body(serde_json::json!({
+                    "message": {"content": "[\"Hola\"]"}, "done_reason": "stop"
+                }));
+            });
+            let first = server.mock(|when, then| {
+                when.method(POST)
+                    .path("/api/chat")
+                    .body_contains(r#""truncate":false,"shift":false}"#);
+                then.status(status).json_body(answer);
+            });
+            let provider = make_provider(&server);
+            // The larger context stays: every change loads the model again.
+            for _ in 0..2 {
+                let results = provider
+                    .translate(&[make_request("e1", "Hello")])
+                    .await
+                    .unwrap();
+                assert_eq!(results[0].translation, "Hola");
+            }
+            first.assert_hits(1);
+            larger.assert_hits(2);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_still_cut_off_says_so() {
+        // The second server has a larger context than Locust would ask for.
+        for (answer_tokens, requests) in [(4000, 2), (32_000, 1)] {
+            let server = MockServer::start();
+            let mock = server.mock(|when, then| {
+                when.method(POST).path("/api/chat");
+                then.status(200).json_body(serde_json::json!({
+                    "message": {"content": "[\"Ho"}, "done_reason": "length",
+                    "prompt_eval_count": 96, "eval_count": answer_tokens
+                }));
+            });
+            let error = make_provider(&server)
+                .translate(&[make_request("e1", "Hello")])
+                .await
+                .unwrap_err();
+            mock.assert_hits(requests);
+            assert!(error.to_string().contains(crate::openai::CUT_OFF));
+        }
     }
 
     #[tokio::test]

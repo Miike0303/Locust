@@ -56,7 +56,7 @@ fn source_code(lang: &str) -> String {
 
 /// The closest target DeepL accepts. It rejects `zh-CN`, `zh-TW` and every
 /// other region it does not list.
-fn target_code(lang: &str) -> String {
+pub(crate) fn target_code(lang: &str) -> String {
     let code = lang.trim().to_uppercase().replace('_', "-");
     if TARGET_VARIANTS.contains(&code.as_str()) {
         return code;

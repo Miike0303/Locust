@@ -111,7 +111,19 @@ pub fn list_providers_for_api(reg: &ProviderRegistry) -> Vec<DiscoverableProvide
     out
 }
 
+/// Remove the spaces and the last slash of each address. An empty one is the default.
+fn with_clean_addresses(config: &AppConfig) -> AppConfig {
+    let mut config = config.clone();
+    for provider in config.providers.values_mut() {
+        let address = provider.base_url.take().unwrap_or_default();
+        let address = address.trim().trim_end_matches('/');
+        provider.base_url = Some(address.to_string()).filter(|address| !address.is_empty());
+    }
+    config
+}
+
 pub fn default_registry(config: &AppConfig) -> ProviderRegistry {
+    let config = &with_clean_addresses(config);
     let mut reg = ProviderRegistry::new();
     let mut register = |provider: Arc<dyn locust_core::translation::TranslationProvider>| {
         reg.register(model_policy::configure(provider, &config.model_overrides));
@@ -285,6 +297,33 @@ mod tests {
         assert_eq!(custom.effective_model(), Some("fixture-model"));
         assert_eq!(custom.model_policy().unwrap().context_window, Some(1000));
         assert_eq!(custom.estimate_cost(100, "es").await, None);
+    }
+
+    /// The settings keep an address that was cleared as an empty text.
+    #[tokio::test]
+    async fn an_address_may_end_with_a_slash_or_be_empty() {
+        let server = httpmock::MockServer::start();
+        let tags = server.mock(|when, then| {
+            when.path("/api/tags");
+            then.status(200)
+                .json_body(serde_json::json!({"models": [{"name": "llama3.2"}]}));
+        });
+        let config = AppConfig::default()
+            .patched(serde_json::json!({"providers": {
+                "ollama": {"base_url": format!(" {}/ ", server.base_url())},
+                "argos": {"base_url": " "},
+                "custom": {"base_url": "", "model": "m"},
+            }}))
+            .unwrap();
+        let reg = default_registry(&config);
+        reg.get("ollama").unwrap().health_check().await.unwrap();
+        tags.assert();
+        assert!(reg.get("argos").is_some() && reg.get("custom").is_none());
+        let addresses = |config: &AppConfig| {
+            let config = with_clean_addresses(config);
+            ["ollama", "argos", "custom"].map(|id| config.providers[id].base_url.clone())
+        };
+        assert_eq!(addresses(&config), [Some(server.base_url()), None, None]);
     }
 
     #[test]
