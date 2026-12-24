@@ -250,7 +250,8 @@ impl RateLimiter {
     }
 }
 
-fn parse_retry_after(value: &str) -> Option<Duration> {
+/// The wait of a `Retry-After` header: seconds or a date.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
     if let Ok(seconds) = value.trim().parse::<u32>() {
         return Some(Duration::from_secs(u64::from(seconds)));
     }

@@ -219,6 +219,18 @@ struct PromptTokensDetails {
     cache_write_tokens: Option<u32>,
 }
 
+impl OpenAiProvider {
+    /// The name for error messages, which the app recognizes (`apiError.ts`). The name
+    /// of a custom endpoint may hold a word such as "network", which looks retryable.
+    fn error_name(&self) -> &str {
+        if self.display_name.ends_with("(custom endpoint)") {
+            "Custom endpoint"
+        } else {
+            &self.display_name
+        }
+    }
+}
+
 #[async_trait]
 impl TranslationProvider for OpenAiProvider {
     fn id(&self) -> &str {
@@ -275,7 +287,8 @@ impl TranslationProvider for OpenAiProvider {
             .await
             .map_err(|e| {
                 LocustError::ProviderError(format!(
-                    "OpenAI connection failed: {}",
+                    "{} connection failed: {}",
+                    self.error_name(),
                     crate::error_sanitizer::sanitize_provider_error(
                         &e.to_string(),
                         &[&self.api_key]
@@ -284,22 +297,13 @@ impl TranslationProvider for OpenAiProvider {
             })?;
 
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body_text = crate::error_sanitizer::sanitize_provider_error(
-                &resp.text().await.unwrap_or_default(),
-                &[&self.api_key],
-            );
-            return Err(LocustError::ProviderError(
-                crate::error_sanitizer::sanitize_provider_error(
-                    &format!("OpenAI returned status {}: {}", status, body_text),
-                    &[&self.api_key],
-                ),
-            ));
+            let name = self.error_name();
+            return Err(crate::http_error::refused(name, &self.id, &self.api_key, resp).await);
         }
 
         let chat_resp: ChatResponse = resp.json().await.map_err(|e| {
             LocustError::ProviderError(crate::error_sanitizer::sanitize_provider_error(
-                &format!("OpenAI malformed response: {}", e),
+                &format!("{} malformed response: {e}", self.error_name()),
                 &[&self.api_key],
             ))
         })?;
@@ -307,7 +311,12 @@ impl TranslationProvider for OpenAiProvider {
         let usage = chat_resp.usage.as_ref();
         let tokens_used = usage.map(|u| u.total_tokens);
         let input_tokens = usage.map(|u| u.prompt_tokens);
-        let output_tokens = usage.map(|u| u.completion_tokens);
+        // Grok and Gemini count the reasoning, which is charged as output, only in the total.
+        let output = |u: &ChatUsage| {
+            let rest = u.total_tokens.saturating_sub(u.prompt_tokens);
+            rest.max(u.completion_tokens)
+        };
+        let output_tokens = usage.map(output);
         let cost_usd = self.pricing.zip(usage).map(|(price, u)| {
             // GPT-5.6 and later charge 1.25 times the input price for the part
             // of the prompt they cache. Cached reads are cheaper, so counting
@@ -317,7 +326,7 @@ impl TranslationProvider for OpenAiProvider {
                 .as_ref()
                 .and_then(|details| details.cache_write_tokens)
                 .unwrap_or(0);
-            price.cost(u.prompt_tokens, u.completion_tokens)
+            price.cost(u.prompt_tokens, output(u))
                 + price.input_cost(u.prompt_tokens, written) * 0.25
         });
 
@@ -411,7 +420,8 @@ impl TranslationProvider for OpenAiProvider {
             .await
             .map_err(|e| {
                 LocustError::ProviderError(format!(
-                    "OpenAI health check failed: {}",
+                    "{} health check failed: {}",
+                    self.error_name(),
                     crate::error_sanitizer::sanitize_provider_error(
                         &e.to_string(),
                         &[&self.api_key]
@@ -422,7 +432,11 @@ impl TranslationProvider for OpenAiProvider {
         if !resp.status().is_success() {
             return Err(LocustError::ProviderError(
                 crate::error_sanitizer::sanitize_provider_error(
-                    &format!("OpenAI health check returned status {}", resp.status()),
+                    &format!(
+                        "{} health check returned status {}",
+                        self.error_name(),
+                        resp.status()
+                    ),
                     &[&self.api_key],
                 ),
             ));
@@ -742,6 +756,69 @@ mod tests {
         assert_eq!(results[0].provider, "lmstudio");
         assert_eq!(results[0].cost_usd, None);
         assert_eq!(results[0].tokens_used, Some(60));
+    }
+
+    /// A request that was not accepted costs nothing, so a job with a cost limit can go
+    /// on. Other errors may come after the model has answered.
+    #[tokio::test]
+    async fn a_refused_request_has_a_known_cost_and_the_name_of_the_provider() {
+        for (status, wait, cost, message) in [
+            (
+                429,
+                "7",
+                Some(0.0),
+                "429 Too Many Requests: retry after 7 s: not now",
+            ),
+            (401, "soon", Some(0.0), "401 Unauthorized: not now"),
+            (
+                408,
+                "7",
+                None,
+                "408 Request Timeout: retry after 7 s: not now",
+            ),
+            (403, "x", None, "403 Forbidden: not now"),
+            (500, "x", None, "500 Internal Server Error: not now"),
+        ] {
+            let server = MockServer::start();
+            server.mock(|when, then| {
+                when.method(POST).path("/v1/chat/completions");
+                then.status(status)
+                    .header("Retry-After", wait)
+                    .body("not\n  now");
+            });
+            let provider = OpenAiProvider::compatible(
+                "deepseek".into(),
+                "DeepSeek".into(),
+                "key".into(),
+                server.base_url(),
+                "model".into(),
+            );
+            let error = provider
+                .translate(&[make_request(None, None)])
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("provider error: DeepSeek returned status {message}")
+            );
+            assert_eq!(error.usage().and_then(|usage| usage.cost_usd), cost);
+        }
+    }
+
+    /// Some services leave the reasoning out of the completion tokens.
+    #[tokio::test]
+    async fn reasoning_tokens_are_charged_as_output() {
+        let usage = |total: u32| {
+            serde_json::json!({
+                "choices": [{"message": {"content": "[\"Hola\"]"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": total}
+            })
+        };
+        let known = answer(None, usage(120)).await.unwrap().remove(0);
+        assert_eq!(known.output_tokens, Some(20));
+        let more = answer(None, usage(620)).await.unwrap().remove(0);
+        assert_eq!(more.output_tokens, Some(520));
+        assert!(more.cost_usd.unwrap() > known.cost_usd.unwrap() * 10.0);
     }
 
     async fn answer(

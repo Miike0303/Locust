@@ -1670,6 +1670,7 @@ export const es: Record<keyof typeof en, string> = {
   "api.error.providerCredentialsRejected": "{name} rechazó la clave API. Revísela en Ajustes → Proveedores.",
   "api.error.grokSessionExpired": "La sesión de Grok caducó. Vuelva a iniciar sesión en Ajustes → Proveedores.",
   "api.error.providerRateLimited": "El proveedor está limitando las solicitudes. Espere y vuelva a intentarlo, o reduzca el tamaño del lote en Ajustes → Valores predeterminados de traducción.",
+  "api.error.providerOutOfCredit": "El proveedor indica que la cuenta no tiene saldo o alcanzó su límite de gasto. Compruebe la cuenta en el sitio web del proveedor.",
   "api.error.providerConnection": "No se pudo conectar con el proveedor. Compruebe su conexión. Si usa Ollama, Argos o LM Studio, compruebe que el servidor local esté en funcionamiento.",
   "api.error.costLimitExceeded": "El coste estimado (${estimated}) supera el límite de coste (${limit}). Aumente o quite el límite de coste, o elija un proveedor con estimaciones de coste.",
   "api.error.costLimitUnavailable": "No se puede aplicar el límite de coste porque falta información sobre los costes. Quite el límite de coste o elija un proveedor con estimaciones de coste.",

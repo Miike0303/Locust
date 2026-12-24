@@ -130,7 +130,8 @@ impl LocustError {
         }
     }
 
-    pub(crate) fn without_usage(self) -> Self {
+    /// The error alone, such as the message of a rejected answer.
+    pub fn without_usage(self) -> Self {
         match self {
             Self::ProviderErrorWithUsage { error, .. } => *error,
             other => other,

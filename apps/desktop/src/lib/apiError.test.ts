@@ -728,14 +728,15 @@ const providerGuidance = {
 	},
 };
 const opaqueProviderDetails = ["", "opaque diagnostic", String.raw`<html>C:\日本語\$& {error} $' $$</html>`, "opaque; ".repeat(200)];
+const compatibleProviders = ["OpenAI", "DeepSeek", "Grok (xAI)", "Google Gemini", "LM Studio (local LLM)", "Custom endpoint"];
 const malformedProviderPrefixes = [
-	...["OpenAI", "Claude", "Ollama"].map(name => `provider error: ${name} malformed response: `),
+	...[...compatibleProviders, "Grok (subscription)", "Claude", "Ollama"].map(name => `provider error: ${name} malformed response: `),
 	...["DeepL", "Argos"].map(name => `provider error: ${name} returned malformed response: `),
 	"provider error: Google Translate returned invalid JSON: ",
 	"provider error: could not parse JSON array from response: ",
 ];
 const connectionProviderPrefixes = [
-	...["OpenAI", "Claude", "DeepL", "Ollama", "Argos"].map(name => `provider error: ${name} connection failed: `),
+	...[...compatibleProviders, "Grok (subscription)", "Claude", "DeepL", "Ollama", "Argos"].map(name => `provider error: ${name} connection failed: `),
 	"provider error: Google Translate request failed: ",
 ];
 const grokExpired = "provider error: xAI session expired — run `locust auth grok` to log in again";
@@ -753,7 +754,7 @@ for (const locale of ["en", "es"] as const) {
 	};
 	test(`provider credentials reject only owned 401/403 forms and hide bodies in ${locale}`, () => {
 		setLocale(locale);
-		for (const name of ["OpenAI", "Claude", "DeepL"]) {
+		for (const name of [...compatibleProviders, "Claude", "DeepL"]) {
 			for (const status of ["401", "403", "401 Unauthorized", "403 Forbidden"]) {
 				for (const suffix of ["", ...opaqueProviderDetails.map(detail => `: ${detail}`)]) {
 					check(`provider error: ${name} returned status ${status}${suffix}`, providerGuidance.credentials[locale](name));
@@ -766,16 +767,32 @@ for (const locale of ["en", "es"] as const) {
 		check(grokExpired, locale === "es"
 			? "La sesión de Grok caducó. Vuelva a iniciar sesión en Ajustes → Proveedores."
 			: "Your Grok session expired. Sign in again in Settings → Providers.");
+		assert.equal(localizeApiError("provider error: Grok (subscription) returned status 401 Unauthorized: opaque"), localizeApiError(grokExpired));
+		assert.notEqual(localizeApiError("provider error: Grok (subscription) returned status 403 Forbidden: opaque"), localizeApiError(grokExpired));
 	});
 	test(`provider rate limits hide bodies and suggest smaller batches in ${locale}`, () => {
 		setLocale(locale);
-		for (const name of ["OpenAI", "Claude", "DeepL", "Ollama", "Google Translate", "Argos"]) {
+		for (const name of [...compatibleProviders, "Grok (subscription)", "Claude", "DeepL", "Ollama", "Google Translate", "Argos"]) {
 			for (const status of ["429", "429 Too Many Requests"]) {
 				for (const suffix of ["", ...opaqueProviderDetails.map(detail => `: ${detail}`)]) {
 					check(`provider error: ${name} returned status ${status}${suffix}`, providerGuidance.rate[locale]);
 				}
 			}
 		}
+	});
+	test(`an account without credit is not shown as a rate limit in ${locale}`, () => {
+		setLocale(locale);
+		const expected = locale === "es"
+			? "El proveedor indica que la cuenta no tiene saldo o alcanzó su límite de gasto. Compruebe la cuenta en el sitio web del proveedor."
+			: "The provider says that the account has no credit left or reached its spending limit. Check the account on the provider's website.";
+		for (const raw of [
+			"DeepSeek returned status 402 Payment Required: opaque",
+			"DeepL returned status 456 <unknown status code>: ",
+			'OpenAI returned status 429 Too Many Requests: { "error": { "type": "insufficient_quota" } }',
+			"OpenAI returned status 429 Too Many Requests: project_spend_limit_exceeded",
+			"Claude returned status 429 Too Many Requests: retry after 9 s: enforced_spend_limit_reached",
+		]) check(`provider error: ${raw}`, expected);
+		check("provider error: Custom endpoint returned status 429 Too Many Requests: insufficient_quota", providerGuidance.rate[locale]);
 	});
 	test(`provider timeout and connections give local-server guidance in ${locale}`, () => {
 		setLocale(locale);
