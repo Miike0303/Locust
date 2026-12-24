@@ -368,7 +368,7 @@ export const es: Record<keyof typeof en, string> = {
   "inject.skip.unsupported": "Contenido no compatible",
   "inject.skip.error": "Error de escritura o formato",
   "inject.skip.unclassified": "Este motor no informa el motivo",
-  "inject.skip.invalid_target": "Ubicación inválida o superpuesta; vuelva a extraer",
+  "inject.skip.invalid_target": "Texto técnico, como el nombre de un objeto (nunca se cambia), o ubicación inválida (vuelva a extraer)",
   "inject.skip.unsafe_controls": "Cambiaría los códigos de control del juego",
   "inject.skip.invalid_translation": "La traducción rompería la sintaxis del script",
   "inject.skip.not_encodable": "Caracteres que la codificación del juego no admite",

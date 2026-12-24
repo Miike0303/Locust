@@ -366,7 +366,7 @@ export const en = {
   "inject.skip.unsupported": "Unsupported content",
   "inject.skip.error": "Write or format error",
   "inject.skip.unclassified": "Reason not reported by this engine",
-  "inject.skip.invalid_target": "Invalid or overlapping location; re-extract",
+  "inject.skip.invalid_target": "Technical text, such as an object name (never changed), or an invalid location (re-extract)",
   "inject.skip.unsafe_controls": "Would change the game's control codes",
   "inject.skip.invalid_translation": "Translation would break the script syntax",
   "inject.skip.not_encodable": "Characters the game's encoding cannot store",

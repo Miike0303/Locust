@@ -1371,12 +1371,14 @@ impl<'a> SerializedFile<'a> {
             .collect()
     }
 
-    /// Validated injection exclusions, distinct from the broader extraction
-    /// skip ranges. Only the technical base name/alias of a MonoBehaviour is
-    /// forbidden; its display fields remain writable.
+    /// Validated injection exclusions, distinct from the extraction skip ranges.
+    /// Visible text is only in the classes with a structural reader: Unity's own
+    /// other objects hold names, paths and keys that the game looks up. Of a
+    /// MonoBehaviour, only the technical base name/alias is forbidden.
     pub(crate) fn forbidden_injection_byte_ranges(&self) -> Vec<(usize, usize)> {
         let label = self.path.display().to_string();
-        let mut ranges = Vec::new();
+        // Whole objects, and names inside the others.
+        let (mut objects, mut ranges) = (Vec::new(), Vec::new());
         for obj in &self.objects {
             let Some((start, end)) = usize::try_from(obj.data_abs).ok().and_then(|start| {
                 start
@@ -1391,8 +1393,8 @@ impl<'a> SerializedFile<'a> {
             if start >= end {
                 continue;
             }
-            if is_heuristic_noise_class(obj.class_id) {
-                ranges.push((start, end));
+            if !is_structural_extract_class(obj.class_id) {
+                objects.push((start, end));
                 continue;
             }
             if !is_monobehaviour_class(obj.class_id) {
@@ -1434,16 +1436,10 @@ impl<'a> SerializedFile<'a> {
                 ranges.push(range);
             }
         }
-        ranges.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-        for (start, end) in ranges {
-            if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
-            }
-        }
-        merged
+        // Up to 15 bytes of padding lie between two objects. Joining over them
+        // keeps the list short: every row is compared with all of it.
+        ranges.extend(joined_ranges(objects, 15));
+        joined_ranges(ranges, 0)
     }
 
     /// Ranges the heuristic length-prefix scan must not re-read: structural
@@ -1461,6 +1457,19 @@ impl<'a> SerializedFile<'a> {
             })
             .collect()
     }
+}
+
+/// Sorted ranges; those at most `gap` bytes apart become one.
+fn joined_ranges(mut ranges: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        match joined.last_mut() {
+            Some(last) if start <= last.1.saturating_add(gap) => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    joined
 }
 
 /// Classes we extract via dedicated structural readers.
@@ -4981,6 +4990,53 @@ mod tests {
         assert!(!is_heuristic_noise_class(CLASS_ID_TEXT_ASSET));
         assert!(!is_heuristic_noise_class(CLASS_ID_MONO_BEHAVIOUR));
         assert!(!is_heuristic_noise_class(1)); // GameObject — may still be scanned
+    }
+
+    #[test]
+    fn ranges_join_over_padding_only_when_asked() {
+        let ranges = vec![(40, 50), (0, 10), (20, 30), (5, 12), (45, 47)];
+        assert_eq!(
+            joined_ranges(ranges.clone(), 0),
+            [(0, 12), (20, 30), (40, 50)]
+        );
+        assert_eq!(joined_ranges(ranges.clone(), 8), [(0, 30), (40, 50)]);
+        assert_eq!(joined_ranges(ranges, 15), [(0, 50)]);
+    }
+
+    /// GameObject names, image names, video paths and resource keys: in four real
+    /// games, all 264 rows of the byte scan came from such objects. Renaming one
+    /// breaks the lookups by name, and a shorter name moved the fields after it:
+    /// a button called "Background" was switched off by "Fondo".
+    #[test]
+    fn names_in_native_unity_objects_are_never_changed() {
+        use locust_core::extraction::FormatPlugin;
+        // GameObject, Material, Texture2D, PlayerSettings, ResourceManager,
+        // Sprite, VideoClip.
+        for class_id in [1, 21, 28, 129, 147, 213, 329] {
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = dir.path().join("TestGame_Data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::write(dir.path().join("UnityPlayer.dll"), b"fake").unwrap();
+            let bytes = write_v17_technical_noise_fixture(class_id, &["Background", "On"]);
+            let level = data_dir.join("level0");
+            std::fs::write(&level, &bytes).unwrap();
+            let plugin = crate::unity::UnityPlugin::new();
+            let mut rows = plugin.extract(dir.path()).unwrap();
+            // Still offered: later rows keep their ids.
+            let name = rows.iter_mut().find(|row| row.source == "Background");
+            name.unwrap().translation = Some("Fondo".into());
+            let report = plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!(report.strings_written, 0, "class {class_id}");
+            assert_eq!(report.skip_reasons.get("invalid_target"), Some(&1));
+            assert!(std::fs::read(&level).unwrap() == bytes, "class {class_id}");
+            // Text next to it is written.
+            for row in &mut rows {
+                let text = row.source == "Hello traveler welcome!";
+                row.translation = text.then(|| "¡Hola, viajero!".into());
+            }
+            let report = plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!(report.strings_written, 1, "class {class_id}");
+        }
     }
 
     #[test]
