@@ -13,10 +13,22 @@ import SectionState from "./SectionState";
 import useSettingsSave from "./useSettingsSave";
 
 // Suggestions, not a limit: any model id can be typed. The first one is the
-// model the backend uses when none is saved (openai.rs, claude.rs).
+// model the backend uses when none is saved (openai.rs, claude.rs, ollama.rs, lib.rs).
 const MODELS: Record<string, string[]> = {
   openai: ["gpt-4o-mini", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"],
   claude: ["claude-haiku-4-5-20251001", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
+  deepseek: ["deepseek-v4-flash"],
+  grok: ["grok-4.6"],
+  gemini: ["gemini-2.5-flash"],
+  lmstudio: ["qwen/qwen3-14b"],
+  ollama: ["llama3.2"],
+};
+
+// The servers that run on this computer or on another one of the user.
+const ADDRESSES: Record<string, string> = {
+  argos: "http://localhost:5000",
+  ollama: "http://localhost:11434",
+  lmstudio: "http://localhost:1234",
 };
 
 export default function ProvidersSection() {
@@ -122,39 +134,22 @@ export default function ProvidersSection() {
             </div>
           )}
 
-          {(p.id === "argos" || p.id === "ollama") && (
+          {ADDRESSES[p.id] && (
             <div className="mb-3">
               <label htmlFor={fieldId("base-url")} className="text-body text-text-muted">{t("settings.providers.baseUrl")}</label>
               <input
                 id={fieldId("base-url")}
-                defaultValue={config?.providers?.[p.id]?.base_url || (p.id === "argos" ? "http://localhost:5000" : "http://localhost:11434")}
-                onBlur={(e) => saveKey(p.id, "base_url", e.target.value)}
+                defaultValue={config.providers?.[p.id]?.base_url || ""}
+                placeholder={ADDRESSES[p.id]}
+                onBlur={(e) => {
+                  const value = e.target.value.trim();
+                  if (value !== (config.providers?.[p.id]?.base_url || "")) void saveKey(p.id, "base_url", value);
+                }}
                 className={`mt-1 ${SETTINGS_INPUT_CLASS}`}
               />
             </div>
           )}
 
-          {p.id === "ollama" && (
-            <div className="mb-3">
-              <label htmlFor={fieldId("model")} className="text-body text-text-muted">{t("settings.providers.model")}</label>
-              <input
-                id={fieldId("model")}
-                defaultValue={config?.providers?.[p.id]?.model || "llama3.2"}
-                onBlur={(e) => saveKey(p.id, "model", e.target.value)}
-                className={`mt-1 ${SETTINGS_INPUT_CLASS}`}
-              />
-            </div>
-          )}
-
-          {p.id === "grok" && (
-            <label className="block mb-3 text-body text-text-muted">
-              {t("settings.providers.model")}
-              <input key={config?.providers?.[p.id]?.model ?? "default"}
-                defaultValue={config?.providers?.[p.id]?.model || "grok-4.6"}
-                onBlur={(e) => { const value = e.target.value.trim(); if (value && value !== (config?.providers?.[p.id]?.model || "grok-4.6")) void saveKey(p.id, "model", value); }}
-                className={`mt-1 ${SETTINGS_INPUT_CLASS}`} />
-            </label>
-          )}
           {MODELS[p.id] && (
             <div className="mb-3">
               <label htmlFor={fieldId("model")} className="text-body text-text-muted">{t("settings.providers.model")}</label>
