@@ -1305,12 +1305,14 @@ impl RenPyPlugin {
 
             // A triple-quoted say: one row for the statement, its paragraphs
             // separated by a blank line. Ren'Py makes it one say per paragraph.
+            // An ordinary string that spans lines is one paragraph.
             // Outside a label (such as a module header string) there is no
             // translation block to write it to.
-            if monologue_double
-                && !menu_caption
+            let spans_lines = matches!(open_literal, Some((b'"' | b'\'', false)));
+            let triple_quoted = trimmed.contains("\"\"\"") || trimmed.contains("'''");
+            if !menu_caption
                 && current_label.is_some()
-                && (trimmed.contains("\"\"\"") || trimmed.contains("'''"))
+                && (spans_lines || (monologue_double && triple_quoted))
             {
                 if let Some(monologue) = monologue_say(all_lines[line_idx..].iter().copied()) {
                     let code_line = monologue.code_line.trim();
@@ -1318,7 +1320,7 @@ impl RenPyPlugin {
                         extract_say_statement(code_line),
                         renpy_say_code(code_line, false),
                     ) {
-                        if code.what == "x" && code.id.is_none() {
+                        if code.what == "x" && (code.id.is_none() || spans_lines) {
                             let id = format!("{}#{}", filename, line_num);
                             let mut entry = StringEntry::new(
                                 id,
@@ -1425,10 +1427,12 @@ fn define_bracket_delta(line: &str, triple_quote: &mut Option<u8>) -> i32 {
 /// Carry a string literal left open at the end of `line` to the next line, as
 /// Ren'Py's lexer joins a string that spans lines. Its strings are quoted
 /// with `"`, `'` or a backtick; `open` is the literal's delimiter and whether
-/// it is tripled. `#` outside a string ends the scan.
-fn carry_open_literal(line: &str, open: &mut Option<(u8, bool)>) {
+/// it is tripled. `#` outside a string ends the scan. Returns where the literal
+/// starts when this line opens it.
+fn carry_open_literal(line: &str, open: &mut Option<(u8, bool)>) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut pos = 0;
+    let mut start = None;
     while pos < bytes.len() {
         if let Some((delimiter, triple)) = *open {
             if bytes[pos] == b'\\' {
@@ -1448,11 +1452,13 @@ fn carry_open_literal(line: &str, open: &mut Option<(u8, bool)>) {
             delimiter @ (b'\'' | b'"' | b'`') => {
                 let triple = bytes[pos..].starts_with(&[delimiter; 3]);
                 *open = Some((delimiter, triple));
+                start = Some(pos);
                 pos += if triple { 3 } else { 1 };
             }
             _ => pos += 1,
         }
     }
+    start.filter(|_| open.is_some())
 }
 
 /// Recognize complete Python headers, including init priorities and named stores.
@@ -2532,30 +2538,38 @@ fn safe_group_code(code: &str) -> bool {
     literal || name
 }
 
-/// A say statement whose text is a triple-quoted string. Ren'Py's lexer
-/// (`triple_string`, monologue mode) makes it one say per paragraph.
+/// A say statement whose text is a triple-quoted string, or an ordinary one that
+/// spans lines. Ren'Py's lexer (`triple_string`, monologue mode) makes the first
+/// one say per paragraph; the second is one say.
 struct MonologueSay {
     /// Physical lines the statement spans, its first line included.
     lines: usize,
     /// Byte offset in the first line just past the opening delimiter.
     open_end: usize,
     delimiter: char,
+    triple: bool,
     /// The first line's code with a one-character string in place of the
-    /// triple-quoted one, for the say parsers.
+    /// text, for the say parsers.
     code_line: String,
     /// What follows the closing delimiter on the last line.
     rest: String,
     paragraphs: Vec<String>,
 }
 
-/// Parse a triple-quoted say statement starting at the first of `lines`.
+/// Parse the say statement starting at the first of `lines`, when its text is a
+/// triple-quoted string or spans lines.
 fn monologue_say<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<MonologueSay> {
     let first = lines.next()?;
     let trimmed_start = first.len() - first.trim_start().len();
-    let (open, delimiter) = ["\"\"\"", "'''"]
-        .iter()
-        .filter_map(|quote| Some((first.find(quote)?, quote.as_bytes()[0] as char)))
-        .min()?;
+    let mut left_open = None;
+    let start = carry_open_literal(first, &mut left_open);
+    let (open, delimiter, triple) = match (start, left_open) {
+        (Some(open), Some((delimiter @ (b'"' | b'\''), false))) => (open, delimiter as char, false),
+        _ => ["\"\"\"", "'''"]
+            .iter()
+            .filter_map(|quote| Some((first.find(quote)?, quote.as_bytes()[0] as char, true)))
+            .min()?,
+    };
     let prefix = &first[trimmed_start..open];
     // A raw string keeps its text unprocessed, and a quote or comment before
     // the delimiter means it is not the statement's text.
@@ -2576,7 +2590,8 @@ fn monologue_say<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<Monolog
             return None;
         }
     }
-    let open_end = open + 3;
+    let quote = delimiter.to_string().repeat(if triple { 3 } else { 1 });
+    let open_end = open + quote.len();
 
     // Find the closing delimiter, skipping escapes, across lines.
     let mut body = String::new();
@@ -2590,12 +2605,9 @@ fn monologue_say<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<Monolog
         while pos < bytes.len() {
             if bytes[pos] == b'\\' {
                 pos += 2;
-            } else if bytes[pos] == delimiter as u8
-                && bytes.get(pos + 1) == Some(&(delimiter as u8))
-                && bytes.get(pos + 2) == Some(&(delimiter as u8))
-            {
+            } else if bytes[pos..].starts_with(quote.as_bytes()) {
                 body.push_str(&segment[..pos]);
-                rest = Some(segment[pos + 3..].to_string());
+                rest = Some(segment[pos + quote.len()..].to_string());
                 break;
             } else {
                 pos += 1;
@@ -2609,6 +2621,22 @@ fn monologue_say<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<Monolog
         segment = lines.next()?;
     }
     let rest = rest?;
+    let code_line = format!("{prefix}\"x\"{rest}");
+    if !triple {
+        let text = collapse_spaces(&body);
+        if text.trim().is_empty() {
+            return None;
+        }
+        return Some(MonologueSay {
+            lines: line_count,
+            open_end,
+            delimiter,
+            triple,
+            code_line,
+            rest,
+            paragraphs: vec![text],
+        });
+    }
 
     // Ren'Py: drop spaces around newlines, split on blank lines, strip each
     // paragraph and collapse its runs of spaces and newlines.
@@ -2627,13 +2655,7 @@ fn monologue_say<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<Monolog
         if paragraph == "{clear}" {
             return None;
         }
-        paragraphs.push(
-            paragraph
-                .split([' ', '\n'])
-                .filter(|word| !word.is_empty())
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
+        paragraphs.push(collapse_spaces(paragraph));
     }
     if paragraphs.is_empty() {
         return None;
@@ -2642,10 +2664,23 @@ fn monologue_say<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<Monolog
         lines: line_count,
         open_end,
         delimiter,
-        code_line: format!("{prefix}\"x\"{rest}"),
+        triple,
+        code_line,
         rest,
         paragraphs,
     })
+}
+
+/// Each run of spaces and line breaks as one space, as Ren'Py's lexer reads them.
+fn collapse_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let ch = if ch == '\n' { ' ' } else { ch };
+        if ch != ' ' || !out.ends_with(' ') {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Split a monologue translation into its blank-line paragraphs, each on one
@@ -2740,13 +2775,28 @@ fn replace_monologue(
     room: usize,
     translation: &str,
 ) -> Vec<String> {
+    let indent = &first[..first.len() - first.trim_start().len()];
+    if !monologue.triple {
+        // The text stays on two lines, so extraction still reads this kind of row.
+        let mut escaped = escape_script_literal(translation, false);
+        if monologue.delimiter == '\'' {
+            escaped = escape_single_quotes(&escaped);
+        }
+        let (head, last_word) = escaped.rsplit_once(' ').unwrap_or((escaped.as_str(), ""));
+        let (delimiter, rest) = (monologue.delimiter, &monologue.rest);
+        let mut out = vec![
+            format!("{}{head}", &first[..monologue.open_end]),
+            format!("{indent}{last_word}{delimiter}{rest}"),
+        ];
+        out.resize(monologue.lines, String::new());
+        return out;
+    }
     let mut paragraphs = monologue_paragraphs(translation);
     let fit = room.div_ceil(2).max(1);
     if paragraphs.len() > fit {
         let tail = paragraphs.split_off(fit - 1).join(" ");
         paragraphs.push(tail);
     }
-    let indent = &first[..first.len() - first.trim_start().len()];
     let delimiter = monologue.delimiter.to_string().repeat(3);
     let count = paragraphs.len();
     let mut out = Vec::with_capacity(monologue.lines);
@@ -2979,15 +3029,7 @@ fn canonical_say_string(source: &str) -> String {
 /// it (escapes included): spaces and newlines collapsed, then escapes decoded.
 fn decode_say_literal(source: &str) -> String {
     // Ren'Py's lexer collapses literal spaces/newlines before decoding escapes.
-    let mut literal = String::with_capacity(source.len());
-    let mut in_space = false;
-    for ch in source.chars() {
-        let is_space = matches!(ch, ' ' | '\n');
-        if !is_space || !in_space {
-            literal.push(if is_space { ' ' } else { ch });
-        }
-        in_space = is_space;
-    }
+    let literal = collapse_spaces(source);
 
     let mut text = String::with_capacity(literal.len());
     let mut chars = literal.chars().peekable();
@@ -9543,6 +9585,123 @@ label after:
         );
     }
 
+    /// Ren'Py joins the lines of an ordinary string, and reads each run of spaces and
+    /// line breaks in it as one space.
+    #[test]
+    fn a_say_that_spans_lines_is_one_row() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        let source = [
+            "define e = Character(\"E\")",
+            "label start:",
+            "    \"Pushing away from the table,  eager to",
+            "",
+            "     put some space between you.\" with dissolve",
+            "    \"Ana\" happy \"Look: ''' here",
+            "    \\\"and\\\" there.\"",
+            "    e 'It\\'s one",
+            "    line.'",
+            "    e \"Word",
+            "    two\"",
+            // Neither is a say: a string in Python, and text on a screen.
+            "    $ note = \"A note",
+            "    here\"",
+            "    show text \"Going",
+            "    to sleep\"",
+            "    e \"After.\"",
+            "",
+        ];
+        fs::write(&script, source.join("\r\n")).unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(root.path()).unwrap();
+        let rows = |entries: &[StringEntry]| -> Vec<(String, String)> {
+            let is_say = |entry: &&StringEntry| entry.tags.iter().any(|tag| tag == "dialogue");
+            let says = entries.iter().filter(is_say);
+            says.map(|entry| (entry.id.clone(), entry.source.clone()))
+                .collect()
+        };
+        let row = |line: usize, text: &str| (format!("script.rpy#{line}"), text.to_string());
+        assert_eq!(
+            rows(&entries),
+            [
+                row(
+                    3,
+                    "Pushing away from the table, eager to put some space between you."
+                ),
+                row(6, "Look: ''' here \\\"and\\\" there."),
+                row(8, "It\\'s one line."),
+                row(10, "Word two"),
+                row(16, "After."),
+            ]
+        );
+        for entry in &mut entries {
+            entry.translation = match entry.id.as_str() {
+                "script.rpy#3" => Some("Te apartas\nde la \"mesa\".".into()),
+                "script.rpy#6" => Some("Mira esto.".into()),
+                "script.rpy#8" => Some("Es 'una' línea.".into()),
+                "script.rpy#10" => Some("Palabra".into()),
+                "script.rpy#16" => Some("Después.".into()),
+                _ => None,
+            };
+        }
+
+        let added = tempfile::tempdir().unwrap();
+        fs::create_dir(added.path().join("game")).unwrap();
+        fs::copy(&script, added.path().join("game/script.rpy")).unwrap();
+        let mut copied = entries.clone();
+        for entry in &mut copied {
+            entry.file_path = added.path().join("game/script.rpy");
+        }
+        plugin.inject_add(added.path(), "es", &copied).unwrap();
+        let tl = fs::read_to_string(added.path().join("game/tl/es/script.rpy")).unwrap();
+        for block in [
+            "    # \"Pushing away from the table, eager to put some space between you.\" with dissolve\n    \"Te apartas",
+            "    # \"Ana\" happy \"Look: ''' here \\\"and\\\" there.\"\n    \"Ana\" happy \"Mira esto.\"\n",
+        ] {
+            assert!(tl.contains(block), "{block}\n---\n{tl}");
+        }
+
+        // Replace keeps every later row on its line, and the text on two lines, so the
+        // next extraction reads the same kind of row.
+        let report = plugin.inject(root.path(), &entries).unwrap();
+        assert_eq!(report.strings_written, 5, "{report:?}");
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            [
+                source[0],
+                source[1],
+                "    \"Te apartas\\nde la",
+                "    \\\"mesa\\\".\" with dissolve",
+                "",
+                "    \"Ana\" happy \"Mira",
+                "    esto.\"",
+                "    e 'Es \\'una\\'",
+                "    línea.'",
+                "    e \"Palabra",
+                "    \"",
+                source[11],
+                source[12],
+                source[13],
+                source[14],
+                "    e \"Después.\"",
+                "",
+            ]
+            .join("\r\n")
+        );
+        assert_eq!(
+            rows(&plugin.extract(root.path()).unwrap()),
+            [
+                row(3, "Te apartas\\nde la \\\"mesa\\\"."),
+                row(6, "Mira esto."),
+                row(8, "Es \\'una\\' línea."),
+                row(10, "Palabra "),
+                row(16, "Después."),
+            ]
+        );
+    }
+
     #[test]
     fn monologue_replace_keeps_scripts_valid() {
         // CRLF script: a single-line statement gets two paragraphs (they
@@ -9847,6 +10006,7 @@ label after:
                     "Triple line one I looked at him and said 'no' and left.",
                     Some("e")
                 ),
+                ("Plain string over two lines, he said 'no'", Some("e")),
             ]
         );
         for entry in &mut entries {
@@ -9870,6 +10030,7 @@ label after:
                 "start_29fc1fcb",
                 "start_dd3471b8",
                 "start_fcd27497",
+                "start_f6f0330f",
             ],
             "{tl}"
         );
