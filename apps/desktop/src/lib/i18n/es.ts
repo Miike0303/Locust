@@ -1399,6 +1399,8 @@ export const es: Record<keyof typeof en, string> = {
   "replace.caseSensitive": "Distinguir mayúsculas",
   "replace.hint": "Solo se modifican las traducciones (los orígenes no cambian). El alcance es el proyecto abierto; usa la búsqueda del servidor y luego un reemplazo exacto.",
   "replace.preview": "{entries} cadena(s), {occurrences} aparición(es)",
+  "replace.outdated.one": "{count} traducción desactualizada se deja como está: su texto original cambió. Tradúzcala o revísela antes.",
+  "replace.outdated.other": "{count} traducciones desactualizadas se dejan como están: sus textos originales cambiaron. Tradúzcalas o revíselas antes.",
   "replace.previewBtn": "Vista previa",
   "replace.replacing": "Reemplazando…",
   "replace.replaceAll": "Reemplazar todo",
