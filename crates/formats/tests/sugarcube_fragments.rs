@@ -370,6 +370,76 @@ fn markup_copied_from_the_original_line_keeps_working() {
     );
 }
 
+/// Text that starts like code is still text when the player reads it. Rows that
+/// older versions left out have ids of their own, so the others keep theirs.
+#[test]
+fn visible_text_that_looks_like_code_is_offered() {
+    let passage = |lines: &[&str]| {
+        format!(
+            r#"<tw-passagedata pid="1" name="Start" tags="">{}</tw-passagedata>"#,
+            lines.join("\n")
+        )
+    };
+    let (_dir, path) = write_game(&passage(&[
+        "$name smiles at you.",
+        "You wait.",
+        "//A quiet night.//",
+        "//Crash!//",
+        "Go [[back home (tired)|Home]]",
+        "[[Pay $50|Shop]] [[Give it to Ann(a)|Shop]]",
+        "The end.",
+        // Not text: values, code, comments and paths.
+        "$name",
+        "$$",
+        "$player.name",
+        "/* Say hello here */",
+        "//images/cover.png",
+        "[[$label|Home]] [[$hour gt 12 ? &quot;a&quot; : &quot;b&quot;|Home]]",
+        "[[either(&quot;a b&quot;, &quot;c d&quot;)|Home]] [[`To ${$place} now`|Home]]",
+        "[[(rich gt 5 ? &quot;Buy&quot; : &quot;Look&quot;)|Shop]] [[shop + &quot; (closed)&quot;|Shop]]",
+    ]));
+    let plugin = SugarCubePlugin::new();
+    let mut entries = plugin.extract(&path).unwrap();
+    let expected = [
+        ("x0", "{0} smiles at you.", "{0} te sonríe."),
+        ("0", "You wait.", "Esperas."),
+        ("x1", "//A quiet night.//", "//Una noche tranquila.//"),
+        ("x2", "//Crash!//", "//¡Crac!//"),
+        ("1", "Go", "Ir"),
+        ("x3", "back home (tired)", "a casa (con sueño)"),
+        ("x4", "Pay $50", "Pagar $50"),
+        ("x5", "Give it to Ann(a)", "Dáselo a Ann(a)"),
+        ("2", "The end.", "Fin."),
+    ];
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.source.as_str()))
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|(row, source, _)| (format!("passage_1#Start#{row}"), *source))
+            .collect::<Vec<_>>()
+            .iter()
+            .map(|(id, source)| (id.as_str(), *source))
+            .collect::<Vec<_>>()
+    );
+    for (entry, (_, _, translation)) in entries.iter_mut().zip(expected) {
+        entry.translation = Some(translation.into());
+    }
+    let report = plugin.inject(&path, &entries).unwrap();
+    assert_eq!(report.strings_written, expected.len(), "{report:?}");
+    let written = fs::read_to_string(&path).unwrap();
+    for line in [
+        "$name te sonríe.\nEsperas.\n//Una noche tranquila.//\n//¡Crac!//\n",
+        "\nIr [[&quot;a casa (con sueño)&quot;|Home]]\n",
+        "\n[[&quot;Pagar $50&quot;|Shop]] [[&quot;Dáselo a Ann(a)&quot;|Shop]]\nFin.\n$name\n$$\n",
+        "\n[[$label|Home]] [[$hour gt 12 ? &quot;a&quot; : &quot;b&quot;|Home]]\n",
+    ] {
+        assert!(written.contains(line), "{line:?} in {written}");
+    }
+}
+
 #[test]
 fn whitespace_entities_and_untranslated_bytes_are_preserved() {
     let original = concat!(
