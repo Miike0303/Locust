@@ -892,7 +892,17 @@ pub fn rebuild(
                         "translation introduces a command, condition or choice",
                     ));
                 }
-                if speaker_prefix(&decoded).map_err(invalid)?.1.is_some() {
+                // After the speaker of the line, a colon is part of the text. But Dialogic
+                // reads up to the last `):` as the portrait.
+                let has_portrait = decoded
+                    .split(')')
+                    .skip(1)
+                    .any(|text| text.trim_start().starts_with(':'));
+                if span.speaker.is_some() && has_portrait {
+                    return Err(invalid("ambiguous speaker prefix"));
+                }
+                if span.speaker.is_none() && speaker_prefix(&decoded).map_err(invalid)?.1.is_some()
+                {
                     return Err(invalid("translation introduces a speaker prefix"));
                 }
             }

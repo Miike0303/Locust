@@ -300,6 +300,30 @@ fn assert_speaker_prefix_translation_error(source: &str, kind: SpanKind, continu
 }
 
 #[test]
+fn a_line_with_a_speaker_may_have_a_colon_in_its_text() {
+    let source = "Aster: Listen now\n";
+    let timeline = parse_timeline(source, &characters()).unwrap();
+    let id = timeline.spans[0].id.clone();
+    for text in [
+        "Escucha: ven",
+        "Bob: ven",
+        "(aparte) Escucha: ven",
+        "\"Uno\" y \"dos\": ven",
+    ] {
+        let translations = HashMap::from([(id.clone(), text.to_string())]);
+        assert_eq!(
+            rebuild(source, &timeline, &translations).unwrap(),
+            format!("Aster: {text}\n")
+        );
+    }
+    // Dialogic would read a portrait here.
+    for text in ["(susurra): ven", "... (susurra) : ven", "Oh (sí): ven"] {
+        let translations = HashMap::from([(id.clone(), text.to_string())]);
+        assert!(rebuild(source, &timeline, &translations).is_err(), "{text}");
+    }
+}
+
+#[test]
 fn plain_text_translations_refuse_speaker_prefixes_with_specific_error() {
     assert_speaker_prefix_translation_error("Ordinary words\n", SpanKind::Text, "");
 }

@@ -1433,6 +1433,7 @@ impl FormatPlugin for TyranoPlugin {
         let mut all = Vec::new();
         let mut character_id_set = HashSet::new();
 
+        let mut unreadable = None;
         for fpath in &ks_files {
             let bytes = std::fs::read(fpath)?;
             let rel = fpath
@@ -1440,8 +1441,20 @@ impl FormatPlugin for TyranoPlugin {
                 .unwrap_or(fpath.as_path())
                 .to_string_lossy()
                 .replace('\\', "/");
-            all.extend(entries_from_ks_bytes(&bytes, &rel, fpath.clone())?);
+            match entries_from_ks_bytes(&bytes, &rel, fpath.clone()) {
+                Ok(entries) => all.extend(entries),
+                Err(error) => {
+                    warnings.push(format!("{rel}: scenario script was skipped ({error})"));
+                    unreadable = Some(error);
+                    continue;
+                }
+            }
             character_id_set.extend(character_ids(&bytes, &rel));
+        }
+        if let Some(error) = unreadable {
+            if all.is_empty() && asars.is_empty() && nw_containers.is_empty() {
+                return Err(error);
+            }
         }
 
         let mut asar_errors = 0usize;
@@ -4551,6 +4564,24 @@ Still narration.
             let t = e.source.trim();
             !t.starts_with(';') && !t.starts_with('*') && !t.starts_with('@')
         }));
+    }
+
+    #[test]
+    fn a_loose_script_that_is_not_utf8_does_not_stop_the_others() {
+        let dir = tempdir();
+        let scenario = dir.path().join("data").join("scenario");
+        fs::create_dir_all(&scenario).unwrap();
+        fs::write(scenario.join("a.ks"), b"\x82\xb1\x82\xf1[p]\n").unwrap();
+        let error = TyranoPlugin::new().extract(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("UTF-8"), "{error}");
+
+        fs::write(scenario.join("b.ks"), "Good morning.[p]\n").unwrap();
+        let extraction = TyranoPlugin::new()
+            .extract_with_diagnostics(dir.path())
+            .unwrap();
+        assert_eq!(extraction.entries.len(), 1);
+        assert!(!extraction.complete);
+        assert!(extraction.warnings.iter().any(|w| w.contains("a.ks")));
     }
 
     #[test]
