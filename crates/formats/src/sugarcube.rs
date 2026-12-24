@@ -36,7 +36,15 @@ impl SugarCubePlugin {
         let mut entries = Vec::new();
 
         for passage in parse_passages(content) {
-            for (line_idx, row) in passage.rows.iter().enumerate() {
+            let numbered = passage.rows.iter().enumerate();
+            let later = passage.later.iter().enumerate();
+            let mut rows: Vec<(String, &PassageRow)> = numbered
+                .map(|(index, row)| (index.to_string(), row))
+                .chain(later.map(|(index, row)| (format!("{LATER_ROW}{index}"), row)))
+                .collect();
+            // In reading order.
+            rows.sort_by_key(|(_, row)| row.fragments[0].span.start);
+            for (row_number, row) in rows {
                 let fragment_count = row.fragments.len();
                 for (frag_idx, fragment) in row.fragments.iter().enumerate() {
                     // Protect SugarCube variables ($var, _var) with placeholders.
@@ -52,7 +60,7 @@ impl SugarCubePlugin {
                     let id = fragment_entry_id(
                         &passage.pid,
                         &passage.name,
-                        line_idx,
+                        &row_number,
                         frag_idx,
                         fragment_count,
                     );
@@ -124,10 +132,25 @@ struct PassageRow {
     structure: String,
 }
 
+impl PassageRow {
+    fn single(fragment: VisibleFragment) -> Self {
+        Self {
+            fragments: vec![fragment],
+            structure: String::new(),
+        }
+    }
+}
+
+/// Marks the number of a row in [`ParsedPassage::later`].
+const LATER_ROW: char = 'x';
+
 struct ParsedPassage {
     pid: String,
     name: String,
     rows: Vec<PassageRow>,
+    /// Single fragments that versions up to 0.3.0 took for code. They are
+    /// numbered apart, so the rows of a saved project keep their ids.
+    later: Vec<PassageRow>,
 }
 
 fn parse_passages(content: &str) -> Vec<ParsedPassage> {
@@ -151,13 +174,18 @@ fn parse_passages(content: &str) -> Vec<ParsedPassage> {
         let pid = extract_attr(header, "pid").unwrap_or_default();
         let tags = extract_attr(header, "tags").unwrap_or_default();
         let raw = &content[tag_header_end..tag_end];
-        let rows = if is_system_passage(&name, &tags) {
-            Vec::new()
+        let (rows, later) = if is_system_passage(&name, &tags) {
+            Default::default()
         } else {
             extract_passage_rows(raw, tag_header_end)
         };
 
-        passages.push(ParsedPassage { pid, name, rows });
+        passages.push(ParsedPassage {
+            pid,
+            name,
+            rows,
+            later,
+        });
         search_from = tag_end + close_tag.len();
     }
 
@@ -333,7 +361,7 @@ fn row_structure(
 fn fragment_entry_id(
     pid: &str,
     name: &str,
-    row: usize,
+    row: &str,
     frag_idx: usize,
     fragment_count: usize,
 ) -> String {
@@ -407,6 +435,75 @@ fn is_dynamic_link_label(text: &str) -> bool {
         || text.contains('(')
 }
 
+/// True when the player reads this label as it is, although
+/// [`is_dynamic_link_label`] saw signs of code in it. SugarCube shows the text of
+/// a label that it cannot evaluate, and two words in a row are no expression.
+fn is_label_text(text: &str) -> bool {
+    const OPERATORS: [&str; 21] = [
+        "and",
+        "or",
+        "not",
+        "is",
+        "isnot",
+        "to",
+        "eq",
+        "neq",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "def",
+        "ndef",
+        "in",
+        "of",
+        "new",
+        "typeof",
+        "instanceof",
+        "void",
+        "delete",
+    ];
+    let chars: Vec<char> = text.trim().chars().collect();
+    let variable_at = |at: usize| variable_len(&chars[at..]).is_some();
+    if chars.is_empty() || matches!(chars[0], '"' | '\'' | '`') || variable_at(0) {
+        return false;
+    }
+    // Without the quoted parts. An apostrophe inside a word is not a quote.
+    let mut bare = String::new();
+    let mut code = false;
+    let mut quote = None;
+    for (at, &ch) in chars.iter().enumerate() {
+        let previous = at.checked_sub(1).map(|previous| chars[previous]);
+        let in_word = previous.is_some_and(|previous| previous.is_alphanumeric());
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '"' | '`') || (ch == '\'' && !in_word) => {
+                // As in `shop + " (closed)"` or `rich ? "Buy" : "Look"`.
+                let before = chars[..at].iter().rev().find(|c| !c.is_whitespace());
+                code |= ch == '`' || before.is_some_and(|c| "?:+=(,[".contains(*c));
+                quote = Some(ch);
+                bare.push('"');
+            }
+            None => {
+                let call = ch == '('
+                    && previous.is_some_and(|c| c.is_ascii_alphanumeric() || "_$)]".contains(c));
+                code |= call || (!in_word && variable_at(at));
+                bare.push(ch);
+            }
+        }
+    }
+    let is_word = |word: &&str| {
+        let word = word.trim_matches(['.', ',', ';', ':', '!', '?', '…']);
+        word.chars().any(char::is_alphabetic)
+            && word
+                .chars()
+                .all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'))
+            && !OPERATORS.contains(&word)
+    };
+    let words: Vec<&str> = bare.split_whitespace().collect();
+    !code || words.windows(2).any(|pair| pair.iter().all(is_word))
+}
+
 fn link_label_text(units: &[DecodedUnit]) -> String {
     let raw = units_text(units);
     decode_constant_json_string(raw.trim()).unwrap_or(raw)
@@ -469,7 +566,7 @@ fn find_units_ascii_case(units: &[DecodedUnit], from: usize, needle: &str) -> Op
 
 fn flush_passage_row(
     current: &mut Vec<DecodedUnit>,
-    rows: &mut Vec<PassageRow>,
+    (rows, later): (&mut Vec<PassageRow>, &mut Vec<PassageRow>),
     raw: &str,
     base: usize,
     line_begin: usize,
@@ -512,15 +609,21 @@ fn flush_passage_row(
             } else {
                 units_text(&units)
             };
-            if text.trim().is_empty() || !is_extractable_line(&text) || !is_translatable_text(&text)
-            {
+            if text.trim().is_empty() || !is_translatable_text(&text) {
                 return None;
             }
-            Some(VisibleFragment {
+            let known = is_extractable_line(&text);
+            let offered = known || is_text_after_code_sign(&text);
+            let fragment = offered.then_some(VisibleFragment {
                 text,
                 span,
                 link_label,
-            })
+            });
+            if known {
+                return fragment;
+            }
+            later.extend(fragment.map(PassageRow::single));
+            None
         })
         .collect();
 
@@ -534,9 +637,11 @@ fn flush_passage_row(
     current.clear();
 }
 
-fn extract_passage_rows(raw: &str, base: usize) -> Vec<PassageRow> {
+/// The rows of [`ParsedPassage::rows`] and [`ParsedPassage::later`].
+fn extract_passage_rows(raw: &str, base: usize) -> (Vec<PassageRow>, Vec<PassageRow>) {
     let units = decode_units(raw, base);
     let mut rows = Vec::new();
+    let mut later = Vec::new();
     let mut current = Vec::new();
     let mut line_begin = base;
     let mut i = 0;
@@ -614,6 +719,18 @@ fn extract_passage_rows(raw: &str, base: usize) -> Vec<PassageRow> {
                     || !is_dynamic_link_label(&display_text)
                 {
                     current.extend(display.iter().map(as_link_label_unit));
+                } else if is_label_text(&display_text) && is_translatable_text(&display_text) {
+                    let mut label = display.iter().filter(|unit| !unit.ch.is_whitespace());
+                    if let Some(first) = label.next() {
+                        later.push(PassageRow::single(VisibleFragment {
+                            text: display_text.trim().to_string(),
+                            span: VisibleSpan {
+                                start: first.raw_start,
+                                end: label.next_back().unwrap_or(first).raw_end,
+                            },
+                            link_label: true,
+                        }));
+                    }
                 }
             }
             i = link_end + 2;
@@ -623,7 +740,7 @@ fn extract_passage_rows(raw: &str, base: usize) -> Vec<PassageRow> {
         if units[i].ch == '\n' {
             flush_passage_row(
                 &mut current,
-                &mut rows,
+                (&mut rows, &mut later),
                 raw,
                 base,
                 line_begin,
@@ -638,13 +755,13 @@ fn extract_passage_rows(raw: &str, base: usize) -> Vec<PassageRow> {
 
     flush_passage_row(
         &mut current,
-        &mut rows,
+        (&mut rows, &mut later),
         raw,
         base,
         line_begin,
         base + raw.len(),
     );
-    rows
+    (rows, later)
 }
 
 /// Check if a passage is a system/code passage that should not be translated.
@@ -835,6 +952,31 @@ fn is_extractable_line(line: &str) -> bool {
     }
 
     true
+}
+
+/// True for visible text that [`is_extractable_line`] takes for code because of
+/// how it starts: with a variable (`$name smiles.`), an amount (`$50 is enough.`)
+/// or the `//` of italics.
+fn is_text_after_code_sign(line: &str) -> bool {
+    let line = line.trim();
+    let italics = line
+        .strip_prefix("//")
+        .and_then(|rest| rest.split_once("//"))
+        .map(|(italic, after)| format!("{italic}{after}"));
+    if italics.is_none() && !line.starts_with('$') {
+        return false;
+    }
+    let text: Vec<char> = italics
+        .as_deref()
+        .unwrap_or(line)
+        .trim_start()
+        .chars()
+        .collect();
+    let sign = variable_len(&text).unwrap_or(usize::from(text.first() == Some(&'$')));
+    let text: String = text[sign..].iter().collect();
+    let text = text.trim_start();
+    // `$price = 5` and `$list.push(1)` are code that the author left in view.
+    !text.starts_with(['=', '(', '+', '*', '/', '<', '>', '[']) && is_extractable_line(text)
 }
 
 /// Returns false for lines that look like CSS, JavaScript, or code.
@@ -1302,6 +1444,8 @@ fn looks_like_javascript(s: &str) -> bool {
 struct PassageLocator {
     pid: String,
     name: String,
+    /// The row is in [`ParsedPassage::later`].
+    later: bool,
     row: usize,
     fragment: Option<usize>,
 }
@@ -1319,15 +1463,18 @@ fn parse_passage_locator(id: &str) -> Option<PassageLocator> {
         Some(PassageLocator {
             pid: pid.to_string(),
             name: name.to_string(),
+            later: false,
             row: row.parse().ok()?,
             fragment: Some(fragment),
         })
     } else {
         let (pid, name) = passage.split_once('#')?;
+        let later = last.strip_prefix(LATER_ROW);
         Some(PassageLocator {
             pid: pid.to_string(),
             name: name.to_string(),
-            row: last.parse().ok()?,
+            later: later.is_some(),
+            row: later.unwrap_or(last).parse().ok()?,
             fragment: None,
         })
     }
@@ -1531,7 +1678,12 @@ impl FormatPlugin for SugarCubePlugin {
                 continue;
             }
             let passage = &passages[matches[0]];
-            let Some(row) = passage.rows.get(locator.row) else {
+            let rows = if locator.later {
+                &passage.later
+            } else {
+                &passage.rows
+            };
+            let Some(row) = rows.get(locator.row) else {
                 report.skip("source_changed", 1);
                 continue;
             };
