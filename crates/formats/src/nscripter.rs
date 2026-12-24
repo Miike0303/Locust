@@ -312,13 +312,36 @@ fn transform_container(bytes: &[u8], kind: ContainerKind) -> Vec<u8> {
 
 /// First non-space byte ≥ 0x80 (SJIS lead) or backtick → player text.
 /// Operates on decoded Unicode: non-ASCII first char covers SJIS lead bytes.
+/// Text may also start with a sign, such as a color. Then it needs non-ASCII
+/// characters, a backtick, or a variable and a word (a translation such as
+/// `%12 left`), because waits such as `!w500` are lines as well.
 fn is_player_text_line(line: &str) -> bool {
     let t = line.trim_start_matches([' ', '\t']);
     match t.chars().next() {
         Some('`') => true,
+        Some(c) if starts_text(c) => {
+            let (_, text) = split_name_tag(t);
+            let text = text.split(';').next().unwrap_or_default();
+            let word = |w: &str| w.starts_with(|c: char| c.is_ascii_alphabetic());
+            let has_words = !text.contains('"') && text.split(' ').skip(1).any(word);
+            !text.starts_with('[')
+                && (text.contains('`') || !text.is_ascii() || has_words && shows_a_variable(text))
+        }
         Some(c) => !c.is_ascii(),
         None => false,
     }
+}
+
+/// The ASCII signs that start a line of text in ONScripter's `readToken`, without
+/// the backtick, and without the quote and comma that continue a list of choices.
+fn starts_text(c: char) -> bool {
+    c.is_ascii_digit() || "#![(<%?$@\\/".contains(c)
+}
+
+/// Split `[name]`, which the game reads at the start of a line, from the text.
+fn split_name_tag(text: &str) -> (&str, &str) {
+    let end = text.starts_with('[').then(|| text.find(']')).flatten();
+    text.split_at(end.map_or(0, |end| end + 1))
 }
 
 /// True when the engine replaces part of this line with a variable, such as
@@ -337,18 +360,37 @@ fn shows_a_variable(line: &str) -> bool {
 /// Start ASCII translations with the backtick of dialogue mode, without changing
 /// their indentation. Later text needs it too: without the backtick the engine
 /// reads `%`, `?` and `$` as variables and drops the spaces. Translations with
-/// backticks of their own already choose the mode of each part.
-fn normalize_dialogue_translation<'a>(source: &str, text: &'a str) -> Cow<'a, str> {
-    let trimmed = text.trim_start_matches([' ', '\t']);
+/// backticks of their own already choose the mode of each part. In a line with a
+/// variable the text cannot start with an ASCII letter: the engine would read it as
+/// a command, or show the name of the variable after a backtick.
+fn normalize_dialogue_translation<'a>(
+    source: &str,
+    text: &'a str,
+) -> std::result::Result<Cow<'a, str>, &'static str> {
+    let mut trimmed = text.trim_start_matches([' ', '\t']);
+    let (tag, original) = split_name_tag(source.trim_start_matches([' ', '\t']));
+    if !tag.is_empty() {
+        trimmed = split_name_tag(trimmed).1;
+    }
+    let with_variable = shows_a_variable(original);
     let needs_dialogue_mode =
-        !text.contains('`') && trimmed.contains([' ', '%', '?', '$']) && !shows_a_variable(source);
+        !text.contains('`') && trimmed.contains([' ', '%', '?', '$']) && !with_variable;
     match trimmed.chars().next() {
+        Some(c) if c.is_ascii() && c != '`' && with_variable && shows_a_variable(trimmed) => {
+            // The line must stay recognizable, or a later revision could not change it.
+            if starts_text(c) && is_player_text_line(text) {
+                Ok(Cow::Borrowed(text))
+            } else {
+                Err("text_before_variable")
+            }
+        }
         Some(c) if (c.is_ascii() || needs_dialogue_mode) && c != '`' => {
             let mut normalized = text.to_owned();
             normalized.insert(text.len() - trimmed.len(), '`');
-            Cow::Owned(normalized)
+            Ok(Cow::Owned(normalized))
         }
-        _ => Cow::Borrowed(text),
+        None if !text.trim().is_empty() => Err("not_dialogue"),
+        _ => Ok(Cow::Borrowed(text)),
     }
 }
 
@@ -356,11 +398,12 @@ fn normalize_dialogue_translation<'a>(source: &str, text: &'a str) -> Cow<'a, st
 /// CP932 multibyte trail bytes cannot masquerade as ASCII controls. The leading
 /// backtick is the dialogue-mode prefix handled by normalize_dialogue_translation;
 /// every subsequent backtick is an inline half-width toggle and must survive.
+/// A name tag is a control too: scripts compare the name in it.
 fn dialogue_controls(text: &str) -> Vec<&str> {
-    let text = text.trim_start_matches([' ', '\t']);
+    let (tag, text) = split_name_tag(text.trim_start_matches([' ', '\t']));
     let text = text.strip_prefix('`').unwrap_or(text);
     let bytes = text.as_bytes();
-    let mut controls = Vec::new();
+    let mut controls = Vec::from_iter(Some(tag).filter(|tag| !tag.is_empty()));
     let mut p = 0;
     while p < bytes.len() {
         let start = p;
@@ -402,7 +445,7 @@ struct DisplayField {
     range: Range<usize>,
 }
 
-/// Scan a leading literal caption or an entire literal rmenu argument list.
+/// Scan a leading literal caption or an entire literal rmenu or choice argument list.
 /// Engine authority: readToken, readStr/parseStr, readLabel and checkComma.
 /// Quotes have no backslash escape. Expressions/aliases and malformed lists
 /// are deliberately excluded, rather than exposing partial runtime values.
@@ -434,6 +477,70 @@ fn display_fields(line: &[u8]) -> Vec<DisplayField> {
         space(line, p);
         Some(range)
     }
+    /// The texts of `select "Yes",*yes,"No",*no` or `selnum %choice,"Yes","No"`. A line
+    /// that starts with a quote, or a comma and a quote, continues the list before it.
+    fn choices(line: &[u8], mut p: usize, name: &[u8]) -> Option<Vec<DisplayField>> {
+        let comma = |p: &mut usize| {
+            let found = line.get(*p) == Some(&b',');
+            *p += usize::from(found);
+            space(line, p);
+            found
+        };
+        let word = |p: &mut usize| {
+            let rest = line.get(*p..).unwrap_or_default();
+            let is_word = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'_';
+            let length = rest.iter().take_while(is_word).count();
+            *p += length;
+            space(line, p);
+            length > 0
+        };
+        let labels = match name.to_ascii_lowercase().as_slice() {
+            b"select" | b"selgosub" | b"csel" => Some(true),
+            b"selnum" => Some(false),
+            b"" => None,
+            _ => return None,
+        };
+        if labels == Some(false) {
+            if line.get(p) != Some(&b'%') {
+                return None;
+            }
+            p += 1;
+            if !(word(&mut p) && comma(&mut p)) {
+                return None;
+            }
+        } else if labels.is_none() {
+            comma(&mut p);
+        }
+        let mut fields = Vec::new();
+        let mut argument = 0;
+        loop {
+            fields.push(DisplayField {
+                command: "choice",
+                argument,
+                range: quoted(line, &mut p)?,
+            });
+            argument += 1;
+            let mut more = comma(&mut p);
+            let label = line.get(p) == Some(&b'*');
+            if label != labels.unwrap_or(label) {
+                return None;
+            }
+            if label {
+                p += 1;
+                if !(more && word(&mut p)) {
+                    return None;
+                }
+                argument += 1;
+                more = comma(&mut p);
+            }
+            if end(line, p) {
+                return Some(fields);
+            }
+            if !more {
+                return None;
+            }
+        }
+    }
     let mut p = 0;
     space(line, &mut p);
     let start = p;
@@ -448,7 +555,9 @@ fn display_fields(line: &[u8]) -> Vec<DisplayField> {
     } else if line[start..p].eq_ignore_ascii_case(b"rmenu") {
         "rmenu"
     } else {
-        return Vec::new();
+        let name = &line[start..p];
+        space(line, &mut p);
+        return choices(line, p, name).unwrap_or_default();
     };
     space(line, &mut p);
     let mut fields = Vec::new();
@@ -815,7 +924,7 @@ impl FormatPlugin for NScripterPlugin {
                         }
                         (
                             0..raw.len(),
-                            normalize_dialogue_translation(&line, translation),
+                            normalize_dialogue_translation(&line, translation)?,
                         )
                     };
                     // Identity translations must retain the original CP932 aliases,
@@ -1879,7 +1988,7 @@ click"
                     prefix,
                     encode_sjis_fixture(&format!(
                         "{}\n; tail\r\n",
-                        normalize_dialogue_translation(source, translation)
+                        normalize_dialogue_translation(source, translation).unwrap()
                     )),
                 ]
                 .concat();
@@ -2218,6 +2327,150 @@ click"
                     .iter()
                     .all(|e| e.source.trim_start_matches('`').starts_with("TL ")));
             }
+        }
+    }
+
+    fn sources(script: &str) -> Vec<String> {
+        let dir = tempdir();
+        write_0_txt(dir.path(), script);
+        let entries = NScripterPlugin::new().extract(dir.path()).unwrap();
+        entries.into_iter().map(|entry| entry.source).collect()
+    }
+
+    /// Syntax of `selectCommand` in ONScripter: a comma at the end of a line, or at the
+    /// start of the next one, continues the list.
+    #[test]
+    fn choices_are_offered_and_written_without_their_labels() {
+        let original = concat!(
+            "select \"はい\",*yes,\"いいえ\", *no_2 ; note\n",
+            "SelGosub \"左\",*left,\n",
+            "\t\"右\",*1right\n",
+            "  , \"戻る\",*back\n",
+            "csel\n",
+            "\"続ける\",*go,\"やめる\",*stop\n",
+            "selnum %choice,\"一\",\"二\",\n",
+            "\"三\",\"四\"\n",
+        );
+        let texts: Vec<_> = "はい いいえ 左 右 戻る 続ける やめる 一 二 三 四"
+            .split(' ')
+            .collect();
+        let dir = tempdir();
+        write_0_txt(dir.path(), original);
+        let plugin = NScripterPlugin::new();
+        let mut entries = plugin.extract(dir.path()).unwrap();
+        let found: Vec<_> = entries.iter().map(|entry| entry.source.as_str()).collect();
+        assert_eq!(found, texts);
+        assert!(entries.iter().all(|entry| entry.tags == ["choice"]));
+        for (index, entry) in entries.iter_mut().enumerate() {
+            entry.translation = Some(format!("Choice {index}"));
+        }
+        let report = plugin.inject(dir.path(), &entries).unwrap();
+        assert_eq!(report.strings_written, texts.len(), "{report:?}");
+        let mut expected = original.to_string();
+        for (index, text) in texts.iter().enumerate() {
+            expected = expected.replace(&format!("\"{text}\""), &format!("\"Choice {index}\""));
+        }
+        assert_eq!(
+            fs::read(dir.path().join("0.txt")).unwrap(),
+            encode_sjis_fixture(&expected)
+        );
+
+        for computed in [
+            "select \"A\"+$0,*yes",
+            "select $0,*yes,\"B\",*no",
+            "select \"A\",$label",
+            "select \"A\"",
+            "selnum \"A\",\"B\"",
+            "selectwindow \"A\",*yes",
+        ] {
+            assert!(sources(&format!("{computed}\n")).is_empty(), "{computed}");
+        }
+    }
+
+    #[test]
+    fn text_that_starts_with_a_sign_is_offered() {
+        let text = [
+            "#FF0000赤い文字@",
+            "!s100ゆっくり@",
+            "%12個ある@",
+            "$nameさん@",
+            "3年後@",
+            "(漢字/かんじ)@",
+            "[雪乃]おはよう@",
+        ];
+        assert_eq!(sources(&text.join("\n")), text);
+        for code in [
+            "!w500",
+            "!w500 ; 待つ",
+            "@",
+            "[雪乃]",
+            "[雪乃/VO01]@",
+            "[雪乃",
+            "123",
+            "~ 上へ",
+            "; 注釈",
+            "*ラベル",
+        ] {
+            assert!(sources(&format!("{code}\n")).is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_name_tag_and_a_variable_keep_working() {
+        for (source, translation, expected) in [
+            // The engine reads the tag only at the start of the line.
+            ("[雪乃]おはよう@", "[雪乃]Good day@", Ok("[雪乃]`Good day@")),
+            (
+                "[雪乃]おはよう@",
+                "[Yukino]Good day@",
+                Err("control_inventory_mismatch"),
+            ),
+            ("おはよう@", "[A] Good day@", Ok("`[A] Good day@")),
+            // Text that starts with a letter needs the backtick, which shows `%12`.
+            ("残り%12個@", "Only %12 left@", Err("text_before_variable")),
+            ("残り%12個@", "%12 left@", Ok("%12 left@")),
+            ("残り%12個@", "Some left@", Ok("`Some left@")),
+            ("残り%12個@", "%12left@", Err("text_before_variable")),
+            (
+                "残り%12個@",
+                "%12` left@",
+                Err("control_inventory_mismatch"),
+            ),
+            ("[雪乃]%12個@", "[雪乃]%12 left@", Ok("[雪乃]%12 left@")),
+            ("#FF0000赤@", "#FF0000Red one@", Ok("`#FF0000Red one@")),
+            // ONScripter reads two bytes at a time after a sign, so the backtick is first.
+            (
+                "!s100ゆっくり@",
+                "!s100Slowly now@",
+                Ok("`!s100Slowly now@"),
+            ),
+            ("[雪乃]五", "[雪乃]", Err("not_dialogue")),
+            ("【%12】個@", "[%12] left@", Err("text_before_variable")),
+            // The `$5` that an earlier translation wrote is no variable.
+            ("[雪乃]`It costs $5@", "[雪乃]Now $5@", Ok("[雪乃]`Now $5@")),
+        ] {
+            let dir = tempdir();
+            write_0_txt(dir.path(), &format!("{source}\n"));
+            let plugin = NScripterPlugin::new();
+            let mut entries = plugin.extract(dir.path()).unwrap();
+            entries[0].translation = Some(translation.into());
+            let report = plugin.inject(dir.path(), &entries).unwrap();
+            let written = match expected {
+                Ok(line) => line,
+                Err(reason) => {
+                    assert_eq!(report.skip_reasons.get(reason), Some(&1), "{report:?}");
+                    source
+                }
+            };
+            assert_eq!(
+                fs::read(dir.path().join("0.txt")).unwrap(),
+                encode_sjis_fixture(&format!("{written}\n")),
+                "{translation}: {report:?}"
+            );
+            // What was written is still a line of text, so it can be revised.
+            let again = plugin.extract(dir.path()).unwrap();
+            assert_eq!(again.len(), 1, "{translation}");
+            assert_eq!(again[0].source, written);
         }
     }
 
