@@ -1416,6 +1416,12 @@ fn layout_context(ystb: &DecryptedYstb) -> String {
     format!("yuris-layout-sha1={:x}", h.finalize())
 }
 
+/// The version of a script that has text in a layout that Locust does not know.
+fn unknown_version(bytes: &[u8]) -> Option<u32> {
+    let version = read_u32(bytes, 4).filter(|_| bytes.starts_with(YSTB_MAGIC))?;
+    (version != 0x22B).then_some(version)
+}
+
 fn entries_with_commands(
     bytes: &[u8],
     rel: &str,
@@ -1667,6 +1673,7 @@ impl FormatPlugin for YurisPlugin {
 
         let mut all = Vec::new();
         let mut warnings = Vec::new();
+        let mut unknown_versions = std::collections::BTreeMap::<u32, usize>::new();
 
         for fpath in &ybn_files {
             let bytes = std::fs::read(fpath)?;
@@ -1678,6 +1685,9 @@ impl FormatPlugin for YurisPlugin {
             // Loose files stay loud: a corrupt YSTB is an Err naming the file
             // (audited contract; warn+skip is only for entries inside a YPF).
             let commands = sibling_commands(fpath);
+            if let Some(version) = unknown_version(&bytes) {
+                *unknown_versions.entry(version).or_default() += 1;
+            }
             all.extend(entries_with_commands(
                 &bytes,
                 &rel,
@@ -1738,6 +1748,9 @@ impl FormatPlugin for YurisPlugin {
                         continue;
                     }
                 };
+                if let Some(version) = unknown_version(&payload) {
+                    *unknown_versions.entry(version).or_default() += 1;
+                }
                 let virtual_path = PathBuf::from(&rel);
                 match entries_with_commands(&payload, &rel, virtual_path, commands.as_ref()) {
                     Ok(entries) => all.extend(entries),
@@ -1755,6 +1768,16 @@ impl FormatPlugin for YurisPlugin {
                     }
                 }
             }
+        }
+
+        for (version, scripts) in unknown_versions {
+            let scripts = match scripts {
+                1 => "1 script was".to_string(),
+                _ => format!("{scripts} scripts were"),
+            };
+            warnings.push(format!(
+                "{scripts} skipped: Locust cannot read YU-RIS version {version} yet, only 555"
+            ));
         }
 
         if all.is_empty() && ybn_files.is_empty() {
@@ -4079,6 +4102,30 @@ mod tests {
         );
         // Stub contributed nothing and did not error
         assert!(!entries.iter().any(|e| e.id.contains("yst.ybn")));
+    }
+
+    #[test]
+    fn scripts_of_another_engine_version_are_reported() {
+        let dir = tempdir();
+        let known = build_minimal_ystb(TRUE_KEY_B4626AD8, "Text of a known script.", "More text.");
+        let mut other = known.clone();
+        other[4..8].copy_from_slice(&0x1D9u32.to_le_bytes());
+        fs::write(dir.path().join("yst00001.ybn"), &known).unwrap();
+        let extract = || {
+            let plugin = YurisPlugin::new();
+            plugin.extract_with_diagnostics(dir.path()).unwrap()
+        };
+        assert!(extract().complete);
+        for name in ["yst00002.ybn", "yst00003.ybn"] {
+            fs::write(dir.path().join(name), &other).unwrap();
+        }
+        let extraction = extract();
+        assert_eq!(extraction.entries.len(), 2);
+        assert!(!extraction.complete);
+        assert_eq!(extraction.warnings.len(), 1, "{:?}", extraction.warnings);
+        let warning = &extraction.warnings[0];
+        assert!(warning.contains("2 scripts"), "{warning}");
+        assert!(warning.contains("473"), "{warning}");
     }
 
     #[test]
