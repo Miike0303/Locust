@@ -357,8 +357,9 @@ export default function Welcome() {
 		setOpenDbDraft({ databasePath: picked.path, gamePath });
 	}, reportDialogFailure);
 
-	const handleAddToQueue = (path: string) => {
-		addToQueue(path);
+	const handleAddToQueue = (p: { path: string; format_id: string; database_path?: string | null }) => {
+		addToQueue(p.path, shouldOpenProjectDb(p.database_path)
+			? { databasePath: p.database_path!.trim(), formatId: p.format_id } : undefined);
 		setQueueOpen(true);
 		addToast("info", t("welcome.toast.addedToQueue"));
 	};
@@ -691,7 +692,7 @@ export default function Welcome() {
 				<section aria-labelledby="recent-projects-title" className="rounded-lg border border-border bg-surface">
 					<h2 id="recent-projects-title" className="px-4 py-3 text-body font-semibold [@media(max-height:760px)]:py-2">{t("welcome.recent")}</h2>
 					<div>
-						{recentProjects.slice(0, 6).map((p) => <RecentProjectRow key={`${p.database_path ?? ""}:${p.path}:${p.format_id}`} project={p} opening={opening} onOpen={() => openRecent(p)} onQueue={() => handleAddToQueue(p.path)} />)}
+						{recentProjects.slice(0, 6).map((p) => <RecentProjectRow key={`${p.database_path ?? ""}:${p.path}:${p.format_id}`} project={p} opening={opening} onOpen={() => openRecent(p)} onQueue={() => handleAddToQueue(p)} />)}
 					</div>
 				</section>
 			)}

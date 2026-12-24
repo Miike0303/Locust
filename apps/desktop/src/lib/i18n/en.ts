@@ -785,6 +785,7 @@ export const en = {
   "settings.glossary.confirm.title": "Delete glossary term",
   "settings.glossary.confirm.message": "Delete glossary term “{term}”?",
   "settings.glossary.toast.termRequired": "Term and translation are required.",
+  "settings.glossary.toast.termExists": "{term} is already in the glossary. Edit its entry in the list.",
   "settings.glossary.toast.pairRequired": "Language pair is required (e.g. ja-en).",
   "settings.glossary.toast.addFailed": "Failed to add entry: {error}",
   "settings.glossary.toast.deleteFailed": "Failed to delete: {error}",

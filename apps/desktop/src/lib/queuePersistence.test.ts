@@ -28,6 +28,14 @@ test("queue persistence round trips items, translation settings and history", ()
   assert.deepEqual(restoreQueue(serializeQueue(snapshot)), snapshot);
 });
 
+test("queue persistence keeps the saved project of an item", () => {
+  const saved = { ...snapshot, items: [{ ...item, databasePath: "/games/title-pivot.locust.db" }] };
+  assert.deepEqual(restoreQueue(serializeQueue(saved)), saved);
+  const broken = JSON.parse(serializeQueue(saved)!);
+  broken.items[0].databasePath = 7;
+  assert.deepEqual(restoreQueue(JSON.stringify(broken)).items, []);
+});
+
 test("queue serialization excludes all runtime state", () => {
   const raw = serializeQueue({ ...snapshot, isRunning: true, isPanelOpen: true,
     globalProgress: item.progress, cancelRequested: true, activeJobId: "job", activeOpening: {} });

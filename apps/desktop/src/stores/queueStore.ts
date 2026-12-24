@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { startTranslation, cancelTranslation, validate, type TranslationStartParams } from "../lib/api";
-import { completeOpenProject, projectFromOpenResponse } from "../lib/openProjectFlow";
+import { completeOpenProject, completeOpenProjectDb, projectFromOpenResponse } from "../lib/openProjectFlow";
 import { invalidateProjectData, queryClient } from "../lib/queryClient";
 import { draftProjectKey } from "../lib/projectScope";
 import { waitForJob, subscribeToJob, type JobWait } from "../lib/ws";
@@ -32,6 +32,8 @@ export interface QueueItem {
   projectPath: string;
   projectName: string;
   formatId: string | null;
+  /** The saved project to open; without it the folder decides. */
+  databasePath?: string;
   status: QueueItemStatus;
   progress: { completed: number; total: number; costSoFar: number; costIsComplete?: boolean; startedAt: number | null };
   error: string | null;
@@ -68,7 +70,7 @@ interface QueueStore {
   recoveryAvailable: boolean;
   retrySave: () => void;
 
-  addItem: (path: string) => void;
+  addItem: (path: string, saved?: { databasePath: string; formatId: string }) => void;
   removeItem: (id: string) => void;
   moveItem: (id: string, direction: "up" | "down") => void;
   clearCompleted: () => void;
@@ -107,13 +109,14 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
   activeJobId: restoredOwner?.jobId ?? null,
   disconnected: false,
 
-  addItem: (path) => {
+  addItem: (path, saved) => {
     const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
     const item: QueueItem = {
       id: crypto.randomUUID(),
       projectPath: path,
       projectName: name,
-      formatId: null,
+      formatId: saved?.formatId ?? null,
+      ...(saved ? { databasePath: saved.databasePath } : {}),
       status: "pending",
       progress: { completed: 0, total: 0, costSoFar: 0, startedAt: null },
       error: null,
@@ -219,11 +222,11 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
 
         const opening = new AbortController();
         activeOpening = opening;
-        const result = await completeOpenProject(item.projectPath, undefined, {
-          setProject: useProjectStore.getState().setProject,
-          queryClient,
-          signal: opening.signal,
-        }).finally(() => { activeOpening = null; });
+        const deps = { setProject: useProjectStore.getState().setProject, queryClient };
+        const result = await (item.databasePath && item.formatId
+          ? completeOpenProjectDb(item.databasePath, item.projectPath, item.formatId, deps)
+          : completeOpenProject(item.projectPath, undefined, { ...deps, signal: opening.signal })
+        ).finally(() => { activeOpening = null; });
         if (!result) {
           markCancelled();
           if (get().cancelRequested) break;

@@ -38,6 +38,7 @@ registerHooks({
         export async function preflightProjectOpen(){return {kind:'extract'};}
         export async function resumeProject(){throw new Error('plain fixture must not resume');}
         export async function openProject(path){h.calls.push('open');h.onOpen();return {project_path:path,project_name:'Fixture',format_id:'test',total_strings:3,supported_modes:[],database_path:'fixture.db',extraction_warnings:[]};}
+        export async function openProjectDb(db,path,format){h.calls.push('open-db:'+[db,path,format].join('|'));return {project_path:path,project_name:'Saved',format_id:format,total_strings:3,supported_modes:[],database_path:db,extraction_warnings:[]};}
         export async function startTranslation(){h.calls.push('start');return h.start();}
         export async function cancelTranslation(id){h.calls.push('cancel');h.cancelledIds.push(id);}
         export async function validate(){h.calls.push('validate');return {validation:{issues_found:0}};}`,
@@ -88,6 +89,20 @@ test("pure start policies reject either active owner, including a start still aw
       assert.equal(policy.canStartSingleJob(state), !queueRunning && !singleJobRunning);
     }
   }
+});
+
+test("a queued recent project opens its own saved project, also after a retry", async () => {
+  const saved = { databasePath: "/games/title-pivot.locust.db", formatId: "renpy" };
+  queue.getState().addItem("/games/title", saved);
+  queue.getState().addItem("/games/title");
+  h.start = async () => { throw new Error("provider down"); };
+  await queue.getState().startQueue();
+  h.start = async () => ({ job_id: "job-1" });
+  queue.getState().retryFailed();
+  await queue.getState().startQueue();
+  const opened = "open-db:/games/title-pivot.locust.db|/games/title|renpy";
+  assert.deepEqual(h.calls.filter(c => c.startsWith("open")), [opened, "open", opened, "open"]);
+  assert.deepEqual(queue.getState().items.map(i => i.status), ["done", "done"]);
 });
 
 for (const locale of ["en", "es"] as const) {

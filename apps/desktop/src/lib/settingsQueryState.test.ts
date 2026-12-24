@@ -313,7 +313,7 @@ function startDelete() {
   return confirmation();
 }
 function prepareAdd() {
-  for (const [key, value] of [["settings.glossary.sourceTerm", "HP"], ["settings.glossary.preferredTranslation", "Health Points"]] as const) {
+  for (const [key, value] of [["settings.glossary.sourceTerm", "MP"], ["settings.glossary.preferredTranslation", "Magic Points"]] as const) {
     glossaryNode(node => node.props?.placeholder === i18n.t(key)).props.onChange({ target: { value } });
   }
   return glossaryNode(node => node.type === "button" && node.props?.onClick?.name === "handleAdd").props.onClick;
