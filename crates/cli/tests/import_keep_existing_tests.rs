@@ -167,6 +167,10 @@ fn cli_import_default_preserves_identical_and_overwrites_differing() {
 
         assert!(output.contains("Imported 2 translations from "), "{output}");
         assert!(
+            output.contains("Replaced 1 (1 of them reviewed or approved)"),
+            "{output}"
+        );
+        assert!(
             output.contains("Unchanged 1 (already identical)"),
             "{output}"
         );

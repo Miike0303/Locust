@@ -339,6 +339,16 @@ fn xml_10_character_contract_is_fallible_both_ways() {
 }
 
 #[test]
+fn a_refused_export_names_the_row() {
+    let good = row("good", "Hello", "Hola");
+    let bad = row("map#7", "Hello\u{1}", "Hola");
+    let error = export_tmx(&[good, bad], "en", "es").unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("illegal XML 1.0 character"), "{error}");
+    assert!(error.contains("map#7"), "{error}");
+}
+
+#[test]
 fn decoded_segment_and_id_limits_are_inclusive() {
     let source = "é".repeat(512 * 1024);
     let id = "é".repeat(8 * 1024);

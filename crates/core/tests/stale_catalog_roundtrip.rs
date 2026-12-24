@@ -172,17 +172,23 @@ fn stale_exports_retain_text_and_use_standard_review_markers() {
     assert_eq!(units[0].target, "Hola");
 }
 
-async fn edited_roundtrip(format: Catalog) {
+/// The outdated text is no work to preserve: `keep_existing` accepts its correction.
+async fn edited_roundtrip(format: Catalog, keep_existing: bool) {
     let (db, before) = stale_row();
     let catalog = format
         .export(std::slice::from_ref(&before))
         .replace("Hola", "Hola de nuevo");
     let (updates, skipped) = format.parse(&format.clear_review(&catalog));
     assert_eq!(skipped, 0);
-    let preview = db.preview_imported_translations(&updates, false).unwrap();
+    let preview = db
+        .preview_imported_translations(&updates, keep_existing)
+        .unwrap();
     assert_eq!(preview.replacements.len(), 1);
-    let report = db.save_imported_translations_batch(updates).await.unwrap();
-    assert_eq!(report.imported, 1);
+    let report = db
+        .save_imported_translations_batch_with(updates, keep_existing)
+        .await
+        .unwrap();
+    assert_eq!((report.imported, report.kept_existing), (1, 0));
     let after = db.get_entry(&before.id).unwrap().unwrap();
     assert_eq!(after.status, StringStatus::Translated);
     assert_eq!(after.translation.as_deref(), Some("Hola de nuevo"));
@@ -194,12 +200,14 @@ async fn edited_roundtrip(format: Catalog) {
 
 #[tokio::test]
 async fn edited_unflagged_po_accepts_current_translation() {
-    edited_roundtrip(Catalog::Po).await;
+    edited_roundtrip(Catalog::Po, false).await;
+    edited_roundtrip(Catalog::Po, true).await;
 }
 
 #[tokio::test]
 async fn edited_unflagged_xliff_accepts_current_translation() {
-    edited_roundtrip(Catalog::Xliff).await;
+    edited_roundtrip(Catalog::Xliff, false).await;
+    edited_roundtrip(Catalog::Xliff, true).await;
 }
 
 async fn reviewed_same_text_roundtrip(format: Catalog) {

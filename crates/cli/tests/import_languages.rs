@@ -168,6 +168,34 @@ fn assert_cli_export_round_trip_without_confirmation(format: &str) {
     assert_eq!(saved.provider_used.as_deref(), Some("import"));
 }
 
+/// The import of such a file would be refused, after the work of the translator.
+#[test]
+fn an_export_in_another_language_warns() {
+    for (recorded, exported, warns) in [
+        (None, "fr", false),
+        (Some("es"), "es-419", false),
+        (Some("es"), "fr", true),
+    ] {
+        let fixture = Fixture::new();
+        if let Some(target) = recorded {
+            fixture.record_pair("en", target);
+        }
+        let output = fixture
+            .command()
+            .arg("export")
+            .arg(&fixture.project)
+            .args(["-f", "po", "-l", exported, "-o"])
+            .arg(&fixture.catalog)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(fixture.catalog.exists());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let warned = stderr.contains("could not be imported again");
+        assert_eq!(warned, warns, "{recorded:?} {exported}: {stderr}");
+    }
+}
+
 #[test]
 fn cli_po_export_round_trips_without_undeclared_language_confirmation() {
     assert_cli_export_round_trip_without_confirmation("po");

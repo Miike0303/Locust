@@ -86,14 +86,22 @@ pub fn export_tmx(entries: &[StringEntry], source_lang: &str, target_lang: &str)
     );
     let mut ids = HashSet::new();
     for entry in entries {
-        bounded(&entry.id, ID_BYTES)?;
-        require(
-            !entry.id.is_empty() && ids.insert(&entry.id),
-            "empty or duplicate project id",
-        )?;
-        bounded(&entry.source, SEGMENT_BYTES)?;
         let target = entry.translation.as_deref().unwrap_or_default();
-        bounded(target, SEGMENT_BYTES)?;
+        bounded(&entry.id, ID_BYTES)
+            .and_then(|()| {
+                let is_new = !entry.id.is_empty() && ids.insert(&entry.id);
+                require(is_new, "empty or duplicate project id")
+            })
+            .and_then(|()| bounded(&entry.source, SEGMENT_BYTES))
+            .and_then(|()| bounded(target, SEGMENT_BYTES))
+            .map_err(|error| match error {
+                LocustError::ParseError { file, message } => {
+                    let id: String = entry.id.chars().take(200).collect();
+                    let message = format!("{message} (row {id:?})");
+                    LocustError::ParseError { file, message }
+                }
+                other => other,
+            })?;
         let review = if entry.metadata.contains_key(STALE_TRANSLATION_METADATA_KEY) {
             "<prop type=\"x-locust-needs-review\">true</prop>"
         } else {
