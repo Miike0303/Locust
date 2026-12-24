@@ -1686,11 +1686,8 @@ impl RpgMakerVxaPlugin {
             source_lines.push(cmd_first_str(next).unwrap_or_default());
             end += 1;
         }
-        let max_width = source_lines
-            .iter()
-            .map(|t| crate::rpgmaker_mv::visible_len(t))
-            .max()
-            .unwrap_or(0);
+        let measure = crate::rpgmaker_mv::line_measure(translation);
+        let max_width = source_lines.iter().map(|t| measure(t)).max().unwrap_or(0);
 
         let width = max_width.max(40);
         let mut lines = if line_code == 405 {
@@ -1703,7 +1700,7 @@ impl RpgMakerVxaPlugin {
                 Some((speaker, body)) => (Some(speaker), body),
                 None => (None, translation),
             };
-            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            let flat = crate::rpgmaker_mv::one_line(body);
             let wrapped = crate::rpgmaker_mv::wrap_message(&flat, width);
             speaker.into_iter().chain(wrapped).collect()
         }

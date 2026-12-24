@@ -1433,6 +1433,7 @@ impl RpgMakerMvPlugin {
             _ => return,
         };
 
+        let measure = line_measure(translation);
         let mut run_len = 0usize;
         let mut max_width = 0usize;
         let mut source_lines = Vec::new();
@@ -1446,7 +1447,7 @@ impl RpgMakerMvPlugin {
                 .and_then(|p| p.first())
                 .and_then(|v| v.as_str())
             {
-                max_width = max_width.max(visible_len(text));
+                max_width = max_width.max(measure(text));
                 source_lines.push(text);
             } else {
                 source_lines.push("");
@@ -1462,7 +1463,7 @@ impl RpgMakerMvPlugin {
         let width = max_width.max(40);
         let markers = source_line_markers(&source_lines);
         let wrap = |text: &str| {
-            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let flat = one_line(text);
             // A leading name tag (\n<Name>) may contain spaces; wrap only its body.
             let (name_tag, body) = split_name_tag(&flat);
             let mut lines: Vec<String> = split_before_markers(body, &markers)
@@ -1753,6 +1754,106 @@ fn literal_display_text(s: &str) -> String {
 /// Visible length of a message line, skipping RPG Maker control codes such
 /// as \C[6], \N[1], \V[2], \G, \{, \}, \$, \., \|, \!, \>, \<, \^.
 pub(crate) fn visible_len(s: &str) -> usize {
+    measure(s, |_| 1)
+}
+
+/// The columns of a text on screen: Chinese, Japanese and Korean characters take two.
+fn display_width(s: &str) -> usize {
+    measure(s, |c| if is_wide(c) { 2 } else { 1 })
+}
+
+/// How to measure the lines of a message and its translation.
+pub(crate) fn line_measure(translation: &str) -> fn(&str) -> usize {
+    if translation.contains(is_cjk_letter) {
+        display_width
+    } else {
+        visible_len
+    }
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(c, '\u{ac00}'..='\u{d7a3}')
+}
+
+fn is_cjk_letter(c: char) -> bool {
+    is_hangul(c)
+        || matches!(c,
+            '\u{3041}'..='\u{3096}'
+            | '\u{30a1}'..='\u{30fa}'
+            | '\u{30fc}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{3ffff}')
+}
+
+fn is_wide(c: char) -> bool {
+    is_cjk_letter(c)
+        || matches!(c,
+            '\u{3000}'..='\u{303f}'
+            | '\u{30fb}'
+            | '\u{ff01}'..='\u{ff60}'
+            | '\u{ffe0}'..='\u{ffe6}')
+}
+
+/// Characters that do not start a line in Chinese and Japanese.
+const NOT_FIRST: &[char] = &[
+    '、', '。', '，', '．', '！', '？', '：', '；', '」', '』', '）', '】', '〉', '》', '”', '’',
+    '…', '‥', '～', '・', 'ー', '々', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ', 'ァ',
+    'ィ', 'ゥ', 'ェ', 'ォ', 'ッ', 'ャ', 'ュ', 'ョ', '.', ',', '!', '?', ')', ']',
+];
+/// Characters that do not end a line.
+const NOT_LAST: &[char] = &['「', '『', '（', '【', '〈', '《', '“', '‘', '('];
+
+/// The parts of a word between which a line may break: one word in most
+/// languages, each character in Chinese and Japanese. A code such as `\C[2]`
+/// goes with the character after it.
+fn line_units(word: &str) -> Vec<&str> {
+    if !word.contains(is_cjk_letter) {
+        return vec![word];
+    }
+    let breaks = |c: char| is_wide(c) && !is_hangul(c);
+    let mut units = Vec::new();
+    let mut start = 0;
+    let mut previous = None;
+    let mut at = 0;
+    while let Some((offset, c)) = first_visible_char(&word[at..]) {
+        if let Some(previous) = previous {
+            let allowed = breaks(previous) || breaks(c);
+            if allowed && !NOT_FIRST.contains(&c) && !NOT_LAST.contains(&previous) {
+                units.push(&word[start..at]);
+                start = at;
+            }
+        }
+        previous = Some(c);
+        at += offset + c.len_utf8();
+    }
+    units.push(&word[start..]);
+    units
+}
+
+/// A text without its line breaks. A line break next to a Chinese or Japanese
+/// character does not stand for a space, except beside a word such as `Unity`.
+pub(crate) fn one_line(text: &str) -> String {
+    let joins = |c: char| is_wide(c) && !is_hangul(c);
+    let in_word = |c: char| c.is_alphanumeric() && !joins(c);
+    let cjk = text.contains(is_cjk_letter);
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        for (index, word) in line.split_whitespace().enumerate() {
+            let sides = [out.chars().last(), first_visible_char(word).map(|(_, c)| c)];
+            let beside = |test: &dyn Fn(char) -> bool| sides.into_iter().flatten().any(test);
+            let glued = cjk && index == 0 && beside(&joins) && !beside(&in_word);
+            if !out.is_empty() && !glued {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+fn measure(s: &str, width_of: impl Fn(char) -> usize) -> usize {
     let mut chars = s.chars().peekable();
     let mut n = 0usize;
     while let Some(c) = chars.next() {
@@ -1779,7 +1880,7 @@ pub(crate) fn visible_len(s: &str) -> usize {
                 chars.next();
             }
         } else {
-            n += 1;
+            n += width_of(c);
         }
     }
     n
@@ -1989,7 +2090,11 @@ pub(crate) fn rewrap_to_source_width(source: &str, translation: &str) -> String 
     if !source.contains('\n') {
         return translation.to_string();
     }
-    let width = source.lines().map(visible_len).max().unwrap_or(0);
+    let width = source
+        .lines()
+        .map(line_measure(translation))
+        .max()
+        .unwrap_or(0);
     if width == 0 {
         return translation.to_string();
     }
@@ -2003,20 +2108,20 @@ pub(crate) fn rewrap_to_source_width(source: &str, translation: &str) -> String 
 /// Re-wrap `translation` to `width` unless it already fits, keeping the
 /// source's blank-line paragraph layout when both sides have it.
 fn rewrap_lines(source: &str, translation: &str, width: usize) -> String {
+    let measure = line_measure(translation);
     if let Some(lines) = preserve_blank_line_layout(source, translation, |paragraph| {
-        if paragraph.lines().all(|l| visible_len(l) <= width) {
+        if paragraph.lines().all(|l| measure(l) <= width) {
             paragraph.split('\n').map(str::to_string).collect()
         } else {
-            wrap_message(paragraph, width)
+            wrap_message(&one_line(paragraph), width)
         }
     }) {
         return lines.join("\n");
     }
-    if translation.lines().all(|l| visible_len(l) <= width) {
+    if translation.lines().all(|l| measure(l) <= width) {
         return translation.to_string();
     }
-    let flat = translation.split_whitespace().collect::<Vec<_>>().join(" ");
-    wrap_message(&flat, width).join("\n")
+    wrap_message(&one_line(translation), width).join("\n")
 }
 
 /// Games without a name-box plugin write the speaker alone on the first
@@ -2218,17 +2323,21 @@ fn split_before_markers<'a>(text: &'a str, markers: &[char]) -> Vec<&'a str> {
 }
 
 pub(crate) fn wrap_message(text: &str, width: usize) -> Vec<String> {
+    let measure = line_measure(text);
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
-        if current.is_empty() {
-            current = word.to_string();
-        } else if visible_len(&current) + 1 + visible_len(word) <= width {
-            current.push(' ');
-            current.push_str(word);
-        } else {
-            lines.push(std::mem::take(&mut current));
-            current = word.to_string();
+        for (index, unit) in line_units(word).into_iter().enumerate() {
+            let space = if index == 0 { " " } else { "" };
+            if current.is_empty() {
+                current = unit.to_string();
+            } else if measure(&current) + space.len() + measure(unit) <= width {
+                current.push_str(space);
+                current.push_str(unit);
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current = unit.to_string();
+            }
         }
     }
     if !current.is_empty() {
@@ -2243,11 +2352,12 @@ pub(crate) fn wrap_message(text: &str, width: usize) -> Vec<String> {
 /// The lines of a scrolling text such as the credits: those of the translation when
 /// there are as many as in the source, only cut where they are too long.
 pub(crate) fn scrolling_lines(source: &[String], translation: &str, width: usize) -> Vec<String> {
-    let wrap = |text: &str| wrap_message(text, width);
+    let measure = line_measure(translation);
+    let wrap = |text: &str| wrap_message(&one_line(text), width);
     let translation = &translation.replace('\r', "");
     if translation.split('\n').count() == source.len() {
         let fit = |line: &str| {
-            if visible_len(line) <= width {
+            if measure(line) <= width {
                 vec![line.to_string()]
             } else {
                 wrap(line)
@@ -2881,6 +2991,10 @@ impl RpgMakerMvPlugin {
     /// options keep their MPP_ChoiceEX conditions; one whose translation would
     /// break or add a condition is skipped.
     fn prepared_translation(entry: &StringEntry, translation: &str) -> Option<String> {
+        // Lines of these languages cannot be joined again: `apply_message_block` wraps them.
+        if entry.id.ends_with("#msg") && translation.contains(is_cjk_letter) {
+            return Some(translation.to_string());
+        }
         if !is_show_choices_row(&entry.id) {
             return Some(rewrap_to_source_width(&entry.source, translation));
         }
@@ -4532,6 +4646,69 @@ mod tests {
             assert!(visible_len(l) <= 40, "{}", l);
             i += 1;
         }
+    }
+
+    /// A message is wrapped once: joining its lines again cannot tell which spaces it had.
+    #[test]
+    fn spaces_and_codes_of_chinese_messages_are_kept() {
+        for text in [
+            "你现在使用 Unity 做游戏吗？",
+            "他走了……\\C[2]莉迪亚\\C[0]还在。",
+        ] {
+            let mut list = vec![
+                serde_json::json!({"code": 401, "parameters": ["Goodbye,"]}),
+                serde_json::json!({"code": 401, "parameters": ["Bob."]}),
+            ];
+            let id = "Map001.json#0#event_1#page_0#cmd_0#msg";
+            let entry = StringEntry::new(id, "Goodbye,\nBob.", "Map001.json".into());
+            let prepared = RpgMakerMvPlugin::prepared_translation(&entry, text).unwrap();
+            RpgMakerMvPlugin::apply_message_block(&mut list, 0, &prepared);
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0]["parameters"][0], text);
+        }
+    }
+
+    /// These languages have no spaces, and a character takes two columns.
+    #[test]
+    fn chinese_and_japanese_messages_fit_the_source_width() {
+        let chinese =
+            "你终于醒了，我还以为你会一直睡到明天早上呢。\n快起来吧，大家都在城门口等着我们出发！";
+        let japanese = "やっと起きたね。「もう朝だよ」とお母さんが言っていたよ。\\C[2]リディア\\C[0]も広場で待っている。";
+        let source = "You finally woke up, I thought you would sleep\nuntil tomorrow morning. Everybody waits.";
+        for text in [chinese, japanese] {
+            let mut list: Vec<serde_json::Value> = source
+                .lines()
+                .map(|line| serde_json::json!({"code": 401, "parameters": [line]}))
+                .collect();
+            list.push(serde_json::json!({"code": 0, "parameters": []}));
+            RpgMakerMvPlugin::apply_message_block(&mut list, 0, text);
+            let lines: Vec<&str> = list[..list.len() - 1]
+                .iter()
+                .map(|command| command["parameters"][0].as_str().unwrap())
+                .collect();
+            assert!(lines.len() > 1, "{lines:?}");
+            for line in &lines {
+                assert!(display_width(line) <= 46, "{line}");
+                assert!(!line.starts_with(NOT_FIRST), "{line}");
+                assert!(!line.ends_with('「'), "{line}");
+            }
+            assert_eq!(lines.concat(), text.replace('\n', ""));
+
+            let rewrapped = rewrap_to_source_width(source, text);
+            assert!(rewrapped.lines().all(|line| display_width(line) <= 46));
+            assert_eq!(rewrapped.replace('\n', ""), text.replace('\n', ""));
+        }
+        // Lines that fit stay as they are.
+        let short = "早上好。\n走吧！";
+        assert_eq!(rewrap_to_source_width(source, short), short);
+        // Korean has spaces, and Latin text is measured as before.
+        let korean = "드디어 일어났구나 내일 아침까지 잘 줄 알았어";
+        let wrapped = wrap_message(korean, 20);
+        assert!(wrapped.iter().all(|line| display_width(line) <= 20));
+        assert_eq!(wrapped.join(" "), korean);
+        assert_eq!(wrap_message("uno ・ dos", 9), ["uno ・ dos"]);
+        assert_eq!(one_line("Hola リディア\ny Karen"), "Hola リディア y Karen");
+        assert_eq!(one_line("早上好。\n走吧"), "早上好。走吧");
     }
 
     #[test]
