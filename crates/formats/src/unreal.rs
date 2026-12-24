@@ -389,10 +389,9 @@ impl UnrealPlugin {
                             message: e.message,
                         })?;
                     if rec.encrypted {
-                        return Err(LocustError::ParseError {
-                            file: label,
-                            message: format!("encrypted pak record is not supported: {}", rec.name),
-                        });
+                        let message = "encrypted pak record is not supported".to_string();
+                        resources.push((virtual_path, PackedLocres::Unsupported(message)));
+                        continue;
                     }
                     let payload = match read_payload(
                         &mut file,
@@ -410,12 +409,14 @@ impl UnrealPlugin {
                         }
                     };
                     let loc_label = format!("{}+{}", filename_of(pak), rec.name);
-                    let loc = LocresFile::parse(&payload, &loc_label).map_err(|e| {
-                        LocustError::ParseError {
-                            file: loc_label,
-                            message: e.message,
+                    let loc = match LocresFile::parse(&payload, &loc_label) {
+                        Ok(loc) => loc,
+                        Err(e) => {
+                            let message = format!("{loc_label}: {}", e.message);
+                            resources.push((virtual_path, PackedLocres::Unsupported(message)));
+                            continue;
                         }
-                    })?;
+                    };
                     let off = payload_offset(rec, index.footer.version);
                     let inner = locres_resource_from_virtual(&virtual_path);
                     let entries = match locres_to_embedded_entries(
@@ -1741,6 +1742,8 @@ impl FormatPlugin for UnrealPlugin {
         let mut all = Vec::new();
         let mut loose_locres_values: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // What could not be read. The rest of the game is still offered.
+        let mut unread = Vec::new();
 
         for lr in &locres_files {
             match Self::extract_from_locres_file(lr) {
@@ -1777,8 +1780,11 @@ impl FormatPlugin for UnrealPlugin {
         archives.sort_by_key(|(p, toc)| (pak_override_key(&p.with_extension("pak")), !toc));
 
         let mut winning: HashMap<String, PackedLocres> = HashMap::new();
+        // A path with other capitals counts as the same file.
+        let mut seen = std::collections::HashSet::new();
+        let mut in_several_archives = std::collections::HashSet::new();
         let mut heuristic = Vec::new();
-        let mut native_unavailable = Vec::new();
+        let archive_count = archives.len();
         let mut total_native_bytes = 0usize;
 
         for (archive, is_toc) in &archives {
@@ -1789,7 +1795,7 @@ impl FormatPlugin for UnrealPlugin {
                         Vec::new(),
                     ),
                     Err(e) if e.unsupported => {
-                        native_unavailable.push(format!("{}: {e}", archive.display()));
+                        unread.push(format!("{}: {e}", archive.display()));
                         continue;
                     }
                     Err(e) => {
@@ -1803,6 +1809,10 @@ impl FormatPlugin for UnrealPlugin {
                 Self::extract_from_pak_path(archive)?
             };
             for (virtual_path, state) in resources {
+                let key = virtual_path.to_lowercase();
+                if !seen.insert(key.clone()) {
+                    in_several_archives.insert(key);
+                }
                 winning.insert(virtual_path, state);
             }
             heuristic.extend(heur);
@@ -1814,6 +1824,14 @@ impl FormatPlugin for UnrealPlugin {
         for (virtual_path, state) in winning {
             match state {
                 PackedLocres::Entries(entries) => packed.extend(entries),
+                PackedLocres::Unsupported(message)
+                    if !in_several_archives.contains(&virtual_path.to_lowercase()) =>
+                {
+                    unread.push(format!(
+                        "LocRes '{virtual_path}' is unreadable ({message}); its texts are left out"
+                    ));
+                }
+                // Saved rows of the older copy could be written over this one.
                 PackedLocres::Unsupported(message) => {
                     return Err(LocustError::ParseError {
                         file: path.display().to_string(),
@@ -1836,15 +1854,13 @@ impl FormatPlugin for UnrealPlugin {
         });
         all.extend(heuristic);
 
-        if !native_unavailable.is_empty() && !all.is_empty() {
-            tracing::warn!(
-                "IoStore native extraction unavailable for some containers: {}",
-                native_unavailable.join("; ")
-            );
-            for entry in &mut all {
+        if !unread.is_empty() {
+            tracing::warn!("Unreal texts left out: {}", unread.join("; "));
+            // One row is enough for the warnings of the project.
+            if let Some(entry) = all.first_mut() {
                 entry.metadata.insert(
                     "iostore_unread_containers".into(),
-                    serde_json::json!(native_unavailable),
+                    serde_json::json!(unread),
                 );
             }
         }
@@ -1856,8 +1872,21 @@ impl FormatPlugin for UnrealPlugin {
                     message: format!(
                         "{} Native index diagnostics: {}",
                         unreal_iostore::no_localization_message(&toc),
-                        native_unavailable.join("; ")
+                        unread.join("; ")
                     ),
+                });
+            }
+            if !unread.is_empty() || archive_count > 0 {
+                let message = if unread.is_empty() {
+                    "no .locres localization texts in the .pak archives of this game; its texts \
+                     are inside its assets, which Locust cannot read"
+                        .to_string()
+                } else {
+                    unread.join("; ")
+                };
+                return Err(LocustError::ParseError {
+                    file: path.display().to_string(),
+                    message,
                 });
             }
         }
