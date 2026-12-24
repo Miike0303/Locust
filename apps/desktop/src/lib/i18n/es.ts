@@ -811,7 +811,7 @@ export const es: Record<keyof typeof en, string> = {
   "settings.data.noBackups": "No se encontraron copias de seguridad.",
   "settings.data.loadFailed": "No se pudieron cargar las copias de seguridad: {error}",
   "settings.data.damagedBackups": "Copias de seguridad dañadas",
-  "settings.data.damagedHint": "Estas copias de seguridad tienen manifiestos ilegibles y no se pueden restaurar aquí.",
+  "settings.data.damagedHint": "Estas copias de seguridad están dañadas o no se completaron, y no se pueden restaurar aquí.",
   "settings.data.col.game": "Juego",
   "settings.data.col.id": "ID",
   "settings.data.col.created": "Creada",

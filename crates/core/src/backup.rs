@@ -361,6 +361,22 @@ pub struct BackupEntry {
 pub struct BackupListing {
     pub entries: Vec<BackupEntry>,
     pub unreadable: Vec<(String, String)>,
+    /// Folders of backups that Locust was making when it was stopped.
+    pub unfinished: Vec<(String, String)>,
+}
+
+/// Whether a backup folder without a manifest is the rest of a stopped run. The
+/// folder of today can belong to a process that is still copying the game.
+fn is_abandoned(id: &str) -> bool {
+    let Some((time, uuid)) = id.split_at_checked(15) else {
+        return false;
+    };
+    let is_id = uuid
+        .strip_prefix('_')
+        .is_some_and(|uuid| uuid::Uuid::parse_str(uuid).is_ok());
+    is_id
+        && chrono::NaiveDateTime::parse_from_str(time, "%Y%m%d_%H%M%S")
+            .is_ok_and(|time| Utc::now().naive_utc() - time > chrono::Duration::days(1))
 }
 
 /// Payload content bytes in readable, completed backups. On-disk bytes count
@@ -1599,10 +1615,22 @@ impl BackupManager {
         for dir in fs::read_dir(&self.backup_root)? {
             let dir = dir?;
             reject_link(&dir.path(), &fs::symlink_metadata(dir.path())?)?;
-            if !dir.file_type()?.is_dir() || !dir.path().join("manifest.json").exists() {
+            if !dir.file_type()?.is_dir() {
                 continue;
             }
             let id = dir.file_name().to_string_lossy().to_string();
+            let manifest = dir.path().join("manifest.json").try_exists();
+            if !matches!(manifest, Ok(true)) {
+                if manifest.is_ok() && is_abandoned(&id) {
+                    let message = format!(
+                        "It has no manifest.json, as when Locust is stopped while it copies a \
+                         game. If you do not need it: locust delete-backup \
+                         --confirm-unverified {id}"
+                    );
+                    report.unfinished.push((id, message));
+                }
+                continue;
+            }
             // Preserve load_manifest's path-safety failures as fatal listing errors.
             checked_absolute(&dir.path().join("manifest.json"))?;
             let (m, _) = match Self::load_manifest(&id, &dir.path()) {
@@ -3738,6 +3766,30 @@ mod tests {
         assert_eq!(report.unreadable[0].0, "damaged");
         assert!(report.unreadable[0].1.contains("manifest.json"));
         assert!(report.unreadable[0].1.contains("EOF"));
+    }
+
+    #[test]
+    fn a_backup_that_was_never_finished_is_listed_after_a_day() {
+        let backups = tempfile::tempdir().unwrap();
+        let mgr = BackupManager::new(backups.path().to_owned());
+        let uuid = "6f0a2a52-3a0e-4d4e-9d0a-0f4f3a1f9a11";
+        let old = format!("20200101_120000_{uuid}");
+        // Another process may be writing this one now.
+        let new = format!("{}_{uuid}", Utc::now().format("%Y%m%d_%H%M%S"));
+        let similar = format!("my_backup_copy__{uuid}");
+        for name in [old.as_str(), &new, "notes", &similar] {
+            fs::create_dir_all(backups.path().join(name).join("payload")).unwrap();
+        }
+        let report = mgr.list_backups_report().unwrap();
+        let ids: Vec<_> = report.unfinished.iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, [&old]);
+        assert!(report.unfinished[0].1.contains("delete-backup"));
+        assert!(report.unreadable.is_empty());
+        assert!(mgr.list_backups().unwrap().is_empty());
+
+        mgr.delete_backup_with_confirmation(&old, true).unwrap();
+        assert!(mgr.list_backups_report().unwrap().unfinished.is_empty());
+        assert!(backups.path().join(&new).exists());
     }
 
     #[test]
