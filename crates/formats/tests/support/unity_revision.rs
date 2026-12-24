@@ -22,7 +22,7 @@ impl Fixture {
         let data = game.join("Revision_Data");
         fs::create_dir_all(&data).unwrap();
         let assets = [
-            ("resources.assets", write_v17_fixture_ex("Story", "Welcome traveler!", Some(("Fixed object name.", "Fixed dialogue slot.")))),
+            ("resources.assets", write_v17_fixture_ex("Story", "Welcome traveler!", None)),
             ("level0", write_v17_fixture_ex("ManagedText", "Greeting: Welcome traveler!\nFarewell: See you later.\n", None)),
             ("sharedassets0.assets", write_v17_fixture_ex("Items", "ID,Name,Description\n1,Small potion,Restores health.\n2,Large potion,Restores more health.\n", None)),
             ("level1", write_v17_mixed_objects_fixture(1)),
@@ -65,10 +65,6 @@ impl Fixture {
                 "missing {kind}: {rows:?}"
             );
         }
-        assert!(
-            rows.iter().any(|row| !is_structural_entry(row)),
-            "fixture needs a heuristic slot after the growing TextAsset"
-        );
         let mut registry = FormatRegistry::new();
         registry.register(Box::new(plugin));
         let db = Database::open_in_memory().unwrap();

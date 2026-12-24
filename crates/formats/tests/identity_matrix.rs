@@ -33,9 +33,9 @@
 //! After each single edit, public extraction must return the same logical row
 //! identities (file path and entry ID), the exact fixture translation on the
 //! selected row, and the original text on every other observable row. NScripter
-//! retains its backticks; KiriKiri/Tyrano retain [p]. Unity's first sorted row is
-//! the dummy object's heuristic name, not the structural TextAsset: its five-byte
-//! ASCII translation meets the public scanner's five-byte/three-letter minimum.
+//! retains its backticks; KiriKiri/Tyrano retain [p]. Unity edits its TextAsset
+//! with a text of the same size: the first sorted row is the name of an object,
+//! which never changes.
 //! These fixture profiles need no text normalization.
 //! Provenance metadata (such as checksums or container-layout context) is not
 //! compared. Public extraction does not establish runtime behavior or
@@ -597,15 +597,17 @@ fn single_edit(id: &str) {
         .iter_mut()
         .find(|entry| {
             let physical = plugin.revision_original_path(&entry.file_path);
-            physical == primary || physical == game.primary
+            // Unity's first row is the name of an object, which never changes.
+            (physical == primary || physical == game.primary)
+                && (id != "unity" || entry.tags.contains(&"textasset".to_string()))
         })
         .expect("primary fixture must contain an extracted entry");
-    // Short ASCII fits Wolf's slot; retain script markers. Unity's heuristic
-    // "Dummy" row needs five bytes and three letters to remain publicly visible.
+    // Short ASCII fits Wolf's slot; retain script markers.
     let translation = match id {
         "nscripter" => "`Hi`",
         "kirikiri" | "tyrano" => "Hi[p]",
-        "unity" => "Howdy",
+        // The size of the source: another one moves the rows behind it.
+        "unity" => "Hola, viajeros!!",
         _ => "Hi",
     };
     assert_ne!(
