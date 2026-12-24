@@ -1316,13 +1316,95 @@ fn script_source_rank(rel_or_virtual: &str) -> i32 {
     10
 }
 
+/// The file name of a script, without its folders.
+fn script_name(member: &str) -> &str {
+    member.rsplit('/').next().unwrap_or(member)
+}
+
+/// The scripts of the base archives, by file name. The same script in two archives
+/// counts once, also when only one of them has it in the usual folder.
+fn base_scripts(root: &Path) -> HashMap<String, std::collections::HashSet<String>> {
+    let mut scripts: HashMap<_, std::collections::HashSet<_>> = HashMap::new();
+    for path in KirikiriPlugin::find_top_level_xp3(root) {
+        let archive = path.file_name().unwrap_or_default().to_string_lossy();
+        if patch_number(&archive).is_some() {
+            continue;
+        }
+        // An archive that cannot be read is reported by the extraction.
+        let Ok(archive) = Xp3Archive::open(&path) else {
+            continue;
+        };
+        for entry in &archive.entries {
+            let member = entry.name.replace('\\', "/").to_ascii_lowercase();
+            if member.ends_with(".ks") {
+                let name = script_name(&member).to_string();
+                scripts
+                    .entry(name)
+                    .or_default()
+                    .insert(normalize_script_key(&member));
+            }
+        }
+    }
+    scripts
+}
+
+/// The members of the game's own patch archives. `own` is the patch of Locust.
+fn game_patch_members(root: &Path, own: Option<&Path>) -> std::collections::HashSet<String> {
+    let mut members = std::collections::HashSet::new();
+    for path in KirikiriPlugin::find_top_level_xp3(root) {
+        let archive = path.file_name().unwrap_or_default().to_string_lossy();
+        if patch_number(&archive).is_none() || own == Some(&*path) {
+            continue;
+        }
+        if let Ok(archive) = Xp3Archive::open(&path) {
+            let names = archive.entries.iter().map(|entry| &entry.name);
+            members.extend(names.map(|name| name.replace('\\', "/").to_ascii_lowercase()));
+        }
+    }
+    members
+}
+
+/// Where a changed script goes in the patch archive: at the top level, because KAG
+/// looks for patched files only there. A script of a patch archive of the game stays
+/// where it is, since that one is laid out for its loader. So does a script whose
+/// name another one has: at the top level it would replace both. `patched` holds
+/// the scripts of such patch archives, and all that this injection changes.
+fn patch_member_name<'a>(
+    archive: &str,
+    member: &'a str,
+    scripts: &HashMap<String, std::collections::HashSet<String>>,
+    patched: &std::collections::HashSet<String>,
+) -> &'a str {
+    let name = script_name(member);
+    let key = name.to_ascii_lowercase();
+    if patch_number(archive).is_some()
+        || patched.contains(&key)
+        || scripts.get(&key).is_some_and(|members| members.len() > 1)
+    {
+        member
+    } else {
+        name
+    }
+}
+
 /// Winning relative/virtual paths after per-key rank selection.
 fn select_best_script_rels(candidates: &[String]) -> std::collections::HashSet<String> {
+    // A script at the top level of a patch replaces the one with its name in any
+    // folder of the base archives.
+    let patched: std::collections::HashSet<String> = candidates
+        .iter()
+        .filter_map(|rel| split_xp3_virtual_path(Path::new(rel)))
+        .filter(|(archive, inner)| patch_number(archive).is_some() && !inner.contains('/'))
+        .map(|(_, inner)| inner.to_ascii_lowercase())
+        .collect();
     let mut best: BTreeMap<String, (i32, String)> = BTreeMap::new();
     for rel in candidates {
-        let key = normalize_script_key(rel);
+        let mut key = normalize_script_key(rel);
         if key.is_empty() {
             continue;
+        }
+        if patched.contains(script_name(&key)) {
+            key = script_name(&key).to_string();
         }
         let rank = script_source_rank(rel);
         match best.get(&key) {
@@ -1940,7 +2022,9 @@ impl FormatPlugin for KirikiriPlugin {
         let search_root = Self::root_dir(path);
 
         // Collect modified XP3 payloads for one new or transaction-owned overlay.
-        let mut patch_files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut patch_files: Vec<Vec<u8>> = Vec::new();
+        // The base archive and the member that each payload comes from.
+        let mut patch_sources: Vec<(String, String)> = Vec::new();
         // Cache opened base archives: archive file name → archive + name index
         let mut archive_cache: HashMap<String, CachedXp3> = HashMap::new();
 
@@ -2025,7 +2109,8 @@ impl FormatPlugin for KirikiriPlugin {
                     Ok(outcome) => {
                         report_unwritten_rows(&mut report, &label, file_entries, &outcome);
                         if let Some(encoded) = outcome.encoded {
-                            patch_files.push((inner.replace('\\', "/"), encoded));
+                            patch_files.push(encoded);
+                            patch_sources.push((archive_name.clone(), inner_norm.clone()));
                             pending_patch_strings += outcome.written;
                         }
                     }
@@ -2105,7 +2190,28 @@ impl FormatPlugin for KirikiriPlugin {
                 }
             }
             let mut changed = std::collections::HashSet::new();
-            for (name, data) in patch_files {
+            let scripts = base_scripts(&search_root);
+            let own = target.owned_hash.is_some().then_some(&*target.path);
+            let mut patched = game_patch_members(&search_root, own);
+            let members = patch_sources.iter().map(|(_, member)| member);
+            patched.extend(members.map(|member| member.to_ascii_lowercase()));
+            for ((archive, member), data) in patch_sources.iter().zip(patch_files) {
+                let mut name = patch_member_name(archive, member, &scripts, &patched);
+                if changed.contains(name) {
+                    name = member;
+                }
+                let name = name.to_string();
+                if name != *member {
+                    // Versions up to 0.3.0 kept the folder of the base archive.
+                    if !changed.contains(member) {
+                        merged.remove(member);
+                    }
+                } else if member.contains('/') && patch_number(archive).is_none() {
+                    report.warnings.push(format!(
+                        "{member}: another script of the game has the same name, so the game \
+                         may not load this one from the patch"
+                    ));
+                }
                 if !changed.insert(name.clone()) {
                     return Err(parse_err(
                         "patch.xp3",
@@ -3373,6 +3479,164 @@ This is narration.\r\n\
             "patch missing translation: {}",
             decoded.text
         );
+    }
+
+    fn write_base(dir: &Path, names: &[&str]) {
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| (name.to_string(), format!("Text of {name}.\n").into_bytes()))
+            .collect();
+        let archive = crate::kirikiri_xp3::write_xp3(&files).unwrap();
+        fs::write(dir.join("data.xp3"), archive).unwrap();
+    }
+
+    fn patch_members(dir: &Path) -> Vec<String> {
+        let patch = Xp3Archive::open(&dir.join("patch.xp3")).unwrap();
+        patch.entries.iter().map(|e| e.name.clone()).collect()
+    }
+
+    /// KAG adds only `patch.xp3>` to the auto path, and the engine skips the
+    /// members of an auto path that are in a folder below it.
+    #[test]
+    fn translated_scripts_are_at_the_top_level_of_the_patch() {
+        let dir = tempdir();
+        write_base(
+            dir.path(),
+            &[
+                "scenario/first.ks",
+                "script/second.ks",
+                "a/Same.ks",
+                "b/same.ks",
+            ],
+        );
+        let plugin = KirikiriPlugin::new();
+        let mut rows = plugin.extract(dir.path()).unwrap();
+        assert_eq!(rows.len(), 4);
+        for row in &mut rows {
+            row.translation = Some(format!("ES {}", row.source));
+        }
+        let report = plugin.inject(dir.path(), &rows).unwrap();
+        assert_eq!(report.strings_written, 4);
+        assert_eq!(
+            patch_members(dir.path()),
+            ["a/Same.ks", "b/same.ks", "first.ks", "second.ks"]
+        );
+        let warning = |text: &str| report.warnings.iter().any(|w| w.contains(text));
+        assert!(warning("a/Same.ks") && warning("b/same.ks"));
+        assert!(!warning("first.ks"));
+        // The patch hides the base script that it translates.
+        let mut sources: Vec<_> = plugin
+            .extract(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|row| row.source)
+            .collect();
+        sources.sort();
+        let mut expected: Vec<_> = rows.into_iter().filter_map(|row| row.translation).collect();
+        expected.sort();
+        assert_eq!(sources, expected);
+    }
+
+    #[test]
+    fn an_update_archive_with_another_layout_holds_the_same_script() {
+        let dir = tempdir();
+        write_base(dir.path(), &["scenario/first.ks"]);
+        let files = [("first.ks".to_string(), b"Newer text.\n".to_vec())];
+        let update = crate::kirikiri_xp3::write_xp3(&files).unwrap();
+        fs::write(dir.path().join("update.xp3"), update).unwrap();
+        assert_eq!(base_scripts(dir.path())["first.ks"].len(), 1);
+    }
+
+    /// At the top level it would replace both scripts with its name.
+    #[test]
+    fn a_script_keeps_its_folder_when_another_one_has_its_name() {
+        let dir = tempdir();
+        write_base(dir.path(), &["scenario/first.ks", "others/First.ks"]);
+        assert_eq!(base_scripts(dir.path())["first.ks"].len(), 2);
+        let plugin = KirikiriPlugin::new();
+        let mut rows = plugin.extract(dir.path()).unwrap();
+        assert_eq!(rows.len(), 2);
+        rows.retain(|row| row.source.contains("others"));
+        rows[0].translation = Some("ES".into());
+        let report = plugin.inject(dir.path(), &rows).unwrap();
+        assert_eq!(patch_members(dir.path()), ["others/First.ks"]);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("others/First.ks")));
+        let mut sources: Vec<_> = plugin
+            .extract(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|row| row.source)
+            .collect();
+        sources.sort();
+        assert_eq!(sources, ["ES", "Text of scenario/first.ks."]);
+    }
+
+    /// Projects of older versions can hold rows of a script and of the one that
+    /// the game's own patch has in its place.
+    #[test]
+    fn a_script_and_its_replacement_in_a_patch_of_the_game_are_both_written() {
+        let dir = tempdir();
+        write_base(dir.path(), &["scenario/route/a01.ks"]);
+        let plugin = KirikiriPlugin::new();
+        let mut rows = plugin.extract(dir.path()).unwrap();
+        let files = [("a01.ks".to_string(), b"Newer text.\n".to_vec())];
+        let patch = crate::kirikiri_xp3::write_xp3(&files).unwrap();
+        fs::write(dir.path().join("patch.xp3"), patch).unwrap();
+        rows.extend(plugin.extract(dir.path()).unwrap());
+        assert_eq!(rows.len(), 2);
+        for row in &mut rows {
+            row.translation = Some(format!("ES {}", row.source));
+        }
+        let report = plugin.inject(dir.path(), &rows).unwrap();
+        assert_eq!(report.strings_written, 2, "{:?}", report.warnings);
+        let written = Xp3Archive::open(&report.files_written[0]).unwrap();
+        let mut names: Vec<_> = written.entries.iter().map(|e| e.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["a01.ks", "scenario/route/a01.ks"]);
+    }
+
+    /// The patch of Locust is not a patch of the game.
+    #[test]
+    fn a_second_injection_replaces_the_script_in_the_patch() {
+        use locust_core::{backup::BackupManager, database::Database, extraction::inject_direct};
+        let dir = tempdir();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        write_base(&game, &["scenario/first.ks"]);
+        let registry = crate::default_registry();
+        let mut rows = KirikiriPlugin::new().extract(&game).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let backups = BackupManager::new(dir.path().join("backups"));
+        for translation in ["Primero", "Segundo"] {
+            rows[0].translation = Some(translation.into());
+            db.save_entries(&rows).unwrap();
+            let langs = ["es".to_string()];
+            let report = inject_direct(&registry, &db, &backups, &game, "kirikiri", &langs);
+            assert_eq!(report.unwrap().strings_written, 1);
+            assert_eq!(patch_members(&game), ["first.ks"]);
+        }
+    }
+
+    /// The newer script of the game's patch stays the one that the game runs.
+    #[test]
+    fn a_replaced_script_does_not_take_the_place_of_its_replacement() {
+        let dir = tempdir();
+        write_base(dir.path(), &["scenario/route/a01.ks"]);
+        let plugin = KirikiriPlugin::new();
+        let mut rows = plugin.extract(dir.path()).unwrap();
+        let files = [("a01.ks".to_string(), b"Newer text.\n".to_vec())];
+        let patch = crate::kirikiri_xp3::write_xp3(&files).unwrap();
+        fs::write(dir.path().join("patch.xp3"), patch).unwrap();
+        rows[0].translation = Some("ES".into());
+        let report = plugin.inject(dir.path(), &rows).unwrap();
+        let written = Xp3Archive::open(&report.files_written[0]).unwrap();
+        let names: Vec<_> = written.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["scenario/route/a01.ks"]);
+        let about_it = |text: &String| text.starts_with("scenario/route/a01.ks: another script");
+        assert!(report.warnings.iter().any(about_it), "{report:?}");
     }
 
     #[test]
