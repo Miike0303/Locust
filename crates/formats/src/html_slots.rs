@@ -6,6 +6,8 @@ pub(super) struct Slot {
     pub range: Range<usize>,
     pub source: String,
     pub kind: String,
+    /// The text is worth translating. A translation of it may not be, such as `5`.
+    pub offered: bool,
 }
 
 fn tag_end(bytes: &[u8], mut pos: usize) -> Option<usize> {
@@ -46,24 +48,49 @@ fn push_slot(content: &str, range: Range<usize>, kind: String, slots: &mut Vec<S
         return;
     }
     let source = decode_entities_in(&content[start..end], kind.starts_with("attr:"));
-    if super::is_translatable_text(&source) {
-        slots.push(Slot {
-            range: start..end,
-            source,
-            kind,
-        });
-    }
+    slots.push(Slot {
+        range: start..end,
+        offered: super::is_translatable_text(&source),
+        source,
+        kind,
+    });
 }
 
+/// Only these characters after `<` start a tag or a comment, as in `<b>`. The
+/// browser shows any other `<`, as in `I <3 you`.
+fn starts_markup(bytes: &[u8], pos: usize) -> bool {
+    bytes[pos] == b'<'
+        && bytes
+            .get(pos + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'))
+}
+
+/// The handlers in a tag read its value, so they may compare it.
+fn reads_value(tag: &str) -> bool {
+    [".value", ".val(", "('value'", "(\"value\""]
+        .iter()
+        .any(|read| tag.contains(read))
+}
+
+/// The slots to translate.
 pub(super) fn scan(content: &str) -> Vec<Slot> {
+    let mut slots = scan_all(content);
+    slots.retain(|slot| slot.offered);
+    slots
+}
+
+/// Every slot with text. Two versions of a page have the same ones.
+pub(super) fn scan_all(content: &str) -> Vec<Slot> {
     let bytes = content.as_bytes();
     let lower = content.to_ascii_lowercase();
     let mut pos = 0;
     let mut stack: Vec<String> = Vec::new();
     let mut slots = Vec::new();
     while pos < bytes.len() {
-        if bytes[pos] != b'<' {
-            let end = content[pos..].find('<').map_or(bytes.len(), |n| pos + n);
+        if !starts_markup(bytes, pos) {
+            let end = (pos + 1..bytes.len())
+                .find(|&at| starts_markup(bytes, at))
+                .unwrap_or(bytes.len());
             let suppressed = stack.iter().any(|t| super::is_skip_tag(t));
             let in_head = stack.iter().any(|t| t == "head");
             if !suppressed && (!in_head || stack.last().is_some_and(|t| t == "title")) {
@@ -131,6 +158,9 @@ pub(super) fn scan(content: &str) -> Vec<Slot> {
         let suppressed =
             super::is_skip_tag(&name) || stack.iter().any(|tag| super::is_skip_tag(tag));
         if !suppressed {
+            // The value of a button is its label, unless the script reads it.
+            let mut label = None;
+            let mut is_button = false;
             let mut attr_pos = name_end;
             while attr_pos < end - 1 {
                 while attr_pos < end - 1
@@ -186,9 +216,18 @@ pub(super) fn scan(content: &str) -> Vec<Slot> {
                 {
                     push_slot(content, start..attr_pos, format!("attr:{attr}"), &mut slots);
                 }
+                if attr == "value" && quote.is_some() {
+                    label = Some(start..attr_pos);
+                } else if attr == "type" {
+                    is_button = matches!(&lower[start..attr_pos], "button" | "submit" | "reset");
+                }
                 if quote.is_some() {
                     attr_pos += 1;
                 }
+            }
+            let is_label = name == "input" && is_button && !reads_value(&lower[pos..end]);
+            if let Some(range) = label.filter(|_| is_label) {
+                push_slot(content, range, "attr:value".into(), &mut slots);
             }
         }
         if name == "textarea" {
@@ -338,6 +377,39 @@ mod tests {
             decode_entities_in("Tom &amp Jerry &copy 2026 &amp;next", true),
             "Tom & Jerry © 2026 &next"
         );
+    }
+
+    #[test]
+    fn only_a_letter_or_a_sign_after_the_bracket_starts_a_tag() {
+        let html = "<p>I <3 you, don't go.</p><p>If 1 < 2 <b>or</b> 3 <= 4 it's fine</p><p>End <";
+        let sources: Vec<_> = scan(html).into_iter().map(|slot| slot.source).collect();
+        assert_eq!(
+            sources,
+            [
+                "I <3 you, don't go.",
+                "If 1 < 2",
+                "or",
+                "3 <= 4 it's fine",
+                "End <"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_labels_of_input_buttons_are_offered() {
+        let html = concat!(
+            "<input type='button' value='Start game' onclick='go()'>",
+            "<input value=\"Send it\" type=SUBMIT><input type=\"reset\" value=\"Clear all\">",
+            // What the player types, a value that the script compares, and no text.
+            "<input type='text' value='Some name'><input value='Other name'>",
+            "<input type='button' value='Show more' onclick=\"if(this.value=='Show more') f()\">",
+            "<input type='button' value='Buy it' onclick=\"act($(this).val())\">",
+            "<input type='button' value=''>",
+        );
+        let slots = scan(html);
+        let found: Vec<_> = slots.iter().map(|slot| slot.source.as_str()).collect();
+        assert_eq!(found, ["Start game", "Send it", "Clear all"]);
+        assert!(slots.iter().all(|slot| slot.kind == "attr:value"));
     }
 
     #[test]

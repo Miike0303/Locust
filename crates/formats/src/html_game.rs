@@ -245,8 +245,8 @@ impl FormatPlugin for HtmlGamePlugin {
             if Self::is_sugarcube(&original) || Self::is_sugarcube(&current) {
                 continue;
             }
-            let mut old_slots = slots::scan(&original);
-            let mut new_slots = slots::scan(&current);
+            let mut old_slots = slots::scan_all(&original);
+            let mut new_slots = slots::scan_all(&current);
             old_slots.sort_by_key(|slot| slot.range.start);
             new_slots.sort_by_key(|slot| slot.range.start);
             // Injection only changes slot contents. Matching the entire markup
@@ -380,12 +380,15 @@ impl FormatPlugin for HtmlGamePlugin {
                 continue;
             }
             let other_charset = declares_other_charset(&content);
-            let current = slots::scan(&content);
+            let current = slots::scan_all(&content);
             let current_index = Self::slot_index(&current);
             let mut patches = Vec::new();
             let mut seen = HashSet::new();
             for entry in file_entries {
-                let Some(translation) = entry.translation.as_deref().filter(|t| !t.is_empty())
+                let Some(translation) = entry
+                    .translation
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
                 else {
                     report.skip("untranslated", 1);
                     continue;
@@ -809,6 +812,37 @@ mod tests {
             std::fs::read_to_string(&current).unwrap(),
             "<p>Primera frase extensa</p><p>Cambio permitido</p>"
         );
+    }
+
+    /// Extraction does not offer a text such as `5`, but it can be a translation.
+    #[test]
+    fn a_very_short_translation_does_not_block_later_edits_of_the_page() {
+        let game = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let current = game.path().join("story.html");
+        let original = backup.path().join("story.html");
+        let content = "<p>Five</p><p>7</p><p>Hello traveler</p>";
+        std::fs::write(&current, content).unwrap();
+        std::fs::write(&original, content).unwrap();
+        let plugin = HtmlGamePlugin::new();
+        let rows = plugin.extract(game.path()).unwrap();
+        assert_eq!(rows.len(), 2);
+        let original = RevisionOriginal::capture(&original).unwrap();
+        let originals = HashMap::from([(current.clone(), original)]);
+        for (first, second) in [("5", "Hola"), ("Cinco", "Buenos días"), ("5", "Buenas")] {
+            let mut edited = rows.clone();
+            edited[0].translation = Some(first.into());
+            edited[1].translation = Some(second.into());
+            plugin
+                .prepare_revision_entries(&mut edited, &originals)
+                .unwrap();
+            let report = plugin.inject(game.path(), &edited).unwrap();
+            assert_eq!(report.strings_written, 2, "{:?}", report.skip_reasons);
+            assert_eq!(
+                std::fs::read_to_string(&current).unwrap(),
+                format!("<p>{first}</p><p>7</p><p>{second}</p>")
+            );
+        }
     }
 
     #[test]
