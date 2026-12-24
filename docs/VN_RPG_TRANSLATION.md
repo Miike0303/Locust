@@ -57,8 +57,9 @@ locust patch-rollback "<clean_game_copy>"   # restores .locust/backup
   retries** when a provider returns an oversize binary-slot string. First-pass hints use
   **HARD MAX** wording for budgets ≤12 encoded bytes (ASCII utf8 also notes accent
   byte cost); the retry quotes the failed attempt and exact excess so the model can
-  edit rather than retranslate. If still oversize, a **mechanical fit** runs (Latin
-  accent-fold → remove spaces → encoding-aware truncate) before inject skip. Provider
+  edit rather than retranslate. If still oversize, the full text is kept for review and
+  inject skips it. With `--allow-lossy-binary-fit`, a **mechanical fit** runs instead (Latin
+  accent-fold → remove spaces → encoding-aware truncate). Provider
   **fallback chains**: CLI `--fallback a,b,c` and desktop translate dialog (same core
   `run_fallback_chain`).
 - The `mock` provider is length-safe for UTF-8 and UTF-16LE slots (good for inject tests).
@@ -119,7 +120,8 @@ The Tauri app talks to the same core/server as the CLI. For a full in-app loop:
 - Locust `crates/formats/rpgmaker_mv.rs` handles extract + inject directly.
 - Message-block extraction merges consecutive 401/405 command runs, pulls the speaker
   from the 101 command, and re-wraps by visible width to avoid dialogue-box overflow.
-- `locust extract <game>` → `locust translate` → `locust inject <game> -P <db> -l es`.
+- `locust extract <game>` → `locust translate` → `locust inject <game> -P <db> -l es
+  -o <output_dir>` (a translated copy) or `--direct` (in place).
 
 ### RPG Maker VX Ace — MEDIUM
 - Scripts/data in `.rvdata2` (Ruby Marshal). Locust reads/writes Marshal.

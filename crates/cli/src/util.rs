@@ -67,6 +67,12 @@ pub(crate) fn format_duration(secs: f64) -> String {
 }
 
 pub(crate) fn load_config(path: &Option<PathBuf>) -> AppConfig {
+    if let Some(path) = path.as_deref().filter(|path| !path.exists()) {
+        eprintln!(
+            "warning: config file {} not found; using the default settings",
+            path.display()
+        );
+    }
     let path = path.clone().unwrap_or_else(AppConfig::default_path);
     AppConfig::load(&path).unwrap_or_else(|e| {
         eprintln!("warning: could not load config {}: {}", path.display(), e);

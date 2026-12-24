@@ -251,14 +251,18 @@ fn cmd_extract_with_registry(
     }
 
     let db_path = output.unwrap_or_else(|| {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        PathBuf::from(format!("{}.locust.db", name))
+        let name = locust_core::extraction::game_folder_name(&path);
+        PathBuf::from(format!("{name}.locust.db"))
     });
 
+    if total == 0 && extraction.complete && !db_path.exists() {
+        anyhow::bail!(
+            "no text found in {} as {}; no project was created. Check the folder, or choose \
+             another format with --format (`locust formats` lists them).",
+            path.display(),
+            plugin.name()
+        );
+    }
     let preserve_missing = !extraction.complete;
     let merge = if dry_run {
         preview_extract_merge(
@@ -474,6 +478,19 @@ mod tests {
         extract(false);
         let db = Database::open(&project).unwrap();
         assert_eq!(db.get_stats().unwrap().total, 0);
+        // A new project with nothing in it only hides a wrong format or folder.
+        let new = temp.path().join("new.db");
+        let error = cmd_extract_with_registry(
+            game.clone(),
+            Some("diagnostics-test".into()),
+            Some(new.clone()),
+            false,
+            false,
+            &registry,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no text found"), "{error}");
+        assert!(!new.exists());
         assert!(locust_core::project::saved_extraction_warnings(&db)
             .unwrap()
             .is_empty());

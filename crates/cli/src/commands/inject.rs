@@ -225,6 +225,18 @@ pub(crate) async fn cmd_inject(
         );
     }
 
+    match mode {
+        OutputMode::Add if output_dir.is_some() => anyhow::bail!(
+            "Add mode writes the language into the game itself, so --output-dir has no use. \
+             Remove it, or use -m replace to write a translated copy there."
+        ),
+        OutputMode::Replace if output_dir.is_none() => anyhow::bail!(
+            "Replace mode writes a translated copy of the game: pass -o <output_dir>, or use \
+             --direct to translate the game in place."
+        ),
+        _ => {}
+    }
+
     let registry = Arc::new(locust_formats::default_registry());
 
     let plugin = registry
@@ -431,6 +443,14 @@ pub(crate) fn cmd_register_lang(
     lang: String,
     label: String,
 ) -> anyhow::Result<()> {
+    // The default label. Players would see another language listed as Spanish.
+    let primary = lang.split(['-', '_']).next().unwrap_or_default();
+    let spanish = ["es", "spa", "esp", "sp", "spanish"]
+        .iter()
+        .any(|code| primary.eq_ignore_ascii_case(code));
+    if label == "Español" && !spanish {
+        anyhow::bail!("pass --label with the name of '{lang}' as the game's menu must show it");
+    }
     let db = project.as_deref().map(open_existing_project).transpose()?;
     let report = locust_formats::rpgmaker_lang::register_language_with_db(
         &game_path,

@@ -36,8 +36,6 @@ pub(crate) fn cmd_glossary(action: GlossaryCommands) -> anyhow::Result<()> {
             case_sensitive,
             context,
         } => {
-            let db = Arc::new(open_existing_project(&project)?);
-            let glossary = Glossary::new(db);
             let entry = GlossaryEntry {
                 term,
                 translation,
@@ -45,6 +43,9 @@ pub(crate) fn cmd_glossary(action: GlossaryCommands) -> anyhow::Result<()> {
                 context,
                 case_sensitive,
             };
+            require_usable(&entry)?;
+            let db = Arc::new(open_existing_project(&project)?);
+            let glossary = Glossary::new(db);
             glossary.add_entry(&entry)?;
             println!(
                 "Added: {} → {} ({})",
@@ -99,6 +100,24 @@ pub(crate) fn cmd_glossary(action: GlossaryCommands) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Empty fields never match, and neither does a pair that is not `<source>-<target>`.
+fn require_usable(entry: &GlossaryEntry) -> anyhow::Result<()> {
+    for (field, value) in [
+        ("term", &entry.term),
+        ("translation", &entry.translation),
+        ("lang_pair", &entry.lang_pair),
+    ] {
+        anyhow::ensure!(!value.trim().is_empty(), "empty {field}");
+    }
+    let pair = entry.lang_pair.split_once('-');
+    anyhow::ensure!(
+        pair.is_some_and(|(source, target)| !source.is_empty() && !target.is_empty()),
+        "language pair '{}' must name the source and the target language, for example en-es",
+        entry.lang_pair
+    );
+    Ok(())
+}
+
 fn read_glossary_import(input: &Path) -> anyhow::Result<Vec<GlossaryEntry>> {
     const MAX_GLOSSARY_BYTES: u64 = 32 * 1024 * 1024;
     let mut bytes = Vec::new();
@@ -130,17 +149,8 @@ fn read_glossary_import(input: &Path) -> anyhow::Result<Vec<GlossaryEntry>> {
     }
     let entries: Vec<GlossaryEntry> = serde_json::from_value(value)?;
     for (index, entry) in entries.iter().enumerate() {
-        for (field, value) in [
-            ("term", entry.term.as_str()),
-            ("translation", entry.translation.as_str()),
-            ("lang_pair", entry.lang_pair.as_str()),
-        ] {
-            anyhow::ensure!(
-                !value.trim().is_empty(),
-                "glossary entry {} has an empty {field}",
-                index + 1
-            );
-        }
+        require_usable(entry)
+            .map_err(|error| anyhow::anyhow!("glossary entry {}: {error}", index + 1))?;
     }
     Ok(entries)
 }
