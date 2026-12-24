@@ -113,6 +113,7 @@ beforeEach(() => {
 after(() => { hooks.deregister(); client.clear(); Reflect.deleteProperty(globalThis, "__glossaryEditTest"); setLocale("en"); });
 
 test("creating US → EE.UU. sends case sensitivity and the optional note", async () => {
+  client.setQueryData(["glossary", project.database_path, "en-es"], []);
   change(find(node => node.props?.placeholder === t("settings.glossary.sourceTerm")), " US ");
   change(find(node => node.props?.placeholder === t("settings.glossary.preferredTranslation")), " EE.UU. ");
   change(control("settings.glossary.caseSensitive"), true);
@@ -125,11 +126,37 @@ test("creating US → EE.UU. sends case sensitivity and the optional note", asyn
 });
 
 test("creating an entry with an empty note sends null and defaults to case insensitive", async () => {
+  client.setQueryData(["glossary", project.database_path, "en-es"], []);
   change(find(node => node.props?.placeholder === t("settings.glossary.sourceTerm")), "US");
   change(find(node => node.props?.placeholder === t("settings.glossary.preferredTranslation")), "EE.UU.");
   change(control("settings.glossary.note"), "   ");
   await action("settings.glossary.addEntry").props.onClick();
   assert.deepEqual(h.calls, [{ ...original, context: null, case_sensitive: false }]);
+});
+
+test("adding a term that is already there keeps its entry and shows it", async () => {
+  change(find(node => node.props?.placeholder === t("settings.glossary.sourceTerm")), "US");
+  change(find(node => node.props?.placeholder === t("settings.glossary.preferredTranslation")), "Estados Unidos");
+  await action("settings.glossary.addEntry").props.onClick();
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.toasts, [["error", t("settings.glossary.toast.termExists", { term: "US" })]]);
+  assert.equal(find(node => node.props?.placeholder === t("settings.glossary.preferredTranslation")).props.value, "Estados Unidos");
+  row();
+});
+
+test("the page opens on the languages of the last translation", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: () => JSON.stringify({ source: "ja", target: "fr" }), setItem() {},
+  } });
+  try {
+    assert.equal(find(node => node.props?.placeholder === "ja-en").props.value, "ja-fr");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+  h.slots = [];
+  assert.equal(find(node => node.props?.placeholder === "ja-en").props.value, "en-es");
 });
 
 test("the table shows case sensitivity and a truncated note with its full title", () => {
@@ -315,6 +342,7 @@ test("switching language pairs discards a row draft instead of moving it to the 
 
 
 function fillAdd() {
+  client.setQueryData(["glossary", project.database_path, "en-es"], []);
   change(find(node => node.props?.placeholder === t("settings.glossary.sourceTerm")), "US");
   change(find(node => node.props?.placeholder === t("settings.glossary.preferredTranslation")), "EE.UU.");
 }
@@ -352,7 +380,7 @@ for (const operation of ["add", "edit", "delete"]) {
     const key = operation === "edit" ? "saveFailed" : operation === "add" ? "addFailed" : "deleteFailed";
     assert.deepEqual(h.toasts, [["error", t(`settings.glossary.toast.${key}` as TranslateKey, { error: h.failure })]]);
     assert.deepEqual(h.invalidations, []);
-    assert.deepEqual(client.getQueryData(["glossary", project.database_path, "en-es"]), [original]);
+    assert.deepEqual(client.getQueryData(["glossary", project.database_path, "en-es"]), operation === "add" ? [] : [original]);
   });
 }
 
@@ -372,6 +400,7 @@ test("an in-flight save keeps A's identity and never invalidates B as active", a
 
 test("an unsaved project uses the existing in-memory database identity", async () => {
   h.project = { ...project, database_path: undefined };
+  client.setQueryData(["glossary", project.path, "en-es"], []);
   fillAdd(); await action("settings.glossary.addEntry").props.onClick();
   assert.deepEqual(h.identities, [":memory:"]);
 });

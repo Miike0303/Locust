@@ -775,6 +775,7 @@ export const es: Record<keyof typeof en, string> = {
   "settings.glossary.confirm.title": "Eliminar término del glosario",
   "settings.glossary.confirm.message": "¿Eliminar el término del glosario «{term}»?",
   "settings.glossary.toast.termRequired": "El término y la traducción son obligatorios.",
+  "settings.glossary.toast.termExists": "{term} ya está en el glosario. Edite su entrada en la lista.",
   "settings.glossary.toast.pairRequired": "El par de idiomas es obligatorio (p. ej. ja-en).",
   "settings.glossary.toast.addFailed": "No se pudo añadir la entrada: {error}",
   "settings.glossary.toast.deleteFailed": "No se pudo eliminar: {error}",

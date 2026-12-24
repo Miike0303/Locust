@@ -41,7 +41,8 @@ function validItem(v: unknown): v is QueueItem {
   if (!record(v) || !record(v.progress)) return false;
   const p = v.progress;
   return typeof v.id === "string" && typeof v.projectName === "string" && typeof v.projectPath === "string" &&
-    nullableString(v.formatId) && typeof v.status === "string" && statuses.has(v.status) &&
+    nullableString(v.formatId) && (v.databasePath === undefined || typeof v.databasePath === "string") &&
+    typeof v.status === "string" && statuses.has(v.status) &&
     nullableString(v.error) && issueCount(v.validationIssues) && nullableString(v.validationError) &&
     nonnegative(p.completed) && nonnegative(p.total) && nonnegative(p.costSoFar) &&
     (p.costIsComplete === undefined || typeof p.costIsComplete === "boolean") &&
@@ -67,9 +68,9 @@ function validHistory(v: unknown): v is QueueHistoryEntry {
     typeof v.costIsComplete === "boolean" && issueCount(v.validationIssues);
 }
 function copyItem(item: QueueItem): QueueItem {
-  const { id, projectName, projectPath, formatId, status, error, validationIssues, validationError } = item;
+  const { id, projectName, projectPath, formatId, databasePath, status, error, validationIssues, validationError } = item;
   const { completed, total, costSoFar, costIsComplete, startedAt } = item.progress;
-  return { id, projectName, projectPath, formatId, status, error, validationIssues, validationError,
+  return { id, projectName, projectPath, formatId, ...(databasePath === undefined ? {} : { databasePath }), status, error, validationIssues, validationError,
     progress: { completed, total, costSoFar, ...(costIsComplete === undefined ? {} : { costIsComplete }), startedAt } };
 }
 

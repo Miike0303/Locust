@@ -8,6 +8,7 @@ import { addGlossaryEntry, deleteGlossaryEntry, getConfig, getGlossary } from ".
 import { ApiError } from "../../lib/apiError";
 import { useT } from "../../lib/i18n";
 import { settingsQueryState } from "../../lib/settingsQueryState";
+import { readLastUsedTranslationPrefs, resolveTranslationDefaults } from "../../lib/translationDefaults";
 import { useProjectStore } from "../../stores/projectStore";
 import { addToast } from "../../stores/toastStore";
 
@@ -18,9 +19,9 @@ export default function GlossarySection() {
   const expectedDatabase = project?.database_path ?? ":memory:";
   const { data: config } = useQuery({ queryKey: ["config"], queryFn: getConfig });
   const qc = useQueryClient();
-  const configPair = config
-    ? `${config.default_source_lang}-${config.default_target_lang}`
-    : "ja-en";
+  // The languages the next translation will use, so its terms are the ones shown.
+  const languages = resolveTranslationDefaults(config, readLastUsedTranslationPrefs());
+  const configPair = config ? `${languages.sourceLang}-${languages.targetLang}` : "ja-en";
   const [langPairOverride, setLangPairOverride] = useState<string | null>(null);
   const activePair = (langPairOverride ?? configPair).trim() || "ja-en";
 
@@ -116,15 +117,23 @@ export default function GlossarySection() {
       addToast("error", t("settings.glossary.toast.pairRequired"));
       return;
     }
+    const entry: GlossaryEntry = {
+      term: termText,
+      translation: tr,
+      lang_pair: activePair.trim(),
+      context: note.trim() || null,
+      case_sensitive: caseSensitive,
+    };
+    // Saving would replace the translation and the note of the entry that is there,
+    // so nothing is added before the list is known.
+    if (!entries) return;
+    if (entries.some((e) => e.term === entry.term && e.lang_pair === entry.lang_pair)) {
+      setFilter(entry.term);
+      addToast("error", t("settings.glossary.toast.termExists", { term: entry.term }));
+      return;
+    }
     setSaving(true);
     try {
-      const entry: GlossaryEntry = {
-        term: termText,
-        translation: tr,
-        lang_pair: activePair.trim(),
-        context: note.trim() || null,
-        case_sensitive: caseSensitive,
-      };
       await addGlossaryEntry(entry, expectedDatabase);
       if (isCurrentProject(projectScope)) {
         setTerm("");
@@ -274,7 +283,7 @@ export default function GlossarySection() {
         <button
           onClick={handleAdd}
           aria-label={t("settings.glossary.addEntry")}
-          disabled={saving || editSaving || projectScope === null}
+          disabled={saving || editSaving || projectScope === null || (!!activePair && !entries)}
           className="flex items-center gap-1.5 px-3 py-2 bg-accent hover:bg-accent-hover disabled:opacity-50 text-white rounded-md text-body font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
         >
           <Plus size={14} /> {saving ? t("settings.glossary.adding") : t("settings.glossary.addEntry")}

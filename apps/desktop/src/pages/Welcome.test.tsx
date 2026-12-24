@@ -10,6 +10,7 @@ import { draftProjectKey } from "../lib/projectScope.ts";
 import { APP_VERSION } from "../lib/appVersion.ts";
 import { readFileSync } from "node:fs";
 import { useProjectStore } from "../stores/projectStore.ts";
+import { useQueueStore } from "../stores/queueStore.ts";
 import { setLocale, t, type TranslateKey } from "../lib/i18n/index.ts";
 import type { AppConfig, PluginInfo, ProviderInfo } from "../lib/api.ts";
 
@@ -306,4 +307,17 @@ test("recent row activation reuses saved-folder and database open flows", async 
   await rows[1].onClick();
   assert.equal(actions.databases.length, 1);
   assert.deepEqual(actions.databases[0].slice(0, 3), ["/projects/Saved.locust.db", "/games/Saved", "unknown-format"]);
+});
+
+test("a recent row is queued with its own saved project", () => {
+  renderWelcome("recent");
+  useQueueStore.setState({ items: [] });
+  const rows = actions.buttons.filter(p => p["aria-label"] === t("welcome.addToQueue"));
+  assert.equal(rows.length, 2);
+  for (const row of rows) row.onClick();
+  assert.deepEqual(useQueueStore.getState().items.map(i => [i.projectPath, i.databasePath, i.formatId]), [
+    ["/games/Demo", undefined, null],
+    ["/games/Saved", "/projects/Saved.locust.db", "unknown-format"],
+  ]);
+  useQueueStore.setState({ items: [], isPanelOpen: false });
 });
