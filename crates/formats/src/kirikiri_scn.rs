@@ -46,7 +46,7 @@ use locust_core::error::{LocustError, Result};
 use locust_core::extraction::{FormatPlugin, FormatStability, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
 
-use crate::util::{adler32, parse_err};
+use crate::util::{adler32, parse_err, DecodeBudget};
 
 const FORMAT_ID: &str = "kirikiri-scn";
 const MAGIC: &[u8] = b"PSB\0";
@@ -248,6 +248,28 @@ impl Walker<'_> {
     }
 }
 
+/// The strings of a pool. Only a sequential table is supported, where they never
+/// need more than the pool: a table that repeats offsets could ask for any amount.
+fn pool_strings(
+    pool: &[u8],
+    offsets: Vec<usize>,
+) -> std::result::Result<Vec<String>, &'static str> {
+    let mut strings = Vec::with_capacity(offsets.len());
+    let mut used = 0;
+    for start in offsets {
+        let rest = pool.get(start..).ok_or("string outside the pool")?;
+        let end = rest.iter().position(|byte| *byte == 0);
+        let end = end.ok_or("unterminated string")?;
+        used += end + 1;
+        if used > pool.len() {
+            return Err("string tables are not in the sequential layout");
+        }
+        let text = std::str::from_utf8(&rest[..end]).map_err(|_| "string is not UTF-8")?;
+        strings.push(text.to_owned());
+    }
+    Ok(strings)
+}
+
 impl Scene {
     fn parse(bytes: Vec<u8>, label: &str) -> Result<Self> {
         let bad = |message: &str| parse_err(label, format!("PSB scene: {message}"));
@@ -287,6 +309,7 @@ impl Scene {
             packed_array(&bytes, after).ok_or_else(|| bad("key name table"))?;
         let (name_index, _) = packed_array(&bytes, after).ok_or_else(|| bad("key name table"))?;
         let mut names = Vec::with_capacity(name_index.len());
+        let mut name_bytes = 0;
         for leaf in name_index {
             let mut reversed = Vec::new();
             let mut node = *name_tree.get(leaf).ok_or_else(|| bad("key name tree"))?;
@@ -304,6 +327,10 @@ impl Scene {
                 }
                 node = parent;
             }
+            name_bytes += reversed.len();
+            if name_bytes > 16 * 1024 * 1024 {
+                return Err(bad("key names are larger than 16 MiB in total"));
+            }
             reversed.reverse();
             names.push(String::from_utf8(reversed).map_err(|_| bad("key name is not UTF-8"))?);
         }
@@ -313,22 +340,7 @@ impl Scene {
         if offsets_end != data_at {
             return Err(bad("string data does not follow its offset table"));
         }
-        let pool = &bytes[data_at..tail_at];
-        let mut strings = Vec::with_capacity(string_offsets.len());
-        for start in string_offsets {
-            let rest = pool
-                .get(start..)
-                .ok_or_else(|| bad("string outside the pool"))?;
-            let end = rest
-                .iter()
-                .position(|byte| *byte == 0)
-                .ok_or_else(|| bad("unterminated string"))?;
-            strings.push(
-                std::str::from_utf8(&rest[..end])
-                    .map_err(|_| bad("string is not UTF-8"))?
-                    .to_owned(),
-            );
-        }
+        let strings = pool_strings(&bytes[data_at..tail_at], string_offsets).map_err(bad)?;
 
         let mut walker = Walker {
             bytes: &bytes,
@@ -535,6 +547,8 @@ impl FormatPlugin for KirikiriScnPlugin {
     fn extract(&self, path: &Path) -> Result<Vec<StringEntry>> {
         let root = Self::root(path);
         let mut entries = Vec::new();
+        // Every row has its own copy of the speaker's name.
+        let mut speakers = DecodeBudget::new(64 * 1024 * 1024);
         for file in Self::scene_files(path) {
             let scene = Self::read_scene(&file)?;
             let relative = Self::relative(root, &file);
@@ -558,6 +572,7 @@ impl FormatPlugin for KirikiriScnPlugin {
                 entry.tags = vec!["dialogue".to_string()];
                 if let Some(speaker) = text.speaker.map(|index| &scene.strings[index]) {
                     if !speaker.trim().is_empty() {
+                        speakers.consume(speaker.len() as u64)?;
                         entry
                             .metadata
                             .insert("speaker".into(), serde_json::json!(speaker));
@@ -1042,6 +1057,37 @@ mod tests {
         let after = Scene::parse(std::fs::read(scene_path(&dir)).unwrap(), "after").unwrap();
         assert!(after.strings.iter().any(|text| text == "character"));
         assert!(after.strings.iter().any(|text| text == "Despierta."));
+    }
+
+    /// Every offset may point at the same string, so the table decides how much is copied.
+    #[test]
+    fn offsets_that_overlap_cannot_multiply_the_strings() {
+        let strings = pool_strings(b"\0one\0two\0", vec![0, 1, 5]).unwrap();
+        assert_eq!(strings, ["", "one", "two"]);
+        assert!(pool_strings(b"one\0", vec![0, 0]).is_err());
+        assert!(pool_strings(b"one", vec![0]).is_err());
+        assert!(pool_strings(b"one\0", vec![9]).is_err());
+    }
+
+    /// Every row stores the name of its speaker, which the file has only once.
+    #[test]
+    fn a_long_speaker_name_cannot_multiply_the_rows() {
+        use Value::{Int, List, Null, Object, Str};
+        let speaker: &'static str = Box::leak("a".repeat(1 << 20).into_boxed_str());
+        let texts = (0..65).map(|line| {
+            let line: &'static str = Box::leak(format!("Line {line}.").into_boxed_str());
+            let words = List(vec![List(vec![Null, Str(line), Int(8)])]);
+            List(vec![Str(speaker), words, Null])
+        });
+        let scene = Object(vec![("texts", List(texts.collect()))]);
+        let dir = game_dir();
+        std::fs::write(
+            scene_path(&dir),
+            psb(&Object(vec![("scenes", List(vec![scene]))])),
+        )
+        .unwrap();
+        let error = KirikiriScnPlugin::new().extract(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("exceeds budget"), "{error}");
     }
 
     #[test]

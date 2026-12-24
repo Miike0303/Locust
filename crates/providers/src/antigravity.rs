@@ -89,11 +89,16 @@ pub fn find_executable(config: Option<&ProviderConfig>) -> Option<PathBuf> {
     if let Some(path) = configured_path(config) {
         return absolute_path(path).filter(|p| p.is_file());
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .filter_map(|dir| absolute_path(dir.join(executable_name())))
-            .find(|path| path.is_file())
-    })
+    std::env::var_os("PATH").and_then(|paths| find_in(&paths))
+}
+
+/// Skips empty and relative entries: they mean the current folder, which can be a
+/// downloaded game with a program of that name.
+fn find_in(paths: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(paths)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(executable_name()))
+        .find(|path| path.is_file())
 }
 
 fn setting(config: Option<&ProviderConfig>, key: &str, default: usize) -> usize {
@@ -947,6 +952,24 @@ mod tests {
         assert_eq!(provider.name(), "Gemini (Antigravity CLI subscription)");
         assert!(!provider.is_free());
         assert!(!provider.requires_api_key());
+    }
+
+    /// An empty or relative PATH entry means the folder where Locust was started, which
+    /// can be a downloaded game.
+    #[test]
+    fn the_cli_is_only_found_through_absolute_path_entries() {
+        let here = std::env::current_dir().unwrap();
+        let directory = tempfile::tempdir_in(&here).unwrap();
+        let executable = directory.path().join(executable_name());
+        std::fs::write(&executable, b"planted").unwrap();
+        let relative = PathBuf::from(directory.path().file_name().unwrap());
+        assert!(relative.join(executable_name()).is_file());
+        let search = |entries: &[PathBuf]| find_in(&std::env::join_paths(entries).unwrap());
+        assert_eq!(search(&[PathBuf::new(), relative.clone()]), None);
+        assert_eq!(
+            search(&[relative, here.join(directory.path())]),
+            Some(executable)
+        );
     }
 
     #[test]
