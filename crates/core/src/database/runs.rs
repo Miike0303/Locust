@@ -214,6 +214,29 @@ mod tests {
         }
     }
 
+    /// Home, the editor and the command line read the cost from the statistics.
+    #[tokio::test]
+    async fn project_stats_add_up_the_cost_of_every_run() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.get_stats().unwrap().total_cost_usd, 0.0);
+        for cost_usd in [0.25, 0.0, 1.5] {
+            db.record_translation_run(&TranslationRun {
+                started_at: "2026-01-01T00:00:00Z".into(),
+                provider: "openai".into(),
+                cost_usd,
+                ..TranslationRun::default()
+            })
+            .await
+            .unwrap();
+        }
+        // A project without strings still knows what it cost.
+        assert_eq!(db.get_stats().unwrap().total_cost_usd, 1.75);
+        let rows = [crate::models::StringEntry::new("a", "A", "a.txt".into())];
+        db.save_entries(&rows).unwrap();
+        let stats = db.get_stats().unwrap();
+        assert_eq!((stats.total, stats.total_cost_usd), (1, 1.75));
+    }
+
     #[test]
     fn test_resolve_export_source_lang_does_not_materialize_ledger() {
         let db = Database::open_in_memory().unwrap();

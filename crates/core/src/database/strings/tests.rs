@@ -3855,3 +3855,46 @@ async fn strings_guarded_status_distinguishes_missing_and_keeps_legacy_updates()
         StringStatus::Pending
     );
 }
+
+/// The command line and the app can work on one project. Work that reads before
+/// it writes waits for the other one, like every single write does.
+#[tokio::test]
+async fn changes_that_read_first_wait_for_another_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.locust.db");
+    let db = Database::open(&path).unwrap();
+    db.save_entries(&[make_entry("a", "Hello")]).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    let write = || {
+        other
+            .execute_batch("BEGIN IMMEDIATE; UPDATE strings SET context = 'other'")
+            .unwrap();
+    };
+    let commit_later = || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.execute_batch("COMMIT").unwrap();
+    };
+
+    write();
+    std::thread::scope(|scope| {
+        let merge = scope.spawn(|| db.merge_entries(&[make_entry("a", "Hello there")]));
+        commit_later();
+        merge.join().unwrap().unwrap();
+    });
+    assert_eq!(db.get_entry("a").unwrap().unwrap().source, "Hello there");
+
+    write();
+    let term = crate::database::GlossaryEntry {
+        term: "Hero".into(),
+        translation: "Héroe".into(),
+        lang_pair: "en-es".into(),
+        context: None,
+        case_sensitive: false,
+    };
+    std::thread::scope(|scope| {
+        let merge = scope.spawn(|| db.merge_glossary_entries(std::slice::from_ref(&term), false));
+        commit_later();
+        merge.join().unwrap().unwrap();
+    });
+    assert_eq!(db.get_glossary("en-es").unwrap().len(), 1);
+}

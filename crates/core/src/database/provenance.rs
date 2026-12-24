@@ -8,7 +8,7 @@ use crate::error::{LocustError, Result};
 
 use super::{
     fold_path_case, lock_connection, path_identity_key, paths_identical, rel_under_root,
-    sha256_file, Database, InjectionRecording, RecordedBackup, RecordedFile,
+    sha256_file, write_transaction, Database, InjectionRecording, RecordedBackup, RecordedFile,
 };
 
 impl RecordedBackup {
@@ -118,7 +118,7 @@ impl Database {
     pub fn release_backup_reference(&self, backup: &RecordedBackup) -> Result<()> {
         let conn = lock_connection(&self.conn);
         self.with_backup_reference_update(&conn, &[], || {
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_transaction(&conn)?;
             let mut changes = Vec::new();
             {
                 let mut stmt = tx.prepare("SELECT id, pristine_backup, registration_backup FROM injected_files")?;
@@ -163,8 +163,8 @@ impl Database {
 
     /// Rename the game folder `from` to `to` in every recording and row.
     pub(crate) fn relocate_game(&self, from: &Path, to: &Path) -> Result<()> {
-        let mut conn = lock_connection(&self.conn);
-        let tx = conn.transaction()?;
+        let conn = lock_connection(&self.conn);
+        let tx = write_transaction(&conn)?;
         let distinct = |sql: &str| -> Result<Vec<String>> {
             let mut stmt = tx.prepare(sql)?;
             let values = stmt.query_map([], |row| row.get(0))?;
@@ -356,7 +356,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let conn = lock_connection(&self.conn);
         self.with_backup_reference_update(&conn, &incoming, || {
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_transaction(&conn)?;
             let mut registration_backups = HashMap::new();
             if let Some((expected, backup)) = extension {
                 if Self::get_injection_from(&tx, lang)?.as_ref() != Some(expected) {
