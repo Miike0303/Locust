@@ -403,6 +403,27 @@ impl FormatPlugin for WolfRpgPlugin {
         Ok(all)
     }
 
+    fn inject_revision(
+        &self,
+        path: &Path,
+        entries: &mut [StringEntry],
+        originals: &HashMap<PathBuf, locust_core::backup::RevisionOriginal>,
+    ) -> Result<InjectionReport> {
+        // An id holds a position and a count, so a row that was read from a translated
+        // file can have an id of no row of the original. That file stays the base.
+        let mut bases = HashMap::new();
+        for (file, original) in originals {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let rows = Self::extract_strings_heuristic(&original.read_bytes()?, &name, file);
+            let ids: std::collections::HashSet<_> = rows.into_iter().map(|row| row.id).collect();
+            let mut of_file = entries.iter().filter(|entry| entry.file_path == *file);
+            if of_file.all(|entry| ids.contains(&entry.id)) {
+                bases.insert(file.clone(), original.clone());
+            }
+        }
+        crate::revision::inject_into_originals(self, path, entries, &bases)
+    }
+
     fn inject(&self, path: &Path, entries: &[StringEntry]) -> Result<InjectionReport> {
         // Same resilience/perf posture as Unity/Unreal: identity skip, oversize
         // skip (not hard fail), source-slot validation, capped pad/length noise.
@@ -445,6 +466,21 @@ impl FormatPlugin for WolfRpgPlugin {
                 data_dir.join(&fname)
             };
             if !actual_path.exists() {
+                let mut translated = 0;
+                for entry in file_entries {
+                    if entry.translation.is_some() {
+                        translated += 1;
+                        report.skip("target_missing", 1);
+                    } else {
+                        report.skip("untranslated", 1);
+                    }
+                }
+                if translated > 0 {
+                    report.warnings.push(format!(
+                        "{translated} translation(s) not written: the game has no {}",
+                        actual_path.display()
+                    ));
+                }
                 continue;
             }
 
@@ -637,6 +673,66 @@ mod tests {
             assert_eq!(entries[0].id, "BasicData.wolf#offset_16#0");
             assert!(entries[1].id.ends_with("#1"));
         }
+    }
+
+    #[test]
+    fn edited_translations_are_written_in_a_second_injection() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("Data");
+        fs::create_dir(&data).unwrap();
+        let game = build_null_separated_sjis_fixture(&["The old road", "Magic sword", "魔法使い"]);
+        fs::write(data.join("BasicData.wolf"), game).unwrap();
+        crate::revision::tests::assert_edits_are_written(
+            WolfRpgPlugin::new,
+            dir.path(),
+            &[["El camino", "La senda"], ["Espada", ""], ["", "勇者"]],
+        );
+    }
+
+    /// `ｺﾝﾆﾁﾊ` has no number in its id, but its translation has one, which shifts the
+    /// numbers of the rows after it.
+    #[test]
+    fn rows_read_from_a_translated_game_keep_it_as_their_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let (original, file) = (dir.path().join("original"), dir.path().join("Basic.wolf"));
+        let texts = |a, b| build_null_separated_sjis_fixture(&[a, b]);
+        fs::write(&original, texts("ｺﾝﾆﾁﾊ", "The old road")).unwrap();
+        let captured = locust_core::backup::RevisionOriginal::capture(&original).unwrap();
+        let originals = HashMap::from([(file.clone(), captured)]);
+        fs::write(&file, texts("Hola\0", "El camino")).unwrap();
+        let plugin = WolfRpgPlugin::new();
+        let mut rows = plugin.extract(&file).unwrap();
+        assert_eq!(rows.len(), 2);
+        for [first, second] in [["Hey", "La senda"], ["Eh", "La ruta"]] {
+            rows[0].translation = Some(first.into());
+            rows[1].translation = Some(second.into());
+            plugin
+                .inject_revision(&file, &mut rows, &originals)
+                .unwrap();
+            let now = plugin.extract(&file).unwrap();
+            assert!(now.iter().any(|row| row.source == "La senda"), "{now:?}");
+        }
+    }
+
+    #[test]
+    fn texts_of_a_missing_data_file_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Data/BasicData.wolf");
+        fs::create_dir(dir.path().join("Data")).unwrap();
+        fs::write(
+            &file,
+            build_null_separated_sjis_fixture(&["The old road", "Magic sword"]),
+        )
+        .unwrap();
+        let plugin = WolfRpgPlugin::new();
+        let mut rows = plugin.extract(dir.path()).unwrap();
+        rows[0].translation = Some("El camino".into());
+        fs::remove_file(&file).unwrap();
+        let report = plugin.inject(dir.path(), &rows).unwrap();
+        assert_eq!(report.strings_written, 0);
+        assert_eq!(report.skip_reasons["target_missing"], 1);
+        assert_eq!(report.skip_reasons["untranslated"], 1);
+        assert!(report.warnings[0].contains("BasicData.wolf"));
     }
 
     #[test]
