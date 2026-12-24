@@ -130,8 +130,8 @@ for (const desktop of [true, false]) {
 }
 
 for (const [locale, restoredText, keptText, moreText] of [
-  ["en", "Backup before injection restored. Restored files: 3.", "Some paths were kept in the game. See the reasons below.", "and 2 more"],
-  ["es", "Copia de seguridad before injection restaurada. Archivos restaurados: 3.", "Se conservaron algunas rutas en el juego. Consulte los motivos a continuación.", "y 2 más"],
+  ["en", "Backup before injection restored. Restored files: 2.", "Some paths were kept in the game. See the reasons below.", "and 2 more"],
+  ["es", "Copia de seguridad before injection restaurada. Archivos restaurados: 2.", "Se conservaron algunas rutas en el juego. Consulte los motivos a continuación.", "y 2 más"],
 ] as const) {
   test(`${locale} restoring a backup with an edited .rpy shows a visible warning with its reason and count`, async () => {
     reset(locale);

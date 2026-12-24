@@ -1358,6 +1358,7 @@ impl BackupManager {
             kept: Vec::new(),
         };
         let mut read_only = BTreeSet::new();
+        let mut identical_files = BTreeMap::new();
         for (rel, entry) in &inventory {
             let InventoryEntry::File { size, sha256 } = entry else {
                 continue;
@@ -1386,6 +1387,7 @@ impl BackupManager {
                         read_only.insert(rel);
                     }
                     if identical {
+                        identical_files.insert(rel, meta);
                         preview.identical.push(path);
                     } else {
                         preview.replaced.push(path);
@@ -1415,6 +1417,23 @@ impl BackupManager {
             }
             let dest = destination(rel);
             checked_absolute(&dest)?;
+            // Writing the identical files again would take the time and the space of a
+            // whole game to undo the change of one script. A program that ignores the
+            // lock may have changed one since it was compared.
+            let untouched = identical_files.get(rel).is_some_and(|seen| {
+                fs::symlink_metadata(&dest).is_ok_and(|now| {
+                    now.is_file()
+                        && now.len() == seen.len()
+                        && now.modified().ok() == seen.modified().ok()
+                })
+            });
+            if untouched {
+                let permissions = fs::metadata(payload.join(rel))?.permissions();
+                if fs::metadata(&dest)?.permissions() != permissions {
+                    fs::set_permissions(&dest, permissions)?;
+                }
+                continue;
+            }
             match entry {
                 InventoryEntry::Directory => fs::create_dir_all(&dest)?,
                 InventoryEntry::File { size, sha256 } => {
@@ -3883,6 +3902,50 @@ mod tests {
             "b"
         );
         assert!(!game_b.join("data.json").exists());
+    }
+
+    #[test]
+    fn restore_writes_only_the_files_that_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        for name in ["voice.pak", "story.txt"] {
+            fs::write(game.join(name), "original").unwrap();
+        }
+        let manager = BackupManager::new(temp.path().join("backups"));
+        let backup = manager.create_backup(&game).unwrap();
+        fs::write(game.join("story.txt"), "translated").unwrap();
+        // A file that is written again gets a new date.
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for name in ["voice.pak", "story.txt"] {
+            let file = OpenOptions::new().write(true).open(game.join(name));
+            file.unwrap().set_modified(long_ago).unwrap();
+        }
+        manager.restore(&backup.id).unwrap();
+        let modified = |name: &str| fs::metadata(game.join(name)).unwrap().modified().unwrap();
+        assert_eq!(modified("voice.pak"), long_ago);
+        assert_ne!(modified("story.txt"), long_ago);
+        for name in ["voice.pak", "story.txt"] {
+            assert_eq!(fs::read(game.join(name)).unwrap(), b"original");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_returns_the_permissions_of_an_identical_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let runner = game.join("runner");
+        fs::write(&runner, "original").unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = BackupManager::new(temp.path().join("backups"));
+        let backup = manager.create_backup(&game).unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o644)).unwrap();
+        manager.restore(&backup.id).unwrap();
+        let mode = fs::metadata(&runner).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 
     #[test]

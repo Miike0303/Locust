@@ -217,7 +217,7 @@ for (const failure of ["", "disk full"]) {
 test("files that a restore keeps are also reported outside this page", async () => {
   await open();
   await dialog().props.onConfirm();
-  assert.deepEqual(h.toasts, [["warning", t("settings.data.toast.restoredKept", { id: backup.id, count: 3, kept: 1 })]]);
+  assert.deepEqual(h.toasts, [["warning", t("settings.data.toast.restoredKept", { id: backup.id, count: 2, kept: 1 })]]);
   assert.ok(markup().includes("save.dat"), "the page still lists them with the reasons");
 });
 
