@@ -1123,8 +1123,9 @@ impl MultiLangInjector {
 
         // inject accepts exactly one language, which consumes the loaded rows.
         for (idx, ((lang, dest), entries)) in destinations.into_iter().zip([entries]).enumerate() {
-            let dest_lock = match copy_dir_for_inject_under_lock(&selected, &dest, &source_lock) {
-                Ok(lock) => lock,
+            let copied = copy_dir_for_inject_under_lock(&selected, &dest, &source_lock);
+            let (dest_lock, copy) = match copied {
+                Ok(copied) => copied,
                 Err(e) => {
                     languages_failed.push((lang.clone(), e.to_string()));
                     continue;
@@ -1153,6 +1154,7 @@ impl MultiLangInjector {
             });
             match injected {
                 Ok(mut report) => {
+                    copy.keep();
                     discard_previous_archives(&mut report, staging);
                     report.classify_remaining_skips();
                     #[cfg(test)]
@@ -1176,6 +1178,9 @@ impl MultiLangInjector {
                     languages_processed.push(lang.clone());
                 }
                 Err(e) => {
+                    // Its open handles would keep the folders in use on Windows.
+                    drop(staging);
+                    drop(copy);
                     languages_failed.push((lang.clone(), e.to_string()));
                 }
             }
@@ -1723,15 +1728,36 @@ fn copy_dir_for_inject(src: &Path, dst: &Path) -> Result<()> {
         &source
     };
     let lock = crate::patch::GameLock::acquire(root)?;
-    let _dest_lock = copy_dir_for_inject_under_lock(&source, dst, &lock)?;
+    let (_dest_lock, copy) = copy_dir_for_inject_under_lock(&source, dst, &lock)?;
+    copy.keep();
     Ok(())
+}
+
+/// The folder of a translated copy, made by this run. It is removed when the
+/// copy or the injection fails: half a game is of no use, and the next try would
+/// refuse the folder because it exists.
+struct FreshCopy(Option<PathBuf>);
+
+impl FreshCopy {
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for FreshCopy {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else { return };
+        if let Err(error) = std::fs::remove_dir_all(&path) {
+            tracing::warn!(%error, path = %path.display(), "Cannot remove a failed translated copy");
+        }
+    }
 }
 
 fn copy_dir_for_inject_under_lock(
     src: &Path,
     dst: &Path,
     lock: &crate::patch::GameLock,
-) -> Result<crate::patch::GameLock> {
+) -> Result<(crate::patch::GameLock, FreshCopy)> {
     let source = src.canonicalize()?;
     let root = if source.is_file() {
         source.parent().unwrap()
@@ -1773,6 +1799,9 @@ fn copy_dir_for_inject_under_lock(
             "destination lock does not match the reserved copy".into(),
         ));
     }
+    // Anything that is already here belongs to another program.
+    let is_empty = std::fs::read_dir(&target)?.next().is_none();
+    let copy = FreshCopy(is_empty.then(|| target.clone()));
     #[cfg(test)]
     REPLACE_AFTER_DEST_LOCK.with(|hook| {
         if let Some(callback) = hook.get() {
@@ -1828,7 +1857,7 @@ fn copy_dir_for_inject_under_lock(
             Ok(())
         },
     )?;
-    Ok(dest_lock)
+    Ok((dest_lock, copy))
 }
 
 #[cfg(test)]
@@ -3878,7 +3907,7 @@ mod tests {
                 "fail-replace",
                 OutputMode::Replace,
                 vec!["es".into()],
-                Some(output),
+                Some(output.clone()),
                 tx,
             )
             .await
@@ -3886,6 +3915,8 @@ mod tests {
         assert_eq!(report.languages_failed.len(), 1);
         assert!(report.languages_processed.is_empty());
         assert!(report.recording_outcomes.is_empty());
+        // The next try needs the folder, and nobody can use half a game.
+        assert_eq!(std::fs::read_dir(&output).unwrap().count(), 0);
         assert!(injector.db.get_injection(Some("es")).unwrap().is_none());
     }
 
