@@ -13,6 +13,7 @@ mod renpy_pickle;
 mod revision;
 pub mod rpgmaker_lang;
 pub mod rpgmaker_mv;
+mod rpgmaker_plugins;
 pub mod rpgmaker_vxa;
 pub mod sugarcube;
 pub mod unity;
