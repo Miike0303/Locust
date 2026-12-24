@@ -857,6 +857,14 @@ impl Default for FormatRegistry {
     }
 }
 
+/// The name of the game's folder or file, also for paths such as `.` that do not end in it.
+pub fn game_folder_name(path: &Path) -> String {
+    let resolved = path.file_name().is_none().then(|| path.canonicalize());
+    let resolved = resolved.and_then(std::result::Result::ok);
+    let name = resolved.as_deref().unwrap_or(path).file_name();
+    name.unwrap_or_default().to_string_lossy().into_owned()
+}
+
 /// Resolve a file path (executable, .html, .rpy, etc.) to the game root directory.
 /// If the path is already a directory, return it as-is.
 /// If it's a file, walk up to find the directory that a plugin can detect.
@@ -1073,10 +1081,7 @@ impl MultiLangInjector {
         output_dir: PathBuf,
         tx: mpsc::Sender<ProgressEvent>,
     ) -> Result<MultiLangReport> {
-        let game_name = project_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let game_name = game_folder_name(project_path);
         // Preflight every destination before acquiring a lock or making a backup.
         let destinations = languages
             .iter()

@@ -92,6 +92,8 @@ pub(crate) async fn cmd_translate(
         );
     }
 
+    let entry_ids = ids_from.as_deref().map(read_scope_ids).transpose()?;
+    require_known_scope(&db, &files, entry_ids.as_deref().unwrap_or_default())?;
     let opts = TranslationOptions {
         source_lang: source,
         target_lang: target,
@@ -102,7 +104,7 @@ pub(crate) async fn cmd_translate(
         cost_limit_usd,
         game_context: context,
         file_paths: (!files.is_empty()).then_some(files),
-        entry_ids: ids_from.as_deref().map(read_scope_ids).transpose()?,
+        entry_ids,
         file_priority: priority,
         ..cli_translation_options(
             &provider_id,
@@ -383,6 +385,28 @@ async fn run_translation(
         writeln!(output, "\nAll selected strings translated.")?;
     } else {
         writeln!(output, "\nAll strings translated.")?;
+    }
+    Ok(())
+}
+
+/// A misspelled file or ID selects nothing, which would look like finished work.
+fn require_known_scope(db: &Database, files: &[PathBuf], ids: &[String]) -> anyhow::Result<()> {
+    if !files.is_empty() {
+        let known = db.get_string_facets()?.file_paths;
+        for file in files {
+            let file = file.to_string_lossy();
+            if !known.iter().any(|path| *path == file) {
+                anyhow::bail!(
+                    "no text of the project is in file '{file}'; `locust stats --by-file` lists \
+                     the files"
+                );
+            }
+        }
+    }
+    for id in ids {
+        if db.get_entry(id)?.is_none() {
+            anyhow::bail!("the project has no text with ID '{id}'");
+        }
     }
     Ok(())
 }
