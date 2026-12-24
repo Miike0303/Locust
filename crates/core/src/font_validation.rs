@@ -62,6 +62,29 @@ fn is_active_font_tree_entry(entry: &walkdir::DirEntry) -> bool {
             })
 }
 
+/// Whether a font has the character, but draws nothing for it. Some fonts of games
+/// map ñ, á or ¿ to an empty glyph: the text would have holes.
+fn is_blank(face: &ttf_parser::Face<'_>, ch: char, glyph: ttf_parser::GlyphId) -> bool {
+    // Soft hyphen, joiner, Hangul fillers, Mongolian separator and blank Braille
+    // pattern draw nothing anywhere.
+    let draws = !matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180E}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FFA0}'
+    );
+    draws
+        && face.glyph_bounding_box(glyph).is_none()
+        && face.glyph_raster_image(glyph, u16::MAX).is_none()
+        && face.glyph_svg_image(glyph).is_none()
+        && !face.is_color_glyph(glyph)
+}
+
 pub struct FontValidator;
 
 impl FontValidator {
@@ -129,8 +152,15 @@ impl FontValidator {
         let total_unique_chars = characters.len();
         let mut missing_chars = Vec::new();
 
+        // The reader cannot draw every glyph of a variable font: they are not judged.
+        let has_outlines = !face.is_variable()
+            && ('A'..='Z').chain('a'..='z').any(|letter| {
+                face.glyph_index(letter)
+                    .is_some_and(|glyph| face.glyph_bounding_box(glyph).is_some())
+            });
         for &ch in characters {
-            if face.glyph_index(ch).is_none() {
+            let blank = |glyph| has_outlines && is_blank(&face, ch, glyph);
+            if face.glyph_index(ch).is_none_or(blank) {
                 missing_chars.push(ch);
             }
         }
@@ -255,9 +285,9 @@ pub struct FontCoverageReport {
     pub has_full_coverage: bool,
 }
 
-/// Coverage describes Unicode cmap presence only, not shaping, line fit,
+/// Coverage describes Unicode cmap presence and blank glyphs only, not shaping, line fit,
 /// fallback selection, or Unity TextMeshPro's separately generated SDF atlas.
-pub const FONT_COVERAGE_LIMITATION: &str = "Coverage checks Unicode cmap entries only. Zero required characters do not establish coverage. Shaping, RTL order, line fit and engine font selection require runtime checks. Unity TextMeshPro needs its font asset/SDF atlas regenerated with the target glyphs or a configured TMP fallback asset; replacing a TTF does not update that atlas. Suggested families are candidates, not a guarantee of every required glyph; verify the actual font, especially for supplementary CJK characters.";
+pub const FONT_COVERAGE_LIMITATION: &str = "Coverage checks Unicode cmap entries and blank glyphs only. Zero required characters do not establish coverage. Shaping, RTL order, line fit and engine font selection require runtime checks. Unity TextMeshPro needs its font asset/SDF atlas regenerated with the target glyphs or a configured TMP fallback asset; replacing a TTF does not update that atlas. Suggested families are candidates, not a guarantee of every required glyph; verify the actual font, especially for supplementary CJK characters.";
 
 #[derive(Debug, Default, Serialize)]
 pub struct FontAuditReport {
@@ -285,7 +315,12 @@ pub fn suggest_replacement_font(missing_chars: &[char]) -> Vec<FontSuggestion> {
 
     for &ch in missing_chars {
         match ch {
-            '\u{00C0}'..='\u{024F}' | '\u{1E00}'..='\u{1EFF}' => {
+            // Letters and signs of ASCII, `¿¡«»`, accented letters, dashes, quotes and `…`.
+            '!'..='~'
+            | '\u{00A1}'..='\u{024F}'
+            | '\u{1E00}'..='\u{1EFF}'
+            | '\u{2010}'..='\u{2026}'
+            | '\u{2039}'..='\u{203A}' => {
                 needed_scripts.insert("Latin Extended");
             }
             '\u{0400}'..='\u{052F}' | '\u{2DE0}'..='\u{2DFF}' | '\u{A640}'..='\u{A69F}' => {
@@ -391,6 +426,37 @@ pub fn suggestions_for_font_reports(fonts: &[FontCoverageReport]) -> Vec<FontSug
 /// This is a hand-crafted minimal TTF for testing purposes.
 #[cfg(test)]
 pub fn build_minimal_ascii_font() -> Vec<u8> {
+    build_ascii_font(Vec::new())
+}
+
+/// The font above with a triangle for every character but the `blank` ones.
+#[cfg(test)]
+fn build_drawn_ascii_font(blank: &str) -> Vec<u8> {
+    let mut triangle = Vec::new();
+    // One contour, its box, its last point and no instructions.
+    for value in [1i16, 0, 0, 400, 400, 2, 0] {
+        triangle.extend_from_slice(&value.to_be_bytes());
+    }
+    triangle.extend_from_slice(&[1; 3]); // three points on the curve
+    for value in [0i16, 400, 0, 0, 0, 400] {
+        triangle.extend_from_slice(&value.to_be_bytes());
+    }
+    triangle.push(0);
+    let (mut glyf, mut loca) = (Vec::new(), Vec::new());
+    for glyph in 0..96u8 {
+        loca.extend_from_slice(&(glyf.len() as u16 / 2).to_be_bytes());
+        // The first glyph stands for the characters that a font lacks.
+        let c = char::from(glyph + 0x1F);
+        if glyph > 0 && c != ' ' && !blank.contains(c) {
+            glyf.extend_from_slice(&triangle);
+        }
+    }
+    loca.extend_from_slice(&(glyf.len() as u16 / 2).to_be_bytes());
+    build_ascii_font(vec![(b"glyf", glyf), (b"loca", loca)])
+}
+
+#[cfg(test)]
+fn build_ascii_font(mut tables: Vec<(&[u8; 4], Vec<u8>)>) -> Vec<u8> {
     // We'll use ttf-parser's own test approach: create a minimal OTF/TTF
     // Instead of hand-crafting binary, let's use a simpler approach:
     // Build a minimal font with just the required tables.
@@ -401,7 +467,7 @@ pub fn build_minimal_ascii_font() -> Vec<u8> {
     let mut buf = Vec::new();
 
     // --- Offset table ---
-    let num_tables: u16 = 8;
+    let num_tables = 8 + tables.len() as u16;
     buf.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]); // sfVersion (TrueType)
     buf.extend_from_slice(&num_tables.to_be_bytes()); // numTables
     buf.extend_from_slice(&[0x00, 0x80]); // searchRange
@@ -412,8 +478,6 @@ pub fn build_minimal_ascii_font() -> Vec<u8> {
     let table_records_offset = buf.len();
     // Reserve space for 8 table records (16 bytes each)
     buf.extend_from_slice(&vec![0u8; num_tables as usize * 16]);
-
-    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
 
     // --- cmap table (format 4, covering 0x20-0x7E) ---
     let cmap = build_cmap_table();
@@ -652,6 +716,35 @@ mod tests {
         let report = FontValidator::check_coverage(&font_path, translations).unwrap();
         assert!(report.missing_chars.contains(&'ñ'));
         assert!(!report.has_full_coverage);
+    }
+
+    #[test]
+    fn letters_without_a_drawing_are_missing() {
+        let dir = tempdir();
+        let font = dir.path().join("font.ttf");
+        let missing = |data: Vec<u8>| {
+            fs::write(&font, data).unwrap();
+            FontValidator::check_coverage(&font, &["Open it, now?"])
+                .unwrap()
+                .missing_chars
+        };
+        assert_eq!(missing(build_drawn_ascii_font("n?")), ['?', 'n']);
+        assert!(missing(build_drawn_ascii_font("")).is_empty());
+        assert_eq!(
+            missing(build_drawn_ascii_font("abcdefghijklmnopqrstuvwxyz")).len(),
+            7
+        );
+        // A font without any outline is not judged by them.
+        assert!(missing(build_minimal_ascii_font()).is_empty());
+    }
+
+    #[test]
+    fn missing_punctuation_and_basic_letters_suggest_a_latin_font() {
+        for c in ['¿', '¡', '«', '—', '…', 'n'] {
+            let fonts = suggest_replacement_font(&[c]);
+            assert_eq!(fonts.len(), 1, "{c}");
+            assert_eq!(fonts[0].font_name, "Noto Sans");
+        }
     }
 
     #[test]
