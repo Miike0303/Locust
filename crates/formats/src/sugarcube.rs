@@ -148,8 +148,8 @@ struct ParsedPassage {
     pid: String,
     name: String,
     rows: Vec<PassageRow>,
-    /// Single fragments that versions up to 0.3.0 took for code. They are
-    /// numbered apart, so the rows of a saved project keep their ids.
+    /// Single fragments that versions up to 0.3.0 took for code or did not find.
+    /// They are numbered apart, so the rows of a saved project keep their ids.
     later: Vec<PassageRow>,
 }
 
@@ -554,6 +554,99 @@ fn find_unquoted_close(units: &[DecodedUnit], from: usize, needle: &str) -> Opti
     None
 }
 
+/// End of a quoted string or comment, or of `[[link]]` or `[img[image]]` markup, that
+/// starts at `pos`. An apostrophe inside one of them opens no string.
+fn macro_argument_end(units: &[DecodedUnit], pos: usize) -> Option<usize> {
+    let quote = units[pos].ch;
+    if matches!(quote, '\'' | '"' | '`') {
+        let mut at = pos + 1;
+        while units.get(at)?.ch != quote {
+            at += if units[at].ch == '\\' { 2 } else { 1 };
+        }
+        return Some(at + 1);
+    }
+    if quote == '/' {
+        return comment_end(units, pos);
+    }
+    let opening = ["[[", "[img[", "[<img[", "[>img["]
+        .into_iter()
+        .find(|opening| units_start_with(units, pos, opening))?;
+    let inner = pos + opening.len();
+    let line = units[inner..].iter().take_while(|unit| unit.ch != '\n');
+    let line_end = inner + line.count();
+    find_square_markup_token(units, inner, line_end, "]]").map(|end| end + 2)
+}
+
+/// End of the comment that starts at `pos`: `/* */`, `/% %/` or `<!-- -->`.
+fn comment_end(units: &[DecodedUnit], pos: usize) -> Option<usize> {
+    let (opening, closing) = [("/*", "*/"), ("/%", "%/"), ("<!--", "-->")]
+        .into_iter()
+        .find(|(opening, _)| units_start_with(units, pos, opening))?;
+    find_units_ascii_case(units, pos + opening.len(), closing).map(|at| at + closing.len())
+}
+
+/// Like [`find_unquoted_close`] for `>>`, with the arguments that SugarCube knows.
+/// A quote without a second one is a character like any other.
+fn find_macro_close(units: &[DecodedUnit], from: usize) -> Option<usize> {
+    let mut pos = from;
+    while pos < units.len() {
+        if units_start_with(units, pos, ">>") {
+            return Some(pos);
+        }
+        pos = macro_argument_end(units, pos).unwrap_or(pos + 1);
+    }
+    None
+}
+
+/// The label of a `<<link>>` or a similar macro whose arguments are `args`, when it
+/// is plain text: `"Label"`, `'Label'` or `[[Label|Passage]]`.
+fn macro_label(args: &[DecodedUnit]) -> Option<VisibleFragment> {
+    let start = args.iter().position(|unit| !unit.ch.is_whitespace())?;
+    let end = macro_argument_end(args, start)?;
+    let argument = &args[start..end];
+    if units_start_with(argument, 0, "[[") {
+        let (from, to) = link_display_range(argument, 2, argument.len() - 2)?;
+        return link_label_fragment(&argument[from..to]);
+    }
+    if args.get(end).is_some_and(|next| !next.ch.is_whitespace()) {
+        return None;
+    }
+    let literal = units_text(argument);
+    let text = decode_constant_json_string(&literal).or_else(|| {
+        let inner = literal.strip_prefix('\'')?.strip_suffix('\'')?;
+        let inner = inner.replace("\\'", "'");
+        (!inner.contains('\\')).then_some(inner)
+    })?;
+    let plain = !text.contains(['<', '[']);
+    let offered = is_extractable_line(&text) || is_text_after_code_sign(&text);
+    (plain && offered)
+        .then(|| label_fragment(argument, text))
+        .flatten()
+}
+
+/// The label of `[[Label|Passage]]`, unless the game computes it.
+fn link_label_fragment(display: &[DecodedUnit]) -> Option<VisibleFragment> {
+    let raw = units_text(display);
+    let shown = decode_constant_json_string(raw.trim());
+    let offered = shown.is_some() || !is_dynamic_link_label(&raw) || is_label_text(&raw);
+    let text = shown.unwrap_or_else(|| raw.trim().to_string());
+    offered.then(|| label_fragment(display, text)).flatten()
+}
+
+fn label_fragment(units: &[DecodedUnit], text: String) -> Option<VisibleFragment> {
+    let mut shown = units.iter().filter(|unit| !unit.ch.is_whitespace());
+    let first = shown.next()?;
+    let span = VisibleSpan {
+        start: first.raw_start,
+        end: shown.next_back().unwrap_or(first).raw_end,
+    };
+    is_translatable_text(&text).then_some(VisibleFragment {
+        text,
+        span,
+        link_label: true,
+    })
+}
+
 fn find_units_ascii_case(units: &[DecodedUnit], from: usize, needle: &str) -> Option<usize> {
     (from..units.len()).find(|&pos| {
         units[pos..]
@@ -640,6 +733,41 @@ fn flush_passage_row(
 /// The rows of [`ParsedPassage::rows`] and [`ParsedPassage::later`].
 fn extract_passage_rows(raw: &str, base: usize) -> (Vec<PassageRow>, Vec<PassageRow>) {
     let units = decode_units(raw, base);
+    // The first scan gives the ids of a saved project; the second one finds what it lost.
+    let (rows, mut later) = scan_passage(&units, raw, base, false);
+    let fragments = |rows: Vec<PassageRow>| rows.into_iter().flat_map(|row| row.fragments);
+    let mut known: Vec<(usize, usize)> = rows
+        .iter()
+        .chain(&later)
+        .flat_map(|row| &row.fragments)
+        .map(|fragment| (fragment.span.start, fragment.span.end))
+        .collect();
+    known.sort_unstable();
+    let (all, all_later) = scan_passage(&units, raw, base, true);
+    let mut found: Vec<VisibleFragment> = fragments(all)
+        .chain(fragments(all_later))
+        .filter(|fragment| {
+            let next = known.partition_point(|(_, end)| *end <= fragment.span.start);
+            known
+                .get(next)
+                .is_none_or(|(start, _)| *start >= fragment.span.end)
+        })
+        .collect();
+    found.sort_by_key(|fragment| fragment.span.start);
+    later.extend(found.into_iter().map(PassageRow::single));
+    (rows, later)
+}
+
+/// Macros whose first argument is the text of a link or a button.
+const LABEL_MACROS: [&str; 5] = ["link", "button", "linkappend", "linkprepend", "linkreplace"];
+
+/// Without `complete`, finds the same rows as versions up to 0.3.0.
+fn scan_passage(
+    units: &[DecodedUnit],
+    raw: &str,
+    base: usize,
+    complete: bool,
+) -> (Vec<PassageRow>, Vec<PassageRow>) {
     let mut rows = Vec::new();
     let mut later = Vec::new();
     let mut current = Vec::new();
@@ -647,8 +775,14 @@ fn extract_passage_rows(raw: &str, base: usize) -> (Vec<PassageRow>, Vec<Passage
     let mut i = 0;
 
     while i < units.len() {
+        if let Some(end) = comment_end(units, i).filter(|_| complete) {
+            i = end;
+            continue;
+        }
+
         // SugarCube macros and script/widget macro bodies are never visible spans.
-        if units_start_with(&units, i, "<<") {
+        // The labels of link macros are.
+        if units_start_with(units, i, "<<") {
             let body_start = i + 2;
             let macro_name: String = units[body_start..]
                 .iter()
@@ -657,13 +791,21 @@ fn extract_passage_rows(raw: &str, base: usize) -> (Vec<PassageRow>, Vec<Passage
                 .collect();
             if macro_name == "script" || macro_name == "widget" {
                 let closing = format!("<</{}>>", macro_name);
-                i = find_units_ascii_case(&units, body_start, &closing)
+                i = find_units_ascii_case(units, body_start, &closing)
                     .map(|at| at + closing.chars().count())
                     .unwrap_or(units.len());
             } else {
-                i = find_unquoted_close(&units, body_start, ">>")
-                    .map(|at| at + 2)
-                    .unwrap_or(units.len());
+                let close = if complete {
+                    find_macro_close(units, body_start)
+                } else {
+                    find_unquoted_close(units, body_start, ">>")
+                };
+                if complete && LABEL_MACROS.contains(&macro_name.as_str()) {
+                    let args = body_start + macro_name.len();
+                    let label = close.and_then(|close| macro_label(&units[args..close]));
+                    later.extend(label.map(PassageRow::single));
+                }
+                i = close.map(|at| at + 2).unwrap_or(units.len());
             }
             continue;
         }
@@ -676,7 +818,7 @@ fn extract_passage_rows(raw: &str, base: usize) -> (Vec<PassageRow>, Vec<Passage
                 matches!(unit.ch, '/' | '!' | '?') || unit.ch.is_ascii_alphabetic()
             });
             if looks_like_tag {
-                if let Some(tag_end) = find_unquoted_close(&units, i + 1, ">") {
+                if let Some(tag_end) = find_unquoted_close(units, i + 1, ">") {
                     let tag: String = units[i + 1..tag_end].iter().map(|unit| unit.ch).collect();
                     let tag_name = tag
                         .trim_start()
@@ -690,7 +832,7 @@ fn extract_passage_rows(raw: &str, base: usize) -> (Vec<PassageRow>, Vec<Passage
                         && (tag_name == "script" || tag_name == "style")
                     {
                         let closing = format!("</{}>", tag_name);
-                        i = find_units_ascii_case(&units, tag_end + 1, &closing)
+                        i = find_units_ascii_case(units, tag_end + 1, &closing)
                             .map(|at| at + closing.chars().count())
                             .unwrap_or(units.len());
                     } else {
@@ -704,14 +846,14 @@ fn extract_passage_rows(raw: &str, base: usize) -> (Vec<PassageRow>, Vec<Passage
         // Only a SugarCube link's display portion is an allowed visible span.
         // Quoted JSON string labels may contain |, arrows and ]] ; skip those
         // delimiters inside quotes. Dynamic TwineScript labels are not extracted.
-        if units_start_with(&units, i, "[[") {
+        if units_start_with(units, i, "[[") {
             let inner_start = i + 2;
-            let Some(link_end) = find_square_markup_token(&units, inner_start, units.len(), "]]")
+            let Some(link_end) = find_square_markup_token(units, inner_start, units.len(), "]]")
             else {
                 break;
             };
             if let Some((display_start, display_end)) =
-                link_display_range(&units, inner_start, link_end)
+                link_display_range(units, inner_start, link_end)
             {
                 let display = &units[display_start..display_end];
                 let display_text = units_text(display);
@@ -719,18 +861,8 @@ fn extract_passage_rows(raw: &str, base: usize) -> (Vec<PassageRow>, Vec<Passage
                     || !is_dynamic_link_label(&display_text)
                 {
                     current.extend(display.iter().map(as_link_label_unit));
-                } else if is_label_text(&display_text) && is_translatable_text(&display_text) {
-                    let mut label = display.iter().filter(|unit| !unit.ch.is_whitespace());
-                    if let Some(first) = label.next() {
-                        later.push(PassageRow::single(VisibleFragment {
-                            text: display_text.trim().to_string(),
-                            span: VisibleSpan {
-                                start: first.raw_start,
-                                end: label.next_back().unwrap_or(first).raw_end,
-                            },
-                            link_label: true,
-                        }));
-                    }
+                } else {
+                    later.extend(link_label_fragment(display).map(PassageRow::single));
                 }
             }
             i = link_end + 2;
@@ -766,24 +898,15 @@ fn extract_passage_rows(raw: &str, base: usize) -> (Vec<PassageRow>, Vec<Passage
 
 /// Check if a passage is a system/code passage that should not be translated.
 fn is_system_passage(name: &str, tags: &str) -> bool {
-    // Skip known system passages
+    // The player sees the other special passages, such as StoryCaption or PassageHeader.
     let system_names = [
         "StoryInit",
-        "StoryCaption",
-        "StoryBanner",
-        "StoryMenu",
         "StoryInterface",
-        "StoryShare",
-        "StoryAuthor",
         "StoryTitle",
-        "StorySubtitle",
-        "StoryDisplayTitle",
-        "PassageHeader",
-        "PassageFooter",
         "PassageReady",
         "PassageDone",
     ];
-    if system_names.iter().any(|s| name.starts_with(s)) {
+    if system_names.contains(&name) {
         return true;
     }
 
@@ -905,6 +1028,29 @@ fn restore_variables(text: &str, var_map: &[(String, String)]) -> String {
         result = result.replace(placeholder, original);
     }
     result
+}
+
+/// The translation with the spaces that the source has at its start and end. A line
+/// with a link or bold text has them there, and providers often drop them.
+fn with_edge_spaces(source: &str, translation: String) -> String {
+    let is_text = |c: char| !c.is_whitespace();
+    let Some((first, last)) = source.find(is_text).zip(source.rfind(is_text)) else {
+        return translation;
+    };
+    // Chinese and Japanese write no spaces between words.
+    let spaced = |c: char| (c as u32) < 0x2E80 || matches!(c, '\u{AC00}'..='\u{D7A3}');
+    let needs_space = |c: Option<char>| c.is_some_and(|c| is_text(c) && spaced(c));
+    let mut out = String::new();
+    let first_char = translation.chars().next();
+    if needs_space(first_char) && !translation.starts_with([',', '.', ';', ':', '!', '?', ')', '…'])
+    {
+        out.push_str(&source[..first]);
+    }
+    out.push_str(&translation);
+    if needs_space(translation.chars().next_back()) {
+        out.push_str(source[last..].trim_start_matches(is_text));
+    }
+    out
 }
 
 /// Extract variable mapping from entry metadata.
@@ -1630,7 +1776,7 @@ impl FormatPlugin for SugarCubePlugin {
             }
             let var_map = get_var_map(entry);
             let source = restore_variables(&entry.source, &var_map);
-            let translation = restore_variables(translation, &var_map);
+            let translation = with_edge_spaces(&source, restore_variables(translation, &var_map));
             if source == translation {
                 report.skip("unchanged", 1);
                 continue;
