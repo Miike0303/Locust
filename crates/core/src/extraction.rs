@@ -1396,12 +1396,12 @@ fn injection_relative(path: &Path, root: &Path) -> Option<PathBuf> {
     Some(parts[root_parts.len()..].iter().collect())
 }
 
-fn validate_injection_spelling(path: &Path) -> Result<()> {
+pub(crate) fn validate_injection_spelling(path: &Path) -> Result<()> {
     use std::path::Component;
     if path.as_os_str().is_empty()
         || path.components().any(|c| {
             matches!(c, Component::ParentDir)
-                || matches!(c, Component::Normal(name) if name.to_string_lossy().contains(':'))
+                || matches!(c, Component::Normal(name) if cfg!(windows) && name.to_string_lossy().contains(':'))
         })
         || (!path.is_absolute()
             && path

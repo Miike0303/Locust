@@ -570,7 +570,8 @@ fn checked_absolute(path: &Path) -> Result<PathBuf> {
     };
     let mut current = PathBuf::new();
     for component in absolute.components() {
-        if let Component::Normal(name) = component {
+        // Only Windows gives names such as `a:b` or `a.` a second meaning.
+        if let (Component::Normal(name), true) = (component, cfg!(windows)) {
             plain_relative(Path::new(name))?;
         }
         if matches!(component, Component::ParentDir) {
@@ -601,7 +602,10 @@ fn plain_relative(path: &Path) -> Result<()> {
             .to_str()
             .ok_or_else(|| failure("non-UTF8 backup path"))?;
         if name.contains([':', '\\']) || name.ends_with(['.', ' ']) {
-            return Err(failure("unsupported backup path alias"));
+            return Err(failure(format!(
+                "Windows does not accept the name of this file or folder, so it cannot be in a backup: {}",
+                path.display()
+            )));
         }
     }
     Ok(())
@@ -4334,6 +4338,27 @@ mod tests {
         std::os::windows::fs::symlink_dir(target, link).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// A backup must be readable on every system, but the folder of the game is
+    /// never part of one.
+    #[cfg(unix)]
+    #[test]
+    fn the_game_folder_may_have_any_name_and_a_refused_file_is_named() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("Re:Life.");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("a"), b"original").unwrap();
+        let manager = BackupManager::new(temp.path().join("backups: mine"));
+        let backup = manager.create_backup(&game).unwrap();
+        fs::write(game.join("a"), b"changed").unwrap();
+        manager.restore(&backup.id).unwrap();
+        assert_eq!(fs::read(game.join("a")).unwrap(), b"original");
+        crate::extraction::validate_injection_spelling(&game.join("a")).unwrap();
+
+        fs::write(game.join("part 1: start.txt"), b"text").unwrap();
+        let error = manager.create_backup(&game).unwrap_err().to_string();
+        assert!(error.contains("part 1: start.txt"), "{error}");
     }
 
     #[cfg(any(unix, windows))]
