@@ -7,8 +7,8 @@ use rusqlite::{params, Connection};
 use crate::error::{LocustError, Result};
 
 use super::{
-    fold_path_case, lock_connection, path_identity_key, rel_under_root, sha256_file, Database,
-    InjectionRecording, RecordedBackup, RecordedFile,
+    fold_path_case, lock_connection, path_identity_key, paths_identical, rel_under_root,
+    sha256_file, Database, InjectionRecording, RecordedBackup, RecordedFile,
 };
 
 impl RecordedBackup {
@@ -158,6 +158,48 @@ impl Database {
             "INSERT OR REPLACE INTO project_metadata(key, value) VALUES (?1, ?2)",
             params![key, serde_json::to_string(value)?],
         )?;
+        Ok(())
+    }
+
+    /// Rename the game folder `from` to `to` in every recording and row.
+    pub(crate) fn relocate_game(&self, from: &Path, to: &Path) -> Result<()> {
+        let mut conn = lock_connection(&self.conn);
+        let tx = conn.transaction()?;
+        let distinct = |sql: &str| -> Result<Vec<String>> {
+            let mut stmt = tx.prepare(sql)?;
+            let values = stmt.query_map([], |row| row.get(0))?;
+            Ok(values.collect::<rusqlite::Result<_>>()?)
+        };
+        for root in distinct("SELECT DISTINCT root FROM injected_files")? {
+            if paths_identical(Path::new(&root), from) {
+                tx.execute(
+                    "UPDATE injected_files SET root = ?1 WHERE root = ?2",
+                    params![to.to_string_lossy(), root],
+                )?;
+            }
+        }
+        for file in distinct("SELECT DISTINCT file_path FROM strings")? {
+            if !Path::new(&file).is_absolute() {
+                continue;
+            }
+            if let Some(relative) = rel_under_root(Path::new(&file), from) {
+                let moved = to.join(relative.split('/').collect::<PathBuf>());
+                let moved = moved.to_string_lossy();
+                tx.execute(
+                    "UPDATE strings SET file_path = ?1 WHERE file_path = ?2",
+                    params![moved, file],
+                )?;
+                // Unity rows name their file a second time.
+                tx.execute(
+                    "UPDATE strings
+                     SET metadata = json_set(metadata, '$.unity_identity.physical_path', ?1)
+                     WHERE file_path = ?2
+                       AND json_type(metadata, '$.unity_identity.physical_path') = 'text'",
+                    params![moved.replace('\\', "/"), moved],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -600,6 +642,37 @@ mod tests {
     use super::super::tests::{make_recorded_tree, recording_tempdir};
     use super::super::{paths_identical, sha256_hex};
     use super::*;
+
+    /// A Unity row with two different paths is never refreshed again.
+    #[test]
+    fn both_paths_of_a_unity_row_follow_a_moved_game() {
+        let dir = recording_tempdir();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        let identity = |root: &Path| {
+            let file = root.join("Game_Data").join("level0");
+            let physical_path = file.to_string_lossy().replace('\\', "/");
+            (
+                file,
+                serde_json::json!({"version": 1, "physical_path": physical_path}),
+            )
+        };
+        let (file, recorded) = identity(&old);
+        let mut unity = crate::models::StringEntry::new("textasset/1", "Hi", file.clone());
+        unity.metadata.insert("unity_identity".into(), recorded);
+        unity.metadata.insert("kept".into(), "¿Sí?".into());
+        let other = crate::models::StringEntry::new("other", "Hi", file);
+        let db = Database::open_in_memory().unwrap();
+        db.save_entries(&[unity, other]).unwrap();
+        db.relocate_game(&old, &new).unwrap();
+        let (file, recorded) = identity(&new);
+        let unity = db.get_entry("textasset/1").unwrap().unwrap();
+        assert_eq!(unity.file_path, file);
+        assert_eq!(unity.metadata["unity_identity"], recorded);
+        assert_eq!(unity.metadata["kept"], "¿Sí?");
+        let other = db.get_entry("other").unwrap().unwrap();
+        assert_eq!(other.file_path, file);
+        assert!(other.metadata.is_empty());
+    }
 
     #[test]
     fn project_metadata_roundtrips_reopen_and_update() {

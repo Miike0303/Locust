@@ -4,7 +4,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AppConfig;
-use crate::database::{fold_path_case, path_identity_key, sha256_hex, Database, GuardedMerge};
+use crate::database::{
+    fold_path_case, path_identity_key, paths_identical, sha256_hex, Database, GuardedMerge,
+};
 use crate::error::{LocustError, Result};
 use crate::extraction::{resolve_game_root, FormatRegistry};
 use crate::file_identity::same_file;
@@ -118,6 +120,13 @@ fn preflight_project_open_with(
                     recordings.push(recording);
                 }
             }
+            if let Some(from) = moved_from(&recordings, &path) {
+                for recording in &mut recordings {
+                    if paths_identical(&recording.root, &from) {
+                        recording.root = game_folder(&path).to_path_buf();
+                    }
+                }
+            }
             saved_extraction_warnings(&saved)?;
         }
         let Some(committed_format) =
@@ -150,6 +159,43 @@ fn preflight_project_open_with(
             reason: error.to_string(),
         },
     })
+}
+
+/// The folder that injections into this game record: a directly selected file
+/// belongs to the folder that holds it.
+fn game_folder(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if path.is_file() => parent,
+        _ => path,
+    }
+}
+
+/// Where this project's injected game used to be, when its files and their
+/// injection history are now in `path`. A folder that is still there did not
+/// move: the recording is of that copy.
+fn moved_from(recordings: &[crate::database::InjectionRecording], path: &Path) -> Option<PathBuf> {
+    recordings
+        .iter()
+        .find(|recording| {
+            recording.root.is_absolute()
+                && !recording.root.try_exists().unwrap_or(true)
+                && crate::injection_transaction::holds_recorded_injection(path, recording)
+                    .unwrap_or(false)
+        })
+        .map(|recording| recording.root.clone())
+}
+
+/// Recordings and rows name absolute paths: after a move, point them at the
+/// folder the game is in now, so it can be injected and packed again.
+fn follow_moved_game(db: &Database, path: &Path) -> Result<()> {
+    let mut recordings = Vec::new();
+    for lang in db.list_recorded_langs()? {
+        recordings.extend(db.get_injection(lang.as_deref())?);
+    }
+    if let Some(from) = moved_from(&recordings, path) {
+        db.relocate_game(&from, &std::path::absolute(game_folder(path))?)?;
+    }
+    Ok(())
 }
 
 /// Confirm a saved Direct project under the same source lock as extraction.
@@ -725,6 +771,7 @@ fn open_project_with(
     {
         return Err(foreign_project_db_error(&database_path));
     }
+    follow_moved_game(&candidate, &path)?;
     let merge = match candidate.merge_extraction(
         &format_id,
         &extraction.entries,
@@ -903,6 +950,8 @@ fn open_project_db_under_lock(
             &serde_json::json!(path_identity_key(game_path)),
         )?;
     }
+
+    follow_moved_game(&candidate, game_path)?;
 
     let project_name = game_path
         .file_name()

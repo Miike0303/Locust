@@ -423,6 +423,10 @@ struct ManifestV2 {
     summary: BackupManifest,
     source_kind: SourceKind,
     inventory: BTreeMap<PathBuf, InventoryEntry>,
+    /// The folder that the injection store of a moved game names. Without it, the
+    /// store names the folder of the backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -437,6 +441,16 @@ enum SourceKind {
 enum InventoryEntry {
     Directory,
     File { size: u64, sha256: String },
+}
+
+/// The folder with the injection store of a game that is a folder or one file.
+fn game_folder(source: &Path, kind: SourceKind) -> Result<&Path> {
+    if kind == SourceKind::Directory {
+        return Ok(source);
+    }
+    source
+        .parent()
+        .ok_or_else(|| failure("file source has no parent"))
 }
 
 /// A verified inventory retained while a consumer reads the pristine tree.
@@ -998,10 +1012,15 @@ impl BackupManager {
                 "backup payload changed during copying; no complete manifest committed",
             ));
         }
+        let game_root = game_folder(&source, kind)?;
         let manifest = ManifestV2 {
             version: 2,
             source_kind: kind,
             inventory,
+            store_root: crate::injection_transaction::store_root(game_root)
+                .ok()
+                .flatten()
+                .filter(|recorded| recorded != game_root),
             summary: BackupManifest {
                 source_path: source.clone(),
                 created_at: now,
@@ -1133,8 +1152,13 @@ impl BackupManager {
         if !summary.source_path.is_absolute() {
             return Err(failure("injection backup origin must be absolute"));
         }
-        let source = checked_absolute(&summary.source_path)?.canonicalize()?;
-        let game = checked_absolute(game_path)?.canonicalize()?;
+        // A game that moved leaves its recorded folder behind: then only the
+        // recorded path itself can say which game this backup belongs to.
+        let source = checked_absolute(&summary.source_path)?;
+        let moved = !source.try_exists()?;
+        let resolve = |path: PathBuf| if moved { Ok(path) } else { path.canonicalize() };
+        let source = resolve(source)?;
+        let game = resolve(checked_absolute(game_path)?)?;
         if source != game {
             return Err(failure("injection backup belongs to a different game"));
         }
@@ -1152,14 +1176,17 @@ impl BackupManager {
             ));
         }
         if manifest.source_kind == SourceKind::Directory {
-            if !source.is_dir() {
+            if !moved && !source.is_dir() {
                 return Err(failure("injection backup source type changed"));
             }
             return use_tree(VerifiedPristine::new(&payload, &inventory));
         }
         // Single-file backups store their bytes as payload/file. Normalize that
         // into an owned one-file tree with the original name expected by pack.
-        if !source.is_file() || inventory.len() != 1 || !inventory.contains_key(Path::new("file")) {
+        if !moved && !source.is_file()
+            || inventory.len() != 1
+            || !inventory.contains_key(Path::new("file"))
+        {
             return Err(failure("invalid single-file injection backup"));
         }
         let stage = crate::patch::stream::StagingDir::create_prepared(
@@ -1243,15 +1270,20 @@ impl BackupManager {
         if backup_canonical.starts_with(&target) || target.starts_with(&backup_canonical) {
             return Err(failure("backup and restore destination overlap"));
         }
-        let lock_root = if kind == SourceKind::Directory {
-            target.as_path()
-        } else {
-            target
-                .parent()
-                .ok_or_else(|| failure("file source has no parent"))?
-        };
-        let game_lock = GameLock::acquire(lock_root)?;
+        let game_lock = GameLock::acquire(game_folder(&target, kind)?)?;
         crate::injection_transaction::ensure_no_pending_under_lock(&game_lock)?;
+        let own_store = v2
+            .as_ref()
+            .and_then(|manifest| manifest.store_root.as_deref());
+        let own_store = own_store.unwrap_or(game_lock.root());
+        let store = crate::injection_transaction::store_root(game_lock.root())?;
+        if store.is_some_and(|store| store != own_store) {
+            return Err(failure(format!(
+                "{} now holds another game than the one of backup {backup_id}, or a copy that \
+                 was moved there. Nothing was restored",
+                target.display()
+            )));
+        }
         let payload = if v2.is_some() {
             backup_dir.join("payload")
         } else {

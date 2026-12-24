@@ -249,14 +249,23 @@ fn publish<T: Serialize>(root: &Path, path: &Path, value: &T) -> Result<()> {
     PatchStore::new(root).write_durable_json(path, value)
 }
 
-/// True only for a recognized game-bound store. Unknown similarly named user
-/// directories are errors, never adopted, swept or excluded by filename alone.
+/// True only for a recognized store. Unknown similarly named user directories
+/// are errors, never adopted, swept or excluded by filename alone.
 pub fn validate_store(game_root: &Path) -> Result<bool> {
+    Ok(store_root(game_root)?.is_some())
+}
+
+/// The game folder recorded when the store was created, or `None` without one.
+/// It identifies the store and stays the same when the user moves or renames the
+/// game: every file the store names is relative to the folder that holds it now.
+/// Each record must carry this same path, so one copied in from another game's
+/// store is refused.
+pub fn store_root(game_root: &Path) -> Result<Option<PathBuf>> {
     let root = game_root.canonicalize()?;
     let store = root.join(STORE_DIR);
     ensure_no_links(&root, Path::new(STORE_DIR))?;
     match fs::symlink_metadata(&store) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
         Ok(meta) if !meta.is_dir() => {
             return Err(error("injection recovery store is not a directory"))
@@ -266,26 +275,26 @@ pub fn validate_store(game_root: &Path) -> Result<bool> {
     let marker: StoreMarker = read(&store.join("store.json"))?;
     if marker.schema_version != SCHEMA
         || marker.kind != "locust-injection-store"
-        || marker.game_root != root
+        || !marker.game_root.is_absolute()
     {
         return Err(error(
             "unrecognized injection recovery store; preserve it for diagnosis",
         ));
     }
-    Ok(true)
+    Ok(Some(marker.game_root))
 }
 
 fn load_active(root: &Path) -> Result<Option<Active>> {
-    if !validate_store(root)? {
+    let Some(recorded_root) = store_root(root)? else {
         return Ok(None);
-    }
+    };
     let active_path = root.join(STORE_DIR).join("active.json");
     if !active_path.try_exists()? {
         return Ok(None);
     }
     let active: Active = read(&active_path)?;
     if active.schema_version != SCHEMA
-        || active.game_root != root
+        || active.game_root != recorded_root
         || uuid::Uuid::parse_str(&active.transaction_id)
             .map(|v| v.to_string())
             .ok()
@@ -382,7 +391,7 @@ fn inspect_history_phase(
             let identity: Active = read(&child.path())?;
             if identity.schema_version != SCHEMA
                 || identity.transaction_id != id
-                || identity.game_root != root
+                || Some(identity.game_root) != store_root(root)?
             {
                 return Err(error("invalid injection initialization identity"));
             }
@@ -468,9 +477,9 @@ pub(crate) fn created_outputs_since(
     since: chrono::DateTime<chrono::Utc>,
 ) -> Result<CreatedOutputs> {
     let mut outputs = CreatedOutputs::default();
-    if !validate_store(lock.root())? {
+    let Some(recorded_root) = store_root(lock.root())? else {
         return Ok(outputs);
-    }
+    };
     let relative = Path::new(STORE_DIR).join("operations");
     ensure_no_links(lock.root(), &relative)?;
     let directory = lock.root().join(relative);
@@ -489,7 +498,7 @@ pub(crate) fn created_outputs_since(
         let plan: Plan = read(&entry.path().join("plan.json"))?;
         if plan.schema_version != SCHEMA
             || plan.transaction_id != id
-            || plan.game_root != lock.root()
+            || plan.game_root != recorded_root
             || plan.files.len() > MAX_FILES
             || plan.created_dirs.len() > MAX_FILES
         {
@@ -577,9 +586,9 @@ fn generations_in(
     refuse_pending: bool,
     wanted: Phase,
 ) -> Result<Vec<CommittedGeneration>> {
-    if !validate_store(root)? {
+    let Some(recorded_root) = store_root(root)? else {
         return Ok(Vec::new());
-    }
+    };
     let relative = Path::new(STORE_DIR).join("operations");
     ensure_no_links(root, &relative)?;
     let directory = root.join(relative);
@@ -604,7 +613,7 @@ fn generations_in(
         let plan: Plan = read(&entry.path().join("plan.json"))?;
         if plan.schema_version != SCHEMA
             || plan.transaction_id != id
-            || plan.game_root != root
+            || plan.game_root != recorded_root
             || plan.files.len() > MAX_FILES
             || plan.created_dirs.len() > MAX_FILES
         {
@@ -644,7 +653,6 @@ fn generations_in(
 }
 
 fn committed_identity(
-    root: &Path,
     generation: &CommittedGeneration,
     active: Option<&Operation>,
 ) -> Result<Option<Active>> {
@@ -658,7 +666,7 @@ fn committed_identity(
     };
     if identity.as_ref().is_some_and(|id| {
         id.schema_version != SCHEMA
-            || id.game_root != root
+            || id.game_root != generation.plan.game_root
             || id.transaction_id != generation.plan.transaction_id
     }) {
         return Err(error("invalid completed injection identity"));
@@ -732,7 +740,7 @@ fn unrecorded_direct_output(
     let active = load(&root)?;
     let identities = generations
         .iter()
-        .map(|generation| committed_identity(&root, generation, active.as_ref()))
+        .map(|generation| committed_identity(generation, active.as_ref()))
         .collect::<Result<Vec<_>>>()?;
     let recorded: BTreeMap<_, _> = recording
         .filter(|record| {
@@ -803,7 +811,7 @@ pub(crate) fn with_reinstated_direct_files(
     let chains = output_chains(&generations)?;
     let active = load(&root)?;
     let same_direct = |index: usize| -> Result<bool> {
-        let identity = committed_identity(&root, &generations[index], active.as_ref())?;
+        let identity = committed_identity(&generations[index], active.as_ref())?;
         Ok(identity.is_some_and(|id| {
             id.mode == Some(InjectionMode::Direct) && id.language == recording.lang
         }))
@@ -872,7 +880,7 @@ pub(crate) fn verified_reverted_direct_files(
         {
             continue;
         }
-        let Some(identity) = committed_identity(&root, generation, None)? else {
+        let Some(identity) = committed_identity(generation, None)? else {
             continue;
         };
         if identity.mode != Some(InjectionMode::Direct) || identity.language != recording.lang {
@@ -893,6 +901,35 @@ pub(crate) fn verified_reverted_direct_files(
         }
     }
     Ok(reverted)
+}
+
+/// Evidence that the game `recording` describes is now in this folder: the
+/// folder's injection history wrote one of the recorded files, and every one of
+/// them still has the recorded bytes. Read-only, like the check below.
+pub(crate) fn holds_recorded_injection(
+    selection: &Path,
+    recording: &crate::database::InjectionRecording,
+) -> Result<bool> {
+    let root = root_for(selection)?;
+    let mut recorded = BTreeMap::new();
+    for file in &recording.files {
+        recorded.insert(output_key(&safe_game_rel(&file.rel)?), file);
+    }
+    let mut written_here = false;
+    for generation in committed_generations(&root)? {
+        for change in &generation.plan.files {
+            written_here |= recorded
+                .get(&output_key(&safe_game_rel(&change.path)?))
+                .is_some_and(|file| {
+                    file.hash == change.result.sha256 && file.size == change.result.size
+                });
+        }
+    }
+    Ok(written_here
+        && recording
+            .files
+            .iter()
+            .all(|file| crate::extraction::verify_recorded_injection_member(&root, file).is_ok()))
 }
 
 /// Prove the entire recording union against current committed ownership, not
@@ -938,7 +975,7 @@ pub(crate) fn verify_saved_direct_recordings(
     }
     let identities = generations
         .iter()
-        .map(|generation| committed_identity(&root, generation, active.as_ref()))
+        .map(|generation| committed_identity(generation, active.as_ref()))
         .collect::<Result<Vec<_>>>()?;
     let mut seen = BTreeSet::new();
     let mut format = None;
@@ -995,7 +1032,7 @@ pub fn game_status(game_path: &Path) -> Result<GameInjectionStatus> {
         if changed_files == 0 {
             continue;
         }
-        let identity = committed_identity(&root, generation, active.as_ref())?;
+        let identity = committed_identity(generation, active.as_ref())?;
         // Old plans cannot distinguish Direct creating a file from Add updating
         // one. Preserve the evidence without inventing a selected mode.
         let mode = identity.as_ref().and_then(|id| id.mode);
@@ -1087,7 +1124,7 @@ pub(crate) fn verify_recorded_add_files<'a>(
     let owners = committed_owners(&generations)?;
     let mut registrations = generations_in(&root, false, Phase::FilesCompleted)?;
     registrations.retain(|operation| {
-        committed_identity(&root, operation, active.as_ref())
+        committed_identity(operation, active.as_ref())
             .is_ok_and(|identity| identity.is_some_and(|id| id.format == "register-language"))
     });
     let mut accepted = Vec::new();
@@ -1106,9 +1143,9 @@ pub(crate) fn verify_recorded_add_files<'a>(
             .any(|change| output_key(Path::new(&change.path)) == key && is_live(change));
         let added = match owners.get(&key) {
             Some((index, change)) if is_live(change) => {
-                committed_identity(&root, &generations[*index], active.as_ref())?.is_some_and(
-                    |id| id.mode == Some(InjectionMode::Add) && id.language.as_deref() != language,
-                )
+                committed_identity(&generations[*index], active.as_ref())?.is_some_and(|id| {
+                    id.mode == Some(InjectionMode::Add) && id.language.as_deref() != language
+                })
             }
             _ => false,
         };
@@ -1146,7 +1183,7 @@ pub(crate) fn matching_add_recording(
     }
     let active = load(root)?;
     for generation in committed_generations(root)?.iter().rev() {
-        let Some(identity) = committed_identity(root, generation, active.as_ref())? else {
+        let Some(identity) = committed_identity(generation, active.as_ref())? else {
             continue;
         };
         if identity.language.as_deref() != Some(language) {
@@ -1269,7 +1306,7 @@ impl Operation {
         let plan: Plan = read(&self.directory.join("plan.json"))?;
         if plan.schema_version != SCHEMA
             || plan.transaction_id != self.active.transaction_id
-            || plan.game_root != self.root
+            || plan.game_root != self.active.game_root
             || plan.files.len() > MAX_FILES
         {
             return Err(error("invalid injection plan version/identity/root/size"));
@@ -1614,13 +1651,13 @@ fn run_with_mode_hook<B, T>(
     }
     let mut backup = backup()?;
     let before = inventory(root, &selected, true)?;
-    let store = initialize_store(root, hook)?;
+    let (store, recorded_root) = initialize_store(root, hook)?;
     let id = uuid::Uuid::new_v4().to_string();
     let active = Active {
         mode: Some(mode),
         schema_version: SCHEMA,
         transaction_id: id,
-        game_root: root.to_owned(),
+        game_root: recorded_root,
         format: format.into(),
         language: language.map(str::to_owned),
     };
@@ -1745,9 +1782,14 @@ fn run_with_mode_hook<B, T>(
     Ok((backup, report, recorded))
 }
 
-fn initialize_store(root: &Path, hook: &mut impl FnMut(Step) -> Result<()>) -> Result<PathBuf> {
+/// The store directory and the game folder its records must name.
+fn initialize_store(
+    root: &Path,
+    hook: &mut impl FnMut(Step) -> Result<()>,
+) -> Result<(PathBuf, PathBuf)> {
     let store = root.join(STORE_DIR);
-    if !validate_store(root)? {
+    let existing = store_root(root)?;
+    if existing.is_none() {
         use std::io::Write;
         let mut initial = crate::patch::stream::StagingDir::create_prepared(root)?;
         let mut file = initial.create_file("store.json")?;
@@ -1767,7 +1809,7 @@ fn initialize_store(root: &Path, hook: &mut impl FnMut(Step) -> Result<()>) -> R
     }
     ensure_no_links(root, &Path::new(STORE_DIR).join("operations"))?;
     fs::create_dir_all(store.join("operations"))?;
-    Ok(store)
+    Ok((store, existing.unwrap_or_else(|| root.to_owned())))
 }
 
 /// Replace prepared contents of existing game files as one recoverable operation.
@@ -1871,12 +1913,12 @@ fn write_files_with_hook(
             result: original,
         });
     }
-    let store = initialize_store(root, hook)?;
+    let (store, recorded_root) = initialize_store(root, hook)?;
     let active = Active {
         mode: None,
         schema_version: SCHEMA,
         transaction_id: uuid::Uuid::new_v4().to_string(),
-        game_root: root.to_owned(),
+        game_root: recorded_root,
         format: operation_label.into(),
         language: None,
     };
@@ -1908,7 +1950,7 @@ fn write_files_with_hook(
     let plan = Plan {
         schema_version: SCHEMA,
         transaction_id: operation.active.transaction_id.clone(),
-        game_root: root.to_owned(),
+        game_root: operation.active.game_root.clone(),
         prepared_at: Some(chrono::Utc::now()),
         files: changes,
         created_dirs: Vec::new(),
@@ -2186,7 +2228,7 @@ fn prepare(
     let plan = Plan {
         schema_version: SCHEMA,
         transaction_id: operation.active.transaction_id.clone(),
-        game_root: operation.root.clone(),
+        game_root: operation.active.game_root.clone(),
         prepared_at: Some(chrono::Utc::now()),
         files: changes,
         created_dirs,
