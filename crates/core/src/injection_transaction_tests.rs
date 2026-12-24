@@ -2137,3 +2137,72 @@ fn a_moved_store_is_valid_until_one_record_names_another_path() {
     fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
     assert!(status(&moved).is_err(), "records must agree with the store");
 }
+
+/// Nothing is installed yet when the plan is checked, so a refused plan does not
+/// need a recovery.
+#[test]
+fn a_plan_that_is_refused_before_installing_leaves_nothing_pending() {
+    let outer = fixture();
+    let root = outer.path().join("game");
+    let before = snapshot(&root);
+    let result = run_with_hook(
+        &root,
+        "fixture",
+        Some("es"),
+        || Ok(()),
+        plugin,
+        |_| Ok(()),
+        &mut |step| {
+            if step == Step::OutputsPrepared {
+                // The saved original does not match the plan any more.
+                for file in walkdir::WalkDir::new(root.join(STORE_DIR)) {
+                    let file = file.unwrap();
+                    let folder = file.path().parent().unwrap();
+                    if folder.ends_with("originals") {
+                        fs::write(file.path(), b"damaged")?;
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("backup hash/size mismatch"), "{message}");
+    assert_eq!(snapshot(&root), before);
+    ensure_no_pending(&root).unwrap();
+    run_with_hook(
+        &root,
+        "fixture",
+        Some("es"),
+        || Ok(()),
+        plugin,
+        |_| Ok(()),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+}
+
+/// `Story.rpy` and `story.rpy` are two files on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_that_differ_only_in_case_are_injected_on_linux() {
+    let outer = fixture();
+    let root = outer.path().join("game");
+    run_with_hook(
+        &root,
+        "fixture",
+        Some("es"),
+        || Ok(()),
+        |work, selected| {
+            fs::write(work.join("data/Story.rpy"), b"upper")?;
+            fs::write(work.join("data/story.rpy"), b"lower")?;
+            plugin(work, selected)
+        },
+        |_| Ok(()),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(fs::read(root.join("data/Story.rpy")).unwrap(), b"upper");
+    assert_eq!(fs::read(root.join("data/story.rpy")).unwrap(), b"lower");
+    ensure_no_pending(&root).unwrap();
+}

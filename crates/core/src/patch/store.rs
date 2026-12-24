@@ -239,6 +239,7 @@ impl PatchStore {
         let mut staging = StagingDir::create_prepared(parent)?;
         let aside = staging.child("previous");
         let original_handle = when_free(|| fs::File::open(dest))?;
+        keep_permissions(dest, tmp);
         rename_when_free(dest, &aside).map_err(|e| {
             LocustError::PatchError(format!(
                 "move aside {} → {}: {e}",
@@ -458,6 +459,7 @@ impl PatchStore {
             fs::create_dir_all(parent)?;
         }
         Self::replace_file(&tmp, &dest)?;
+        keep_permissions(&src, &dest);
         Ok(())
     }
 }
@@ -466,6 +468,21 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let data = fs::read_to_string(path)?;
     Ok(serde_json::from_str(&data)?)
 }
+
+/// Give `to` the permissions of `from`: a new file is not executable, but a game
+/// launcher must be. Some file systems have none, so a failure changes nothing.
+/// The setuid and setgid bits never pass to content that comes from a patch.
+#[cfg(unix)]
+fn keep_permissions(from: &Path, to: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(from) {
+        let mode = meta.permissions().mode() & 0o777;
+        let _ = fs::set_permissions(to, fs::Permissions::from_mode(mode));
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_permissions(_from: &Path, _to: &Path) {}
 
 fn sync_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
