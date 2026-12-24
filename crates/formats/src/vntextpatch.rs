@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use locust_core::backup::RevisionOriginal;
 use locust_core::error::{LocustError, Result};
 use locust_core::extraction::{Extraction, FormatPlugin, FormatStability, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
@@ -241,6 +242,15 @@ impl FormatPlugin for VnTextPatchPlugin {
             entries,
             warnings,
         })
+    }
+
+    fn inject_revision(
+        &self,
+        path: &Path,
+        entries: &mut [StringEntry],
+        originals: &HashMap<PathBuf, RevisionOriginal>,
+    ) -> Result<InjectionReport> {
+        crate::revision::inject_into_originals(self, path, entries, originals)
     }
 
     fn inject(&self, path: &Path, entries: &[StringEntry]) -> Result<InjectionReport> {
@@ -942,5 +952,17 @@ mod tests {
         remove_directory_link(&link);
         assert_eq!(result.unwrap().strings_written, 1);
         assert!(fs::read_to_string(&file).unwrap().contains("translated"));
+    }
+
+    #[test]
+    fn edits_are_written_by_a_second_direct_injection() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"[{"name":"Karen","message":"Good morning."},{"message":"It is late."}]"#;
+        fs::write(dir.path().join("story.json"), script).unwrap();
+        crate::revision::tests::assert_edits_are_written(
+            VnTextPatchPlugin::new,
+            dir.path(),
+            &[["", ""], ["Buenos días.", "¡Buenas!"], ["Es tarde.", ""]],
+        );
     }
 }

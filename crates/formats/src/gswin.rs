@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use encoding_rs::SHIFT_JIS;
+use locust_core::backup::RevisionOriginal;
 use locust_core::error::{LocustError, Result};
 use locust_core::extraction::{FormatPlugin, FormatStability, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
@@ -642,6 +643,15 @@ impl FormatPlugin for GsWinPlugin {
         Ok(entries)
     }
 
+    fn inject_revision(
+        &self,
+        path: &Path,
+        entries: &mut [StringEntry],
+        originals: &HashMap<PathBuf, RevisionOriginal>,
+    ) -> Result<InjectionReport> {
+        crate::revision::inject_into_originals(self, path, entries, originals)
+    }
+
     fn inject(&self, path: &Path, entries: &[StringEntry]) -> Result<InjectionReport> {
         let root = if path.is_dir() {
             path
@@ -1073,5 +1083,20 @@ mod tests {
         let mut script = sample_script();
         script.pop();
         assert!(Script::parse(&script, "x").is_err());
+    }
+
+    #[test]
+    fn edits_are_written_by_a_second_direct_injection() {
+        let dir = game_dir();
+        crate::revision::tests::assert_edits_are_written(
+            GsWinPlugin::new,
+            dir.path(),
+            &[
+                ["", ""],
+                ["Misa", "Misaki"],
+                ["\"Good morning, Papa.\"", "\"Hi.\""],
+                ["Morning came.", ""],
+            ],
+        );
     }
 }

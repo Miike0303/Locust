@@ -35,6 +35,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use locust_core::backup::RevisionOriginal;
 use locust_core::error::{LocustError, Result};
 use locust_core::extraction::{Extraction, FormatPlugin, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
@@ -1912,6 +1913,15 @@ impl FormatPlugin for KirikiriPlugin {
         })
     }
 
+    fn inject_revision(
+        &self,
+        path: &Path,
+        entries: &mut [StringEntry],
+        originals: &HashMap<PathBuf, RevisionOriginal>,
+    ) -> Result<InjectionReport> {
+        crate::revision::inject_into_originals(self, path, entries, originals)
+    }
+
     fn inject(&self, path: &Path, entries: &[StringEntry]) -> Result<InjectionReport> {
         let mut report = InjectionReport {
             skip_reasons: Default::default(),
@@ -3514,6 +3524,21 @@ This is narration.\r\n\
         assert_eq!(
             KirikiriPlugin::new().stability(),
             locust_core::extraction::FormatStability::Experimental
+        );
+    }
+
+    #[test]
+    fn edits_are_written_to_loose_scripts_by_a_second_direct_injection() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "Hello world[l]\nGood evening.[p]\n";
+        std::fs::write(dir.path().join("story.ks"), script).unwrap();
+        crate::revision::tests::assert_edits_are_written(
+            KirikiriPlugin::new,
+            dir.path(),
+            &[
+                ["Hola mundo[l]", "Hola a todos[l]"],
+                ["Buenas noches.[p]", ""],
+            ],
         );
     }
 }
