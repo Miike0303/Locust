@@ -379,6 +379,7 @@ impl FormatPlugin for HtmlGamePlugin {
                 report.skip("unsupported", file_entries.len());
                 continue;
             }
+            let other_charset = declares_other_charset(&content);
             let current = slots::scan(&content);
             let current_index = Self::slot_index(&current);
             let mut patches = Vec::new();
@@ -464,6 +465,9 @@ impl FormatPlugin for HtmlGamePlugin {
                 }
                 if slot.kind.starts_with("attr:") {
                     encoded = encoded.replace('"', "&quot;").replace('\'', "&#39;");
+                }
+                if other_charset {
+                    encoded = with_character_references(&encoded);
                 }
                 patches.push((slot.range.clone(), encoded));
             }
@@ -553,15 +557,60 @@ fn is_translatable_text(text: &str) -> bool {
     {
         return false;
     }
-    let special_ratio = trimmed
+    // The brackets around a label, as in `[New game]` or `(Yes)`, are not code. One
+    // word in square brackets is kept as a variable, so it cannot be translated.
+    let label = [('[', ']'), ('(', ')')]
+        .into_iter()
+        .find_map(|(open, close)| trimmed.strip_prefix(open)?.strip_suffix(close));
+    if label.is_some() {
+        let (_, variables) = locust_core::placeholder::PlaceholderProcessor::extract(trimmed);
+        if variables.iter().any(|v| v.original == trimmed) {
+            return false;
+        }
+    }
+    let label = label.unwrap_or(trimmed);
+    let special_ratio = label
         .chars()
         .filter(|c| matches!(c, '{' | '}' | ';' | '=' | '(' | ')' | '[' | ']'))
         .count() as f64
-        / trimmed.len() as f64;
+        / label.len().max(1) as f64;
     if special_ratio > 0.15 {
         return false;
     }
     trimmed.chars().any(|c| c.is_alphabetic())
+}
+
+/// True when the page tells the browser to read it as anything but UTF-8.
+/// Browsers look for the declaration in the first 1024 bytes.
+fn declares_other_charset(content: &str) -> bool {
+    if content.starts_with('\u{feff}') {
+        return false;
+    }
+    let start = &content.as_bytes()[..content.len().min(1024)];
+    let start = String::from_utf8_lossy(start).to_ascii_lowercase();
+    start
+        .split("<meta")
+        .skip(1)
+        .find_map(|rest| {
+            let (_, value) = rest.split('>').next()?.split_once("charset")?;
+            let value = value.trim_start().strip_prefix('=')?;
+            let value = value.trim_start_matches(|c: char| c.is_whitespace() || "'\"".contains(c));
+            // A page that is readable here and declares UTF-16 is read as UTF-8.
+            (!value.is_empty()).then(|| !value.starts_with("utf"))
+        })
+        .unwrap_or(false)
+}
+
+fn with_character_references(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            out.push_str(&format!("&#{};", u32::from(c)));
+        }
+    }
+    out
 }
 
 fn html_encode_text(text: &str) -> String {
@@ -852,6 +901,97 @@ mod tests {
             fs::read_to_string(file).unwrap(),
             r#"<P TITLE = 'Tom&#39;s &quot;amigo&quot; &lt; aquí'>Hola <b>mundo</b> &amp; amigos ©.</P>"#
         );
+    }
+
+    /// A browser reads the page in the charset that it declares, so accents have
+    /// to be written as references when that is not UTF-8.
+    #[test]
+    fn accents_survive_the_charset_that_the_page_declares() {
+        for (meta, written) in [
+            (
+                r#"<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">"#,
+                "&#191;Qui&#233;n? &amp; m&#225;s",
+            ),
+            (
+                "<META CHARSET='Shift_JIS'>",
+                "&#191;Qui&#233;n? &amp; m&#225;s",
+            ),
+            (r#"<meta charset="utf-8">"#, "¿Quién? &amp; más"),
+            (r#"<meta name="charset" content="x">"#, "¿Quién? &amp; más"),
+            ("", "¿Quién? &amp; más"),
+        ] {
+            let page = |text: &str, title: &str| {
+                format!(
+                    r#"<html><head>{meta}</head><body><p title="{title}">{text}</p></body></html>"#
+                )
+            };
+            let dir = tempdir().unwrap();
+            let file = dir.path().join("game.html");
+            fs::write(&file, page("Who is it", "A name")).unwrap();
+            let plugin = HtmlGamePlugin::new();
+            let mut rows = plugin.extract(dir.path()).unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in &mut rows {
+                row.translation = Some("¿Quién? & más".into());
+            }
+            plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), page(written, written));
+            for row in plugin.extract(dir.path()).unwrap() {
+                assert_eq!(row.source, "¿Quién? & más");
+            }
+        }
+    }
+
+    #[test]
+    fn bracketed_labels_are_text_and_code_is_not() {
+        for text in ["[Start a new game]", "(Yes)", "[¡Sí!]", "(He smiles.)"] {
+            assert!(is_translatable_text(text), "{text}");
+            let dir = tempdir().unwrap();
+            let file = dir.path().join("game.html");
+            fs::write(&file, format!("<button>{text}</button>")).unwrap();
+            let plugin = HtmlGamePlugin::new();
+            let mut rows = plugin.extract(dir.path()).unwrap();
+            rows[0].translation = Some("[Otra partida]".into());
+            let report = plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!(report.strings_written, 1, "{text}: {report:?}");
+        }
+        // `[name]` is protected as a variable, so a translation could not be written.
+        for text in [
+            "[]",
+            "()",
+            "[0]",
+            "[name]",
+            "[a_long_variable_name]",
+            "f(x)=[y]",
+            "(a)=>{b}",
+            "{{name}}",
+            "[a[0]]",
+        ] {
+            assert!(!is_translatable_text(text), "{text}");
+        }
+    }
+
+    /// `</head>` is optional: any element that cannot be in the head ends it.
+    #[test]
+    fn pages_without_a_head_end_tag_are_extracted() {
+        for (page, texts) in [
+            (
+                "<html><head><title>My game</title><body><p>First line</p></body></html>",
+                vec!["My game", "First line"],
+            ),
+            (
+                "<head><title>My game</title><meta charset=utf-8><div>First line</div>",
+                vec!["My game", "First line"],
+            ),
+            (
+                "<head><noscript>Needs JavaScript</noscript><template>Row</template></head><p>First line",
+                vec!["First line"],
+            ),
+        ] {
+            let slots = slots::scan(page);
+            let found: Vec<_> = slots.iter().map(|slot| slot.source.as_str()).collect();
+            assert_eq!(found, texts, "{page}");
+        }
     }
 
     #[test]

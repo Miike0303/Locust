@@ -110,6 +110,24 @@ pub(super) fn scan(content: &str) -> Vec<Slot> {
             pos = raw_text_end(bytes, &lower, end, &name).1;
             continue;
         }
+        // `</head>` is optional: an element that cannot be in the head ends it.
+        if let Some(head) = stack.iter().position(|tag| tag == "head") {
+            let belongs_to_head = matches!(
+                name.as_str(),
+                "base"
+                    | "basefont"
+                    | "bgsound"
+                    | "link"
+                    | "meta"
+                    | "noframes"
+                    | "noscript"
+                    | "template"
+                    | "title"
+            );
+            if stack.len() == head + 1 && !belongs_to_head {
+                stack.truncate(head);
+            }
+        }
         let suppressed =
             super::is_skip_tag(&name) || stack.iter().any(|tag| super::is_skip_tag(tag));
         if !suppressed {
@@ -373,8 +391,15 @@ mod tests {
                 .map(|slot| slot.source.as_str())
                 .collect::<Vec<_>>();
             if tag == "head" {
-                // Ordinary attributes in head are editable, but body text is not.
-                assert_eq!(sources, ["Hidden hint", "Visible after control"]);
+                // A control cannot be in the head, so it starts the body.
+                assert_eq!(
+                    sources,
+                    [
+                        "Hidden hint",
+                        "Hidden <b>literal</b> text",
+                        "Visible after control"
+                    ]
+                );
             } else {
                 assert_eq!(sources, ["Visible after control"], "{tag}");
             }
