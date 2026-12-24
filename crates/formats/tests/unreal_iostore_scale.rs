@@ -310,7 +310,7 @@ fn native_duplicate_tuples_error_and_slash_identities_translate_independently() 
                 .unwrap_err()
                 .to_string()
                 .contains("duplicate"));
-            assert!(!f.dir.path().join("scale_LOCUST_P.pak").exists());
+            assert!(!f.dir.path().join("scale_zLOCUST_9999_P.pak").exists());
             continue;
         }
         let mut entries = plugin.extract(&f.toc).unwrap();
@@ -322,7 +322,7 @@ fn native_duplicate_tuples_error_and_slash_identities_translate_independently() 
         let report = plugin.inject(&f.toc, &entries).unwrap();
         assert_eq!(report.strings_written, 2);
         assert_eq!(report.strings_skipped, 0);
-        assert!(f.dir.path().join("scale_LOCUST_P.pak").exists());
+        assert!(f.dir.path().join("scale_zLOCUST_9999_P.pak").exists());
         assert_eq!(fs::read(&f.toc).unwrap(), f.bytes);
         assert_eq!(fs::read(f.toc.with_extension("ucas")).unwrap(), ucas);
     }

@@ -74,7 +74,7 @@ fn unrelated_old_sidecar_survives_repeated_overlay_replacement() {
 #[test]
 fn reserved_suffix_source_pak_is_never_its_own_output() {
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("Game_LOCUST_P.pak");
+    let source = root.path().join("Game_zLOCUST_9999_P.pak");
     fixture(&source);
     let original = fs::read(&source).unwrap();
     let plugin = UnrealPlugin::new();
@@ -358,6 +358,50 @@ fn partial_reset_in_same_resource_keeps_other_translation() {
 #[test]
 fn reset_resource_keeps_other_resource_translated() {
     assert_partial_reset(true);
+}
+
+/// Two patches would show the texts of the old one where the new one has none.
+#[test]
+fn the_patch_of_an_older_version_is_replaced_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("Game.pak");
+    reset_fixture(&source, true);
+    let plugin = UnrealPlugin::new();
+    let mut entries = plugin.extract(&source).unwrap();
+    for entry in &mut entries {
+        entry.translation = Some(format!("Translated {}", entry.source));
+    }
+    plugin.inject(root.path(), &entries).unwrap();
+    let old = root.path().join("Game_LOCUST_P.pak");
+    fs::rename(patch_pak_path(&source), &old).unwrap();
+
+    let reset = entries.iter_mut().find(|e| e.source == "Hello").unwrap();
+    reset.translation = Some(reset.source.clone());
+    let report = plugin.inject(root.path(), &entries).unwrap();
+    assert_eq!(report.files_written, [old.as_path()]);
+    assert!(report.warnings.iter().any(|w| w.contains("older version")));
+    assert!(!patch_pak_path(&source).exists());
+    assert_eq!(
+        active_values(&plugin, root.path()),
+        ["Hello", "Translated Goodbye"]
+    );
+
+    // Rows that come from the old patch itself never overwrite it.
+    let mut translated = plugin.extract(&old).unwrap();
+    translated[0].translation = Some("Again".into());
+    let bytes = fs::read(&old).unwrap();
+    let report = plugin.inject(root.path(), &translated).unwrap();
+    assert_eq!(report.files_written, [patch_pak_path(&source)]);
+    assert!(report.warnings.iter().any(|w| w.contains("older version")));
+    assert_eq!(fs::read(&old).unwrap(), bytes);
+    fs::remove_file(patch_pak_path(&source)).unwrap();
+
+    for entry in &mut entries {
+        entry.translation = Some(entry.source.clone());
+    }
+    plugin.inject(root.path(), &entries).unwrap();
+    assert!(!old.exists());
+    assert_eq!(active_values(&plugin, root.path()), ["Goodbye", "Hello"]);
 }
 
 #[test]

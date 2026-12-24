@@ -719,9 +719,7 @@ fn moved_game(id: &str) {
     let moved = GameCopy::new(id).entries(plugin);
     let stats = db.merge_entries(&moved).unwrap();
     assert_eq!((stats.added, stats.removed), (0, 0), "{id}");
-    // Two loose Unreal files with the same key share one row.
-    let ids: BTreeSet<_> = rows.iter().map(|row| &row.id).collect();
-    assert_eq!(stats.preserved_translations, ids.len(), "{id}");
+    assert_eq!(stats.preserved_translations, rows.len(), "{id}");
 }
 
 macro_rules! matrix {

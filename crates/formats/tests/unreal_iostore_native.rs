@@ -681,7 +681,7 @@ fn native_injection_overlay_roundtrip_preserves_originals_and_native_paths() {
     assert_eq!(report.strings_written, 1, "{:?}", report.warnings);
     assert_eq!(
         report.files_written,
-        vec![f.dir.path().join("game_LOCUST_P.pak")]
+        vec![f.dir.path().join("game_zLOCUST_9999_P.pak")]
     );
     assert_eq!(fs::read(&f.toc).unwrap(), f.bytes);
     for (i, data) in f.partitions.iter().enumerate() {
@@ -717,7 +717,7 @@ fn native_injection_rejects_stale_values_and_forged_paths_without_output() {
         let report = plugin.inject(&f.toc, &entries).unwrap();
         assert_eq!(report.strings_written, 0);
         assert_eq!(report.strings_skipped, 1);
-        assert!(!f.dir.path().join("game_LOCUST_P.pak").exists());
+        assert!(!f.dir.path().join("game_zLOCUST_9999_P.pak").exists());
     }
     assert_eq!(fs::read(&f.toc).unwrap(), f.bytes);
 }
@@ -756,7 +756,7 @@ fn native_incremental_injection_preserves_previous_keys_and_resources() {
 #[test]
 fn native_reserved_suffix_input_does_not_overwrite_original_companion() {
     let f = Fixture::simple();
-    let toc = f.dir.path().join("game_LOCUST_P.utoc");
+    let toc = f.dir.path().join("game_zLOCUST_9999_P.utoc");
     fs::rename(&f.toc, &toc).unwrap();
     fs::rename(f.toc.with_extension("ucas"), toc.with_extension("ucas")).unwrap();
     let companion = toc.with_extension("pak");
@@ -767,7 +767,7 @@ fn native_reserved_suffix_input_does_not_overwrite_original_companion() {
             name: "Game/Config/DefaultGame.ini".into(),
             data: b"[Game]\nFixture=true\n".to_vec(),
         }],
-        "game_LOCUST_P.pak",
+        "game_zLOCUST_9999_P.pak",
     )
     .unwrap();
     fs::write(&companion, &companion_bytes).unwrap();

@@ -15,9 +15,9 @@ extends the original [companion-PAK workflow](UNREAL-IOSTORE.md).
 - Native resources and PAK resources share Locust's conventional whole-resource
   ranking. A same-stem PAK wins a tie; numbered patches and generated Locust PAKs
   retain their existing priority. This policy is not certified runtime mount order.
-- Translation writes a sibling `*_LOCUST_P.pak` using the real mapped virtual path.
+- Translation writes a sibling `*_zLOCUST_9999_P.pak` using the real mapped virtual path.
   UTOC/UCAS and original companion PAK bytes stay unchanged. Reserved-suffix input
-  names receive a separate `_NATIVE_LOCUST_P.pak` output to avoid a collision.
+  names receive a separate `_NATIVE_zLOCUST_9999_P.pak` output to avoid a collision.
   Output symlinks are rejected. Existing overlay resources and earlier translated
   keys are preserved while their namespace/key/source hash still matches.
 

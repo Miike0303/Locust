@@ -57,8 +57,8 @@ const HEURISTIC_PAK_MAX_BYTES: u64 = 8 * 1024 * 1024;
 ///   0: base (no `_P` suffix)
 ///   1: patch `*_P.pak`, conventional `*_N_P.pak` (`_1_P`, `_2_P`, `_10_P`
 ///      compared numerically so 10 > 2), and invented `*_P{n}.pak`
-///   2: Locust generated `*_LOCUST_P.pak` (always highest — QA policy, not a
-///      claim about engine mount order)
+///   2: Locust generated `*_zLOCUST_9999_P.pak`, and below it the
+///      `*_LOCUST_P.pak` that versions up to 0.3.0 wrote
 /// Equal rank: case-insensitive lexicographic filename, later wins.
 /// Unknown: custom mount order, encrypted/signed/IoStore, non-`_P` names.
 fn pak_override_key(path: &Path) -> (u8, i32, String) {
@@ -73,8 +73,8 @@ fn pak_override_key(path: &Path) -> (u8, i32, String) {
 }
 
 fn pak_patch_rank(stem: &str) -> (u8, i32) {
-    if stem.ends_with("_locust_p") {
-        return (2, 0);
+    if let Some((_, current)) = unreal_pak::strip_patch_suffix(stem) {
+        return (2, current.into());
     }
     // Conventional `*_N_P.pak` / bare `*_P.pak` (must strip trailing `_P` first
     // so `_10_P` is numeric 10, not a lexical tie at rank 0).
@@ -304,7 +304,7 @@ impl UnrealPlugin {
                     for (_ns, _key, value, _) in file.iter_entries() {
                         locres_values.insert(value.to_string());
                     }
-                    // file_path stays the pak; inject builds a sibling *_LOCUST_P.pak.
+                    // file_path stays the pak; inject builds a sibling *_zLOCUST_9999_P.pak.
                     let mut loc_entries = locres_to_entries(&file, file_path)?;
                     for e in &mut loc_entries {
                         // A pak carries one locres blob PER CULTURE with identical
@@ -888,19 +888,49 @@ fn patch_record_name(mount: &str, name: &str) -> std::result::Result<String, unr
     canonical_inner_name(path.strip_prefix(DEFAULT_MOUNT_POINT).unwrap_or(&path))
 }
 
-/// The patch pak that overrides `pak_path`.
-fn patch_output(pak_path: &Path) -> PathBuf {
+/// The patch pak that overrides `pak_path`. `is_source` tells the paks that rows
+/// come from. The patch of an older Locust version keeps its name, unless it is one
+/// of them: beside a new patch it would still show the texts that this one lacks.
+fn patch_output(pak_path: &Path, is_source: impl Fn(&Path) -> bool, infix: &str) -> PathBuf {
     let candidate = unreal_pak::patch_pak_path(pak_path);
     if candidate == pak_path {
+        // A source may itself use the reserved suffix. Never overwrite it.
         let stem = pak_path.file_stem().unwrap_or_default().to_string_lossy();
-        pak_path.with_file_name(format!("{stem}_NEXT_LOCUST_P.pak"))
-    } else {
-        candidate
+        return pak_path.with_file_name(format!("{stem}{infix}{}.pak", unreal_pak::PATCH_SUFFIX));
+    }
+    unreal_pak::old_patch_pak_path(pak_path)
+        .filter(|old| old.is_file() && !candidate.exists() && !is_source(old))
+        .unwrap_or(candidate)
+}
+
+fn push_once(warnings: &mut Vec<String>, warning: String) {
+    if !warnings.contains(&warning) {
+        warnings.push(warning);
+    }
+}
+
+/// An old name loses to the numbered patches of the game. Beside a new patch, the
+/// old one still shows the texts that the new one lacks.
+fn warn_about_old_patch(output: &Path, warnings: &mut Vec<String>) {
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+    let Some((base, _)) = unreal_pak::strip_patch_suffix(&stem) else {
+        return;
+    };
+    let old = output.with_file_name(format!("{base}{}.pak", unreal_pak::OLD_PATCH_SUFFIX));
+    if old.is_file() {
+        push_once(
+            warnings,
+            format!(
+                "{} is the patch of an older version of Locust. If the game does not show the new \
+                 translation, restore the game and inject again",
+                old.display()
+            ),
+        );
     }
 }
 
 /// Write one patch pak with the translated resources of all the base paks that it
-/// overrides: `Game.pak` and `Game_P.pak` share `Game_LOCUST_P.pak`. `sources` go
+/// overrides: `Game.pak` and `Game_P.pak` share `Game_zLOCUST_9999_P.pak`. `sources` go
 /// from the lowest override rank to the highest.
 fn write_patch_pak(
     out_path: &Path,
@@ -1006,7 +1036,48 @@ fn write_overlay(
     write_overlay_with(game_root, output, warnings, |file| {
         file.write_all(bytes)?;
         Ok(())
-    })
+    })?;
+    warn_about_old_patch(output, warnings);
+    warn_about_ignored_patch(output, warnings);
+    Ok(())
+}
+
+/// Some engines leave a lone patch pak out, and the game then shows its old text.
+fn warn_about_ignored_patch(output: &Path, warnings: &mut Vec<String>) {
+    let Some(files) = output
+        .parent()
+        .and_then(|paks| std::fs::read_dir(paks).ok())
+    else {
+        return;
+    };
+    let names: Vec<String> = files
+        .flatten()
+        .map(|file| file.file_name().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let lacks = |extension: &str| {
+        names.iter().any(|name| name.ends_with(extension))
+            && !output.with_extension(&extension[1..]).exists()
+    };
+    if lacks(".utoc") {
+        push_once(
+            warnings,
+            format!(
+                "this game uses IoStore containers: Unreal Engine 5.6 and later ignore {} because it \
+                 has no .utoc and .ucas files of its own. Check that the game shows the translation",
+                output.display()
+            ),
+        );
+    }
+    if lacks(".sig") {
+        push_once(
+            warnings,
+            format!(
+                "this game signs its PAK files: Unreal Engine can refuse {} because it has no .sig \
+                 file. Check that the game starts and shows the translation",
+                output.display()
+            ),
+        );
+    }
 }
 
 fn write_overlay_with(
@@ -1079,6 +1150,7 @@ fn inject_iostore_locres_patch(
     toc_path: &Path,
     game_root: &Path,
     entries: &[&StringEntry],
+    is_source: impl Fn(&Path) -> bool,
     warnings: &mut Vec<String>,
     skip_reasons: &mut std::collections::BTreeMap<String, usize>,
 ) -> Result<(usize, usize, Option<PathBuf>)> {
@@ -1109,15 +1181,7 @@ fn inject_iostore_locres_patch(
     }
     let mut files = std::collections::BTreeMap::<String, PakWriteFile>::new();
     let companion_path = toc_path.with_extension("pak");
-    let candidate = unreal_pak::patch_pak_path(&companion_path);
-    let out_path = if candidate == companion_path {
-        // An input container may itself use the reserved LOCUST_P suffix.
-        // Never overwrite that container's original companion PAK.
-        let stem = toc_path.file_stem().unwrap_or_default().to_string_lossy();
-        toc_path.with_file_name(format!("{stem}_NATIVE_LOCUST_P.pak"))
-    } else {
-        candidate
-    };
+    let out_path = patch_output(&companion_path, is_source, "_NATIVE");
     if std::fs::symlink_metadata(&out_path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(LocustError::ParseError {
             file: out_path.display().to_string(),
@@ -1692,6 +1756,17 @@ impl FormatPlugin for UnrealPlugin {
             }
         }
 
+        // The files of several cultures have the same keys. The last file keeps
+        // the plain ids, because its rows are the ones that older projects saved.
+        let mut ids = std::collections::HashSet::new();
+        for entry in all.iter_mut().rev() {
+            if !ids.insert(entry.id.clone()) {
+                let file = entry.file_path.strip_prefix(path);
+                let file = file.unwrap_or(&entry.file_path).to_string_lossy();
+                entry.id = format!("{}#{}", file.replace('\\', "/"), entry.id);
+            }
+        }
+
         // Shared conventional archive rank; a same-stem PAK wins a tie over its
         // TOC. This is Locust's deterministic resource policy, not engine mount QA.
         let mut archives: Vec<(PathBuf, bool)> = paks
@@ -1846,7 +1921,11 @@ impl FormatPlugin for UnrealPlugin {
                 && !is_iostore_toc(file_path)
             {
                 patches
-                    .entry(patch_output(file_path))
+                    .entry(patch_output(
+                        file_path,
+                        |pak| by_file.contains_key(pak),
+                        "_NEXT",
+                    ))
                     .or_default()
                     .push((file_path.as_path(), embedded));
             }
@@ -1944,6 +2023,7 @@ impl FormatPlugin for UnrealPlugin {
                         file_path,
                         game_lock.root(),
                         &embedded,
+                        |pak| by_file.contains_key(pak),
                         &mut warnings,
                         &mut skip_reasons,
                     ) {
@@ -2337,15 +2417,24 @@ mod tests {
         );
         assert!(
             pak_override_key(Path::new("Game_10_P.pak"))
-                < pak_override_key(Path::new("Game_LOCUST_P.pak"))
+                < pak_override_key(Path::new("Game_zLOCUST_9999_P.pak"))
         );
         assert!(
             pak_override_key(Path::new("Game_P2.pak"))
-                < pak_override_key(Path::new("Game_LOCUST_P.pak"))
+                < pak_override_key(Path::new("Game_zLOCUST_9999_P.pak"))
         );
         assert!(
-            pak_override_key(Path::new("aaa_LOCUST_P.pak"))
+            pak_override_key(Path::new("aaa_zLOCUST_9999_P.pak"))
                 > pak_override_key(Path::new("zzz.pak"))
+        );
+        // Locust 0.3.0 and older wrote this name.
+        assert!(
+            pak_override_key(Path::new("Game_99999_P.pak"))
+                < pak_override_key(Path::new("zzz_LOCUST_P.pak"))
+        );
+        assert!(
+            pak_override_key(Path::new("zzz_LOCUST_P.pak"))
+                < pak_override_key(Path::new("aaa_zLOCUST_9999_P.pak"))
         );
     }
 
@@ -2976,7 +3065,7 @@ mod tests {
         assert_eq!(report.files_modified, 1, "{report:?}");
         assert_eq!(
             report.files_written,
-            vec![dir.path().join("mixed_LOCUST_P.pak")]
+            vec![dir.path().join("mixed_zLOCUST_9999_P.pak")]
         );
         assert_eq!(
             report.skip_reasons.get("heuristic_target_too_large"),
@@ -3420,12 +3509,12 @@ mod tests {
             report
                 .files_written
                 .iter()
-                .any(|p| p.to_string_lossy().contains("_LOCUST_P.pak")),
+                .any(|p| p.to_string_lossy().contains("_zLOCUST_9999_P.pak")),
             "files_written={:?}",
             report.files_written
         );
 
-        let patch_path = paks.join("Game_LOCUST_P.pak");
+        let patch_path = paks.join("Game_zLOCUST_9999_P.pak");
         assert!(patch_path.is_file(), "missing {}", patch_path.display());
         let patch = fs::read(&patch_path).unwrap();
         let idx = read_index(&patch, "patch").unwrap();
