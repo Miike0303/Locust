@@ -132,6 +132,36 @@ test("only a changed model is saved", async () => {
   assert.deepEqual(h.saves, [{ providers: { openai: { model: "gpt-6.2-sol" } } }]);
 });
 
+test("every provider with a model has a model field that names the default", async () => {
+  const original = h.providers;
+  try {
+    const defaults = {
+      claude: "claude-haiku-4-5-20251001", deepseek: "deepseek-v4-flash", grok: "grok-4.6",
+      gemini: "gemini-2.5-flash", lmstudio: "qwen/qwen3-14b", ollama: "llama3.2",
+    };
+    h.providers = [...Object.keys(defaults), "deepl", "argos"].map(id => ({ ...original[0], id, name: id }));
+    const field = (id: string, name: string) => render().find(node => node.props?.id === `provider-${id}-${name}`);
+    for (const [id, model] of Object.entries(defaults)) assert.equal(field(id, "model")?.props.placeholder, model, id);
+    for (const id of ["deepl", "argos"]) assert.equal(field(id, "model"), undefined, id);
+
+    h.config.providers.ollama = { base_url: "http://192.168.1.5:11434" };
+    assert.equal(field("ollama", "base-url").props.defaultValue, "http://192.168.1.5:11434");
+    const address = field("lmstudio", "base-url");
+    assert.equal(address.props.placeholder, "http://localhost:1234");
+    for (const value of ["", " "]) await address.props.onBlur({ target: { value } });
+    assert.deepEqual(h.saves, []);
+    await address.props.onBlur({ target: { value: " http://localhost:4321 " } });
+    // An empty address is the default again.
+    await field("ollama", "base-url").props.onBlur({ target: { value: "" } });
+    assert.deepEqual(h.saves, [
+      { providers: { lmstudio: { base_url: "http://localhost:4321" } } },
+      { providers: { ollama: { base_url: "" } } },
+    ]);
+  } finally {
+    h.providers = original;
+  }
+});
+
 test("models that were shut down are not offered", () => {
   assert.ok(offeredModels().includes("gpt-6-luna"));
   assert.ok(!offeredModels().includes("gpt-4-turbo"));
