@@ -1474,7 +1474,7 @@ export const en = {
   "validate.kind.extra": "extra {placeholder}",
   "validate.kind.charLimit": "{actual} chars > limit {limit}",
   "validate.kind.binarySlot": "{actual} > {limit} bytes ({encoding})",
-  "validate.kind.unencodable": "The translation contains characters that cannot be encoded as {encoding}. Injection is refused; the original game and saved translation remain unchanged.",
+  "validate.kind.unencodable": "The translation contains characters that cannot be encoded as {encoding}. The game cannot store this text; the saved translation remains unchanged.",
   "detail.projectChanged": "The project changed. Return to the original project to save this draft.",
   "validate.kind.missingLabel": "Missing placeholder",
   "validate.kind.extraLabel": "Extra placeholder",

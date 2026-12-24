@@ -1450,7 +1450,7 @@ export const es: Record<keyof typeof en, string> = {
   "validate.kind.extra": "extra {placeholder}",
   "validate.kind.charLimit": "{actual} caracteres > límite {limit}",
   "validate.kind.binarySlot": "{actual} > {limit} bytes ({encoding})",
-  "validate.kind.unencodable": "La traducción contiene caracteres que no se pueden codificar en {encoding}. Se rechaza la inyección; el juego original y la traducción guardada permanecen intactos.",
+  "validate.kind.unencodable": "La traducción contiene caracteres que no se pueden codificar en {encoding}. El juego no puede guardar este texto; la traducción guardada permanece intacta.",
   "detail.projectChanged": "El proyecto cambió. Vuelva al proyecto original para guardar este borrador.",
   "validate.kind.missingLabel": "Falta marcador",
   "validate.kind.extraLabel": "Marcador adicional",

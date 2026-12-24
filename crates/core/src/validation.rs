@@ -117,6 +117,29 @@ pub fn unencodable_translation_issue(entry: &StringEntry) -> Option<ValidationIs
     })
 }
 
+/// The same diagnosis for the engines that leave out the texts that Shift-JIS lacks
+/// (no ñ, á, ¿) and write the others: Wolf RPG and GsWin.
+fn shift_jis_skip_issue(entry: &StringEntry) -> Option<ValidationIssue> {
+    let translation = entry.translation.as_deref()?;
+    let is =
+        |key: &str, value: &str| entry.metadata.get(key).and_then(|v| v.as_str()) == Some(value);
+    let slot = is("binary_slot", "sjis");
+    if !slot && !is("format_id", "gswin") {
+        return None;
+    }
+    let (bytes, _, unmappable) = encoding_rs::SHIFT_JIS.encode(translation);
+    // Wolf RPG also refuses what would come back as another character.
+    let changed = slot && encoding_rs::SHIFT_JIS.decode(&bytes).0 != translation;
+    (unmappable || changed).then(|| ValidationIssue {
+        entry_id: entry.id.clone(),
+        kind: ValidationKind::UnencodableTranslation {
+            encoding: "Shift-JIS".into(),
+        },
+        message: "the game stores its text as Shift-JIS, which lacks a character of this translation; injection leaves the text out".into(),
+        source: None,
+    })
+}
+
 /// Effective per-entry binary capacity. A pivot records an explicit immutable
 /// value; older/non-pivot rows derive it from the physical injection source.
 /// Grouped Unity locale/CSV rows intentionally have no per-cell capacity
@@ -723,9 +746,7 @@ impl Validator {
 
         // Representability is independent of binary-slot capacity and never
         // changes the semantic translation or its immutable pivot provenance.
-        if let Some(issue) = unencodable_translation_issue(entry) {
-            issues.push(issue);
-        }
+        issues.extend(unencodable_translation_issue(entry).or_else(|| shift_jis_skip_issue(entry)));
 
         // Check 5 — Binary inject slot (Unity UTF-8 / Unreal UTF-16LE / Wolf SJIS)
         if !translation.is_empty() {
@@ -1054,6 +1075,34 @@ mod tests {
             );
             assert_eq!(utf16_byte_len(text), expected, "{text:?}");
         }
+    }
+
+    #[test]
+    fn text_that_a_shift_jis_game_cannot_hold_is_an_issue() {
+        let issues = |format: &str, slot: Option<&str>, translation: &str| {
+            let mut row = StringEntry::new("row", "はい、行きましょう。", "Data.dat".into())
+                .with_format_id(format);
+            if let Some(slot) = slot {
+                row.metadata
+                    .insert("binary_slot".into(), serde_json::json!(slot));
+            }
+            row.translation = Some(translation.into());
+            Validator::validate_entry(&row)
+                .into_iter()
+                .filter(|issue| {
+                    matches!(&issue.kind, ValidationKind::UnencodableTranslation { encoding }
+                        if encoding == "Shift-JIS")
+                })
+                .count()
+        };
+        assert_eq!(issues("wolf-rpg", Some("sjis"), "¿Vamos?"), 1);
+        assert_eq!(issues("wolf-rpg", Some("sjis"), "Vamos"), 0);
+        // Shift-JIS turns the yen sign into a backslash.
+        assert_eq!(issues("wolf-rpg", Some("sjis"), "100¥"), 1);
+        assert_eq!(issues("gswin", None, "Buenos días"), 1);
+        assert_eq!(issues("gswin", None, "はい"), 0);
+        assert_eq!(issues("unity", Some("utf8"), "¿Vamos?"), 0);
+        assert_eq!(issues("renpy", None, "¿Vamos?"), 0);
     }
 
     #[test]

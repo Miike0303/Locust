@@ -714,6 +714,8 @@ impl FormatPlugin for GsWinPlugin {
         // An id names a record of this archive; it never selects a file.
         let prefix = format!("{archive_name}/");
         let mut by_script: HashMap<&str, RecordParts<'_>> = HashMap::new();
+        // The texts that are left out, by reason.
+        let mut refused: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for entry in entries {
             match Self::locate(&entry.id, &prefix) {
                 Some((script, record, part)) => by_script
@@ -722,7 +724,7 @@ impl FormatPlugin for GsWinPlugin {
                     .entry(record)
                     .or_default()
                     .push((part, entry)),
-                None => report.skip("target_missing", 1),
+                None => refused.entry("target_missing").or_default().push(&entry.id),
             }
         }
 
@@ -744,7 +746,8 @@ impl FormatPlugin for GsWinPlugin {
                     Some((role, index, decode_text(&script.strings[index])?))
                 });
                 let Some((role, index, current)) = current else {
-                    report.skip("target_missing", parts.len());
+                    let ids = parts.iter().map(|(_, entry)| entry.id.as_str());
+                    refused.entry("target_missing").or_default().extend(ids);
                     continue;
                 };
                 let speaker = split_speaker(&current).filter(|_| role == Role::Message);
@@ -763,12 +766,12 @@ impl FormatPlugin for GsWinPlugin {
                         (Part::Name, Some(name)) => name,
                         (Part::Line, Some(_)) | (Part::Whole, None) => &mut line,
                         _ => {
-                            report.skip("target_missing", 1);
+                            refused.entry("target_missing").or_default().push(&entry.id);
                             continue;
                         }
                     };
                     if *target != entry.source {
-                        report.skip("source_changed", 1);
+                        refused.entry("source_changed").or_default().push(&entry.id);
                         continue;
                     }
                     if translation == entry.source {
@@ -779,11 +782,14 @@ impl FormatPlugin for GsWinPlugin {
                     if translation.contains("#F")
                         || (part == Part::Name && translation.contains(['\n', '】']))
                     {
-                        report.skip("control_codes_changed", 1);
+                        refused
+                            .entry("control_codes_changed")
+                            .or_default()
+                            .push(&entry.id);
                         continue;
                     }
                     if encode_text(translation).is_none() {
-                        report.skip("unencodable", 1);
+                        refused.entry("unencodable").or_default().push(&entry.id);
                         continue;
                     }
                     *target = translation.to_owned();
@@ -810,13 +816,30 @@ impl FormatPlugin for GsWinPlugin {
                 changed = true;
             }
         }
-        let unmatched: usize = by_script
+        let unmatched: Vec<&str> = by_script
             .values()
-            .flat_map(|records| records.values())
-            .map(Vec::len)
-            .sum();
-        if unmatched > 0 {
-            report.skip("target_missing", unmatched);
+            .flat_map(|records| records.values().flatten())
+            .map(|(_, entry)| entry.id.as_str())
+            .collect();
+        if !unmatched.is_empty() {
+            let missing = refused.entry("target_missing").or_default();
+            missing.extend(unmatched);
+        }
+        for (reason, mut ids) in refused {
+            let why = match reason {
+                "unencodable" => "Shift-JIS lacks a character of the translation",
+                "control_codes_changed" => "the translation changes the frame of the name",
+                "source_changed" => "the game now has another text there",
+                _ => "they are not in the archive",
+            };
+            ids.sort_unstable();
+            let more = if ids.len() > 5 { ", ..." } else { "" };
+            report.skip(reason, ids.len());
+            report.warnings.push(format!(
+                "{} text(s) not written, {why}: {}{more}",
+                ids.len(),
+                ids[..ids.len().min(5)].join(", ")
+            ));
         }
 
         if changed {
@@ -1085,6 +1108,16 @@ mod tests {
         assert_eq!(report.skip_reasons["control_codes_changed"], 1);
         assert_eq!(report.skip_reasons["source_changed"], 1);
         assert_eq!(report.skip_reasons["target_missing"], 2);
+        assert_eq!(report.warnings.len(), 4, "{:?}", report.warnings);
+        for (id, reason) in [
+            (&rows[2].id, "Shift-JIS"),
+            (&rows[1].id, "frame"),
+            (&rows[3].id, "another text"),
+            (&"Image.dat/S01#0".to_string(), "not in the archive"),
+        ] {
+            let named = |w: &&String| w.contains(id.as_str()) && w.contains(reason);
+            assert_eq!(report.warnings.iter().filter(named).count(), 1, "{id}");
+        }
         assert_eq!(
             std::fs::read(dir.path().join("System.dat")).unwrap(),
             sample_archive()
