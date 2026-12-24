@@ -191,3 +191,22 @@ fn a_store_in_use_never_loses_the_backup_before_the_record() {
         assert_undone(root);
     }
 }
+
+/// A launcher script that loses its executable bit does not start any more.
+#[cfg(unix)]
+#[test]
+fn installing_and_undoing_keep_the_permissions_of_a_game_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = game();
+    let root = dir.path();
+    let story = root.join("story.txt");
+    let mode = || fs::metadata(&story).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&story, fs::Permissions::from_mode(0o755)).unwrap();
+    install(root);
+    assert_eq!(mode(), 0o755);
+    // The undo restores the permissions of the original too.
+    fs::set_permissions(&story, fs::Permissions::from_mode(0o600)).unwrap();
+    rollback(root, RollbackOptions::default()).unwrap();
+    assert_undone(root);
+    assert_eq!(mode(), 0o755);
+}

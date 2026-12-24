@@ -1314,7 +1314,7 @@ impl Operation {
         let mut seen = BTreeSet::new();
         for (index, change) in plan.files.iter().enumerate() {
             let rel = safe_game_rel(&change.path)?;
-            if !seen.insert(change.path.to_lowercase())
+            if !seen.insert(output_key(&rel))
                 || !valid_hash(&change.result)
                 || change.original.as_ref().is_some_and(|v| !valid_hash(v))
             {
@@ -1335,7 +1335,8 @@ impl Operation {
         let mut seen_dirs = BTreeSet::new();
         for dir in &plan.created_dirs {
             let rel = safe_game_rel(dir)?;
-            if !seen_dirs.insert(dir.to_lowercase()) || seen.contains(&dir.to_lowercase()) {
+            let key = output_key(&rel);
+            if seen.contains(&key) || !seen_dirs.insert(key) {
                 return Err(error("invalid duplicate recovery directory"));
             }
             ensure_no_links(&self.root, &rel)?;
@@ -1682,27 +1683,10 @@ fn run_with_mode_hook<B, T>(
         let _ = cleanup_work(&operation);
         return Err(error("game changed while staging an unchanged injection; no output installed and backup retained"));
     }
-    // Validate every target and all original bytes before activating the plan.
-    operation.plan()?;
-    for change in &plan.files {
-        let current = inspect_target(root, &change.path)?;
-        if current != change.original || current.as_ref().is_some_and(|f| f.readonly) {
-            operation.set_phase(Phase::Aborted)?;
-            let _ = cleanup_work(&operation);
-            return Err(error(format!(
-                "game changed while staging injection: {}; no output installed",
-                change.path
-            )));
-        }
-    }
-    for directory in &plan.created_dirs {
-        if root.join(safe_game_rel(directory)?).try_exists()? {
-            operation.set_phase(Phase::Aborted)?;
-            let _ = cleanup_work(&operation);
-            return Err(error(format!(
-                "directory appeared while staging injection: {directory}"
-            )));
-        }
+    if let Err(refused) = check_before_install(&operation, &plan) {
+        operation.set_phase(Phase::Aborted)?;
+        let _ = cleanup_work(&operation);
+        return Err(refused);
     }
     operation.set_phase(Phase::Applying)?;
     hook(Step::PlanPublished)?;
@@ -1780,6 +1764,29 @@ fn run_with_mode_hook<B, T>(
         display_path(&operation.directory.join("originals")).display()
     ));
     Ok((backup, report, recorded))
+}
+
+/// Validate every target and all original bytes before activating the plan.
+fn check_before_install(operation: &Operation, plan: &Plan) -> Result<()> {
+    let root = &operation.root;
+    operation.plan()?;
+    for change in &plan.files {
+        let current = inspect_target(root, &change.path)?;
+        if current != change.original || current.as_ref().is_some_and(|f| f.readonly) {
+            return Err(error(format!(
+                "game changed while staging injection: {}; no output installed",
+                change.path
+            )));
+        }
+    }
+    for directory in &plan.created_dirs {
+        if root.join(safe_game_rel(directory)?).try_exists()? {
+            return Err(error(format!(
+                "directory appeared while staging injection: {directory}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The store directory and the game folder its records must name.
@@ -1889,7 +1896,7 @@ fn write_files_with_hook(
             .ok_or_else(|| error("non-UTF-8 game path"))?
             .replace('\\', "/");
         let relative = safe_game_rel(&raw)?;
-        if !paths.insert(raw.to_lowercase()) {
+        if !paths.insert(output_key(&relative)) {
             return Err(error("duplicate prepared game file"));
         }
         let original = inspect_target(root, &raw)?
