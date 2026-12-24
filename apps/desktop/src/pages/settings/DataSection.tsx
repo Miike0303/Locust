@@ -149,8 +149,8 @@ export default function DataSection() {
         restoring = true;
         setRestoringId(id);
         const report = await restoreBackup(id);
-        // Core writes every inventoried file, including those already identical.
-        const restored = report.replaced.length + report.recreated.length + report.identical.length;
+        // The identical files were not written.
+        const restored = report.replaced.length + report.recreated.length;
         if (report.kept.length > 0) {
           setRestoreResult({ id, restored, kept: report.kept });
           // The list above is lost when the user leaves this page meanwhile.
