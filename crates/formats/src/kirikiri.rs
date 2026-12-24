@@ -708,7 +708,8 @@ fn kag_lines(text: &str) -> Vec<(usize, &str)> {
 
 enum KagSlotKind {
     Dialogue,
-    Attribute(Option<u8>),
+    Name(Option<u8>),
+    Choice(Option<u8>),
 }
 
 struct KagSlot {
@@ -734,13 +735,20 @@ fn unescape_attribute(raw: &str) -> String {
     out
 }
 
-fn display_attribute(tag: &str) -> Option<&'static str> {
-    if tag.eq_ignore_ascii_case("name") {
-        Some("text")
-    } else if tag.eq_ignore_ascii_case("name_w") {
-        Some("n")
-    } else {
-        None
+type SlotKind = fn(Option<u8>) -> KagSlotKind;
+
+/// The attributes that show their value: the names and the choices of KAG's
+/// common macros (`SELECT_CENTER text="..." tag_1="*a" sel_1="..."`).
+fn display_attributes(tag: &str) -> (&'static [&'static str], SlotKind) {
+    match tag.to_ascii_lowercase().as_str() {
+        "name" => (&["text"], KagSlotKind::Name),
+        "name_w" | "name_m" => (&["n"], KagSlotKind::Name),
+        "selhead" | "seladd" => (&["text"], KagSlotKind::Choice),
+        "select_center" => (
+            &["text", "sel_1", "sel_2", "sel_3", "sel_4", "sel_5"],
+            KagSlotKind::Choice,
+        ),
+        _ => (&[], KagSlotKind::Name),
     }
 }
 
@@ -751,9 +759,10 @@ fn attribute_slots(
     no: usize,
     base: usize,
 ) -> Vec<KagSlot> {
-    let Some(wanted) = display_attribute(tag.name) else {
+    let (wanted, kind) = display_attributes(tag.name);
+    if wanted.is_empty() {
         return Vec::new();
-    };
+    }
     let bytes = line.as_bytes();
     let mut i = tag.attrs_start;
     let mut found = Vec::new();
@@ -802,26 +811,31 @@ fn attribute_slots(
         if quote.is_some() {
             i += 1;
         }
-        if key.eq_ignore_ascii_case(wanted) {
-            // Duplicate attributes are ambiguous, even if one is an expression.
-            let value = unescape_attribute(&line[start..end]);
-            found.push((start, end, quote, expression, value));
+        if let Some(wanted) = wanted.iter().find(|name| key.eq_ignore_ascii_case(name)) {
+            let source = unescape_attribute(&line[start..end]);
+            let literal = !expression && !source.starts_with(['&', '%']);
+            let slot = KagSlot {
+                locator: format!("kag:{no}:attr:{ordinal}:{wanted}"),
+                start: base + start,
+                end: base + end,
+                source,
+                kind: kind(quote),
+            };
+            found.push((literal, slot));
         }
     }
-    if found.len() != 1 {
-        return Vec::new();
+    // Duplicate attributes are ambiguous, even if one is an expression.
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for (_, slot) in &found {
+        *uses.entry(slot.locator.clone()).or_default() += 1;
     }
-    let (start, end, quote, expression, source) = found.pop().unwrap();
-    if expression || source.starts_with(['&', '%']) || source.trim().is_empty() {
-        return Vec::new();
-    }
-    vec![KagSlot {
-        locator: format!("kag:{no}:attr:{ordinal}:{wanted}"),
-        start: base + start,
-        end: base + end,
-        source,
-        kind: KagSlotKind::Attribute(quote),
-    }]
+    found
+        .into_iter()
+        .filter(|(literal, slot)| {
+            *literal && uses[&slot.locator] == 1 && !slot.source.trim().is_empty()
+        })
+        .map(|(_, slot)| slot)
+        .collect()
 }
 
 fn kag_slots(text: &str) -> Vec<KagSlot> {
@@ -891,7 +905,8 @@ fn extract_lines_from_text(text: &str, rel: &str, file_path: PathBuf) -> Vec<Str
             );
             entry.tags = vec![match slot.kind {
                 KagSlotKind::Dialogue => "dialogue",
-                KagSlotKind::Attribute(_) => "speaker",
+                KagSlotKind::Name(_) => "speaker",
+                KagSlotKind::Choice(_) => "choice",
             }
             .into()];
             entry
@@ -1111,7 +1126,7 @@ fn script_row_edits<'a>(
         ));
     }
     match slot.kind {
-        KagSlotKind::Attribute(quote) => {
+        KagSlotKind::Name(quote) | KagSlotKind::Choice(quote) => {
             if translation.trim().is_empty() || translation.starts_with(['&', '%']) {
                 return Err(reject(
                     "invalid_translation",
@@ -1931,9 +1946,17 @@ impl FormatPlugin for KirikiriPlugin {
         let mut readable: Vec<(String, PathBuf, String)> = Vec::new();
         let mut budget = DecodeBudget::new(MAX_SCRIPT_BYTES);
 
+        let mut undecoded = None;
         for (rel, fpath) in &loose_cands {
             let bytes = std::fs::read(fpath)?;
-            let decoded = decode_ks_bytes(&bytes, rel)?;
+            let decoded = match decode_ks_bytes(&bytes, rel) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    skipped_scripts.push((rel.clone(), error.to_string()));
+                    undecoded.get_or_insert(error);
+                    continue;
+                }
+            };
             if !looks_like_readable_ks(&decoded.text) {
                 skipped_scripts.push((rel.clone(), "decoded to non-script bytes".to_string()));
                 continue;
@@ -1972,6 +1995,10 @@ impl FormatPlugin for KirikiriPlugin {
                     ));
                 }
             }
+        }
+
+        if let Some(error) = undecoded.filter(|_| readable.is_empty()) {
+            return Err(error);
         }
 
         let readable_rels: Vec<String> = readable.iter().map(|(r, _, _)| r.clone()).collect();
@@ -2908,6 +2935,66 @@ This is narration.\r\n\
         }
         let arbitrary = "[macro name=private][jump storage=id text=private][name text=\"%n\"][NAME_W n=&f.name][name text=one text=two]\n";
         assert!(extract_lines_from_text(arbitrary, "story.ks", "story.ks".into()).is_empty());
+    }
+
+    #[test]
+    fn choices_and_every_kind_of_name_are_offered() {
+        let text = "[NAME_M n=\"長老\"]\n[selhead text=\"What will I do today?\"]\n[seladd text=\"Go home\" target=\"*S001h_02\"]\n[SELECT_CENTER text=\"My aim\" file_1=\"a.ks\" tag_1=\"*a_01\" sel_1=\"Save \\'em\" file_2=\"b.ks\" tag_2=\"*b_02\" sel_2=\"Run\" sel_3=\"\"]\n[SELECT_CENTER text=one text=two sel_1=Stay]\n";
+        let mut rows = extract_lines_from_text(text, "story.ks", "story.ks".into());
+        let found: Vec<_> = rows
+            .iter()
+            .map(|row| (row.id.as_str(), row.source.as_str(), row.tags[0].as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("story.ks#kag:1:attr:0:n", "長老", "speaker"),
+                (
+                    "story.ks#kag:2:attr:0:text",
+                    "What will I do today?",
+                    "choice"
+                ),
+                ("story.ks#kag:3:attr:0:text", "Go home", "choice"),
+                ("story.ks#kag:4:attr:0:text", "My aim", "choice"),
+                ("story.ks#kag:4:attr:0:sel_1", "Save \\'em", "choice"),
+                ("story.ks#kag:4:attr:0:sel_2", "Run", "choice"),
+                // The other attribute of this tag is given twice.
+                ("story.ks#kag:5:attr:0:sel_1", "Stay", "choice"),
+            ]
+        );
+        for row in &mut rows {
+            row.translation = Some(format!("Sí \"{}\"", row.source));
+        }
+        let refs: Vec<_> = rows.iter().collect();
+        let (after, written) = apply_translations(text.as_bytes(), "story.ks", &refs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(written, 7);
+        let after = String::from_utf8(after).unwrap();
+        assert!(after.contains("[seladd text=\"Sí `\"Go home`\"\" target=\"*S001h_02\"]"));
+        let again: Vec<_> = extract_lines_from_text(&after, "story.ks", "story.ks".into())
+            .into_iter()
+            .map(|row| (row.id, row.source))
+            .collect();
+        let expected: Vec<_> = rows
+            .into_iter()
+            .map(|row| (row.id, row.translation.unwrap()))
+            .collect();
+        assert_eq!(again, expected);
+    }
+
+    #[test]
+    fn an_unreadable_loose_script_does_not_stop_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("story.ks"), "Hello world.[p]\n").unwrap();
+        fs::write(dir.path().join("bad.ks"), [0xFE, 0xFE, 0x07, 0xFF, 0xFE]).unwrap();
+        let extraction = KirikiriPlugin::new()
+            .extract_with_diagnostics(dir.path())
+            .unwrap();
+        assert_eq!(extraction.entries.len(), 1);
+        assert!(!extraction.complete);
+        assert_eq!(extraction.warnings.len(), 1);
+        assert!(extraction.warnings[0].contains("bad.ks"));
     }
 
     #[test]
