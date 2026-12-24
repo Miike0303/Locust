@@ -38,7 +38,7 @@ still requires a compatible external exporter or future native decoding.
   companion TOC, gives an actionable error. It recommends opening the complete game
   folder or exporting LocRes with UnrealPak/a compatible tool; it explicitly does
   not claim the game contains no text.
-- Translation output remains the existing sibling `*_LOCUST_P.pak`. No UTOC/UCAS
+- Translation output remains the existing sibling `*_zLOCUST_9999_P.pak`. No UTOC/UCAS
   content is rewritten; successful extraction is not proof of runtime mounting.
 
 Header layout/magic were checked against the original

@@ -910,30 +910,65 @@ pub fn write_patch_pak_matching(
 /// Default mount point used by UE content paks.
 pub const DEFAULT_MOUNT_POINT: &str = "../../../";
 
-/// Suggest patch pak path beside `base_pak_path`: `<stem>_LOCUST_P.pak`.
+/// How the names of the patch paks that Locust writes end. The engine mounts the
+/// patch with the highest number before `_P` on top, and up to 4.19 the one with
+/// the last name in alphabetical order. The patches that the game came with, such
+/// as `Game_P.pak` or `Game_2_P.pak`, must lose both ways.
+pub const PATCH_SUFFIX: &str = "_zLOCUST_9999_P";
+/// The same in Locust 0.3.0 and older. `Game_P.pak` and any number win over it.
+pub const OLD_PATCH_SUFFIX: &str = "_LOCUST_P";
+
+/// `name` without the ending of a patch that Locust wrote, and whether that is
+/// the current ending.
+pub fn strip_patch_suffix(stem: &str) -> Option<(&str, bool)> {
+    [(PATCH_SUFFIX, true), (OLD_PATCH_SUFFIX, false)]
+        .into_iter()
+        .find_map(|(suffix, current)| {
+            let at = stem.len().checked_sub(suffix.len())?;
+            let end = stem.get(at..)?;
+            end.eq_ignore_ascii_case(suffix)
+                .then(|| (&stem[..at], current))
+        })
+}
+
+/// The patch pak that Locust 0.3.0 and older wrote for `base_pak_path`.
+pub fn old_patch_pak_path(base_pak_path: &Path) -> Option<std::path::PathBuf> {
+    let stem = base_pak_path.file_stem()?.to_str()?;
+    if strip_patch_suffix(stem).is_some() {
+        return None;
+    }
+    let stem = stem.strip_suffix("_P").unwrap_or(stem);
+    Some(base_pak_path.with_file_name(format!("{stem}{OLD_PATCH_SUFFIX}.pak")))
+}
+
+/// Suggest patch pak path beside `base_pak_path`: `<stem>` and [`PATCH_SUFFIX`].
 /// A generated Locust patch is rewritten in place so re-inject does not nest
-/// `Game_LOCUST_LOCUST_P.pak`.
+/// the suffix.
 pub fn patch_pak_path(base_pak_path: &Path) -> std::path::PathBuf {
     let parent = base_pak_path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = base_pak_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("patch.pak");
-    if file_name.to_ascii_lowercase().ends_with("_locust_p.pak") {
-        return base_pak_path.to_path_buf();
-    }
     let stem = base_pak_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("patch");
-    // Strip existing _P suffix to avoid Game_P_LOCUST_P.pak nesting noise.
-    let stem = stem.strip_suffix("_P").unwrap_or(stem);
-    parent.join(format!("{stem}_LOCUST_P.pak"))
+    let stem = match strip_patch_suffix(stem) {
+        Some((_, true)) => return base_pak_path.to_path_buf(),
+        Some((stem, false)) => stem,
+        // `Game.pak` and its patches `Game_P.pak` and `Game_2_P.pak` share one.
+        None => match stem.strip_suffix("_P") {
+            Some(patch) => match patch.rsplit_once('_') {
+                Some((base, number)) if number.parse::<u32>().is_ok() => base,
+                _ => patch,
+            },
+            None => stem,
+        },
+    };
+    parent.join(format!("{stem}{PATCH_SUFFIX}.pak"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn sha1_empty_known_vector() {
@@ -1075,7 +1110,7 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap()
-            .ends_with("_LOCUST_P.pak"));
+            .ends_with("_zLOCUST_9999_P.pak"));
         assert!(out
             .file_name()
             .unwrap()
@@ -1084,15 +1119,53 @@ mod tests {
             .starts_with("Game-WindowsNoEditor"));
     }
 
+    /// `IPlatformFilePak.cpp` adds 100 to the order of `*_P.pak`, and 100 more
+    /// for each step of the number before `_P` from 4.21 on. The name decides a
+    /// tie: the files are sorted in descending order, without regard to case.
+    #[test]
+    fn the_patch_is_mounted_above_the_patches_of_the_game() {
+        let order = |path: &Path, reads_number: bool| {
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            let patch = stem.strip_suffix("_P");
+            let number = patch
+                .and_then(|prefix| prefix.rsplit_once('_')?.1.parse::<u32>().ok())
+                .filter(|number| reads_number && *number >= 1);
+            (
+                patch.map_or(0, |_| 100 * (number.unwrap_or(0) + 1)),
+                stem.to_ascii_lowercase(),
+            )
+        };
+        for base in ["Game-WindowsNoEditor", "pakchunk0-Windows"] {
+            let named = |end: &str| PathBuf::from(format!("/Paks/{base}{end}.pak"));
+            let of_the_game = ["", "_P", "_0_P", "_1_P", "_2_P", "_30_P"].map(named);
+            for source in &of_the_game {
+                let patch = patch_pak_path(source);
+                for other in of_the_game.iter().chain([&named("_LOCUST_P")]) {
+                    for reads_number in [false, true] {
+                        assert!(
+                            order(&patch, reads_number) > order(other, reads_number),
+                            "{patch:?} {other:?} {reads_number}"
+                        );
+                    }
+                }
+            }
+        }
+        // A patch that Locust 0.3.0 or older wrote gives way to the new name.
+        assert_eq!(
+            patch_pak_path(Path::new("/Paks/Game_LOCUST_P.pak")),
+            patch_pak_path(Path::new("/Paks/Game.pak"))
+        );
+    }
+
     #[test]
     fn patch_pak_path_locust_rewrites_in_place() {
-        let p = Path::new("/game/Content/Paks/Game_LOCUST_P.pak");
+        let p = Path::new("/game/Content/Paks/Game_zLOCUST_9999_P.pak");
         let out = patch_pak_path(p);
         assert_eq!(out, p);
         let from_p = patch_pak_path(Path::new("/game/Content/Paks/Game_P.pak"));
         assert_eq!(
             from_p.file_name().unwrap().to_str().unwrap(),
-            "Game_LOCUST_P.pak"
+            "Game_zLOCUST_9999_P.pak"
         );
     }
 

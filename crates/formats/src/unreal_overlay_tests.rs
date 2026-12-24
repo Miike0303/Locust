@@ -5,7 +5,7 @@ use std::fs;
 fn partial_stage_write_failure_preserves_original_and_unrelated_sentinels() {
     let root = tempfile::tempdir().unwrap();
     let lock = GameLock::acquire(root.path()).unwrap();
-    let output = root.path().join("Game_LOCUST_P.pak");
+    let output = root.path().join("Game_zLOCUST_9999_P.pak");
     fs::write(&output, b"exact old overlay").unwrap();
     let sibling = output.with_extension("pak.locust-old");
     fs::write(&sibling, b"unrelated sibling").unwrap();
@@ -32,7 +32,7 @@ fn partial_stage_write_failure_preserves_original_and_unrelated_sentinels() {
 fn installation_failure_restores_original_without_claiming_foreign_files() {
     let root = tempfile::tempdir().unwrap();
     let lock = GameLock::acquire(root.path()).unwrap();
-    let output = root.path().join("Game_LOCUST_P.pak");
+    let output = root.path().join("Game_zLOCUST_9999_P.pak");
     fs::write(&output, b"original exact overlay").unwrap();
     let stage = StagingDir::create_prepared(root.path()).unwrap();
     // Missing staged input makes the shared installation fail after the old
@@ -48,7 +48,7 @@ fn installation_failure_restores_original_without_claiming_foreign_files() {
 fn directory_destination_rejection_preserves_recursive_content() {
     let root = tempfile::tempdir().unwrap();
     let lock = GameLock::acquire(root.path()).unwrap();
-    let output = root.path().join("Game_LOCUST_P.pak");
+    let output = root.path().join("Game_zLOCUST_9999_P.pak");
     fs::create_dir(&output).unwrap();
     fs::write(output.join("sentinel"), b"user directory content").unwrap();
     assert!(write_overlay(lock.root(), &output, b"replacement", &mut Vec::new()).is_err());
@@ -66,7 +66,7 @@ fn output_symlink_is_rejected_without_touching_its_target() {
     let lock = GameLock::acquire(root.path()).unwrap();
     let target = root.path().join("unrelated");
     fs::write(&target, b"symlink target bytes").unwrap();
-    let output = root.path().join("Game_LOCUST_P.pak");
+    let output = root.path().join("Game_zLOCUST_9999_P.pak");
     #[cfg(windows)]
     let result = std::os::windows::fs::symlink_file(&target, &output);
     #[cfg(unix)]
@@ -82,4 +82,34 @@ fn output_symlink_is_rejected_without_touching_its_target() {
         .file_type()
         .is_symlink());
     assert_eq!(fs::read(target).unwrap(), b"symlink target bytes");
+}
+
+/// Both look like an untranslated game, so the report has to name the cause.
+#[test]
+fn a_patch_that_the_engine_can_ignore_is_reported() {
+    for (file, expected) in [
+        ("Game.pak", None),
+        ("global.utoc", Some("5.6")),
+        ("Game.sig", Some(".sig")),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(file), b"x").unwrap();
+        let output = root.path().join("Game_zLOCUST_9999_P.pak");
+        let mut warnings = Vec::new();
+        write_overlay(
+            &root.path().canonicalize().unwrap(),
+            &output,
+            b"patch",
+            &mut warnings,
+        )
+        .unwrap();
+        assert_eq!(
+            warnings.len(),
+            usize::from(expected.is_some()),
+            "{warnings:?}"
+        );
+        if let Some(expected) = expected {
+            assert!(warnings[0].contains(expected), "{warnings:?}");
+        }
+    }
 }

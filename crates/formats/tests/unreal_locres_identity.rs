@@ -34,6 +34,54 @@ fn loose(root: &Path, rows: &[(&str, &str, &str, u32)]) -> std::path::PathBuf {
     path
 }
 
+/// Every culture has a file with the same keys.
+#[test]
+fn loose_files_of_several_cultures_keep_their_own_rows() {
+    let game = tempfile::tempdir().unwrap();
+    let texts = [
+        ("de", "Neues Spiel"),
+        ("en", "New game"),
+        ("ja", "ニューゲーム"),
+    ];
+    let file = |culture: &str| {
+        let folder = game.path().join("Content/Localization/Game").join(culture);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    for (culture, text) in texts {
+        loose(&file(culture), &[("menu", "start", text, 7)]);
+    }
+    let plugin = UnrealPlugin::new();
+    let mut rows = plugin.extract(game.path()).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.id.as_str(), row.source.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "Content/Localization/Game/de/Game.locres#menu/start",
+                texts[0].1
+            ),
+            (
+                "Content/Localization/Game/en/Game.locres#menu/start",
+                texts[1].1
+            ),
+            // Projects saved before only have this row, with this id.
+            ("menu/start", texts[2].1),
+        ]
+    );
+    for row in &mut rows {
+        row.translation = Some(format!("ES {}", row.source));
+    }
+    let report = plugin.inject(game.path(), &rows).unwrap();
+    assert_eq!((report.strings_written, report.strings_skipped), (3, 0));
+    for (culture, text) in texts {
+        let written = LocresFile::parse_path(&file(culture).join("Game.locres")).unwrap();
+        let values: Vec<_> = written.iter_entries().map(|entry| entry.2).collect();
+        assert_eq!(values, [format!("ES {text}")]);
+    }
+}
+
 #[test]
 fn loose_slash_collisions_have_distinct_ids_and_translate_each_tuple() {
     let dir = tempfile::tempdir().unwrap();
@@ -378,7 +426,7 @@ fn all_container_paths_reject_exact_duplicates_and_report_every_old_project_row(
         assert_eq!(report.strings_skipped, 2, "{kind}: {:?}", report.warnings);
         assert!(report.files_written.is_empty());
         assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(!dir.path().join("game_LOCUST_P.pak").exists());
+        assert!(!dir.path().join("game_zLOCUST_9999_P.pak").exists());
     }
 }
 

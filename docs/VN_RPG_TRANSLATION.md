@@ -69,7 +69,7 @@ locust patch-rollback "<clean_game_copy>"   # restores .locust/backup
 **Phase-2 apply / real-game notes (copies or patch paks, mock or equal-length where
 needed):** RPG Maker MV, MZ, XP/VXA, Ren'Py, SugarCube, HTML generic, Unity (BOXMAN +
 structural TextAsset path + grok-sub ES binary-slot fixture), Unreal (Last Hope — **8.4 GB base pak** path proven for
-pack/apply tooling; locres inject writes sibling `*_LOCUST_P.pak`), Wolf RPG
+pack/apply tooling; locres inject writes sibling `*_zLOCUST_9999_P.pak`), Wolf RPG
 (synthetic `Data/*.wolf` — no commercial title on disk yet), VNTextPatch JSON
 (synthetic + Ochiru EN subset via external VNTextPatch pack). Experimental engines
 (KiriKiri/YU-RIS/Tyrano/NScripter/QSP) have synthetic Locust fixtures; commercial
@@ -265,7 +265,7 @@ The Tauri app talks to the same core/server as the CLI. For a full in-app loop:
     inside `.pak` (per-culture ids so cultures do not collide).
   - Inject loose locres: rewrite file in place (variable length OK).
   - Inject **embedded** locres: does **not** rewrite the multi‑GB base pak — builds a
-    sibling **`<base_stem>_LOCUST_P.pak`** (uncompressed patch pak). UE mounts `*_P.pak`
+    sibling **`<base_stem>_zLOCUST_9999_P.pak`** (uncompressed patch pak). UE mounts `*_P.pak`
     over the base by name ordering. Base file stays intact.
 - **Heuristic UTF-16LE** still scans paks for other strings; inject uses in-place slots
   (≤ source UTF-16LE) via **direct** inject / AC multi-pattern search.
@@ -274,7 +274,7 @@ The Tauri app talks to the same core/server as the CLI. For a full in-app loop:
 - ```bash
   locust extract "<game>" -o project.locust.db
   locust translate … ; locust inject "<game>" -P project.locust.db --direct -l es
-  # Expect …_LOCUST_P.pak next to the base pak when locres was embedded
+  # Expect …_zLOCUST_9999_P.pak next to the base pak when locres was embedded
   locust patch "<recorded_root>" -P project.locust.db -l es -o patch.zip
   locust apply "<clean_install>" patch.zip
   ```

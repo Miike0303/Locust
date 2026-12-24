@@ -145,7 +145,7 @@ fn base_patch_and_generated_override_by_resource() {
     );
     write_pak_named(
         dir.path(),
-        "Game_LOCUST_P.pak",
+        "Game_zLOCUST_9999_P.pak",
         &[(
             en.as_str(),
             locres("Dialog", &[("Greeting", "Hola generado")]),
@@ -228,7 +228,7 @@ fn a_patch_for_a_deep_mount_point_overrides_the_same_path() {
     }
 }
 
-/// `Game.pak` and `Game_P.pak` are both overridden by `Game_LOCUST_P.pak`.
+/// `Game.pak` and `Game_P.pak` are both overridden by `Game_zLOCUST_9999_P.pak`.
 #[test]
 fn base_and_patch_paks_share_one_translated_patch() {
     let dir = tempfile::tempdir().unwrap();
@@ -292,7 +292,7 @@ fn shuffled_creation_order_does_not_change_winner() {
     let en = inner("en", "Game");
     write_pak_named(
         dir.path(),
-        "Game_LOCUST_P.pak",
+        "Game_zLOCUST_9999_P.pak",
         &[(en.as_str(), locres("Dialog", &[("Greeting", "Hola")]))],
     );
     write_pak_named(
@@ -549,7 +549,7 @@ fn inject_roundtrip_combined_extract_shows_translated_values() {
         .join("TestGame")
         .join("Content")
         .join("Paks")
-        .join("Game_LOCUST_P.pak");
+        .join("Game_zLOCUST_9999_P.pak");
     assert!(patch.is_file(), "missing {}", patch.display());
     assert!(!fs::read(&base).unwrap().is_empty());
 

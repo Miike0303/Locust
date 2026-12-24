@@ -623,7 +623,7 @@ fn real_archives_read_only_extraction_and_small_overlay_roundtrip() {
             let destination = std::path::PathBuf::from(destination);
             std::fs::create_dir_all(&destination).unwrap();
             std::fs::copy(
-                paks.join("QA_LOCUST_P.pak"),
+                paks.join("QA_zLOCUST_9999_P.pak"),
                 destination.join(format!("{name}.qa-overlay.pak")),
             )
             .unwrap();
