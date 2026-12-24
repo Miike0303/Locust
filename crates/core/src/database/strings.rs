@@ -12,6 +12,7 @@ use crate::models::{
 };
 
 use super::html_ids::{saved_html_ids, SavedRow};
+use super::memory::correct_memory;
 use super::{
     lock_connection, sha256_hex, write_transaction, Database, EntryFilter, FileStats, GuardedMerge,
     ImportApplyReport, ImportChange, ImportPreview, MergeStats, PivotResult, ProjectStats,
@@ -486,6 +487,7 @@ impl Database {
             let conn = lock_connection(&conn);
             let now = (!cleared).then(|| Utc::now().to_rfc3339());
             let tx = write_transaction(&conn)?;
+            let before = saved_text(&tx, &entry_id)?;
             let n = tx.execute(
                 "UPDATE strings SET translation = ?1, status = COALESCE(?8, 'translated'),
                  provider_used = ?2, translated_at = ?3,
@@ -506,6 +508,10 @@ impl Database {
                 ],
             )?;
             let outcome = if n > 0 {
+                if let Some((source, previous)) = &before {
+                    let corrected = translation.as_deref().unwrap_or_default();
+                    correct_memory(&tx, source, previous.as_deref(), corrected)?;
+                }
                 TranslationSaveOutcome::Updated
             } else if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM strings WHERE id = ?1)",
@@ -590,6 +596,7 @@ impl Database {
                         .as_ref()
                         .and_then(|v| v.as_deref());
                     let cleared = update.translation.is_empty();
+                    let before = saved_text(&tx, &update.id)?;
                     let n = stmt.execute(params![
                         (!cleared).then_some(&update.translation),
                         (!cleared).then_some(&provider),
@@ -601,6 +608,9 @@ impl Database {
                     ])?;
                     if n > 0 {
                         report.applied += 1;
+                        if let Some((source, previous)) = &before {
+                            correct_memory(&tx, source, previous.as_deref(), &update.translation)?;
+                        }
                     } else if guarded
                         && exists.query_row([&update.id], |row| row.get::<_, bool>(0))?
                     {
@@ -657,6 +667,9 @@ impl Database {
                     if matches!(decision, ImportDecision::Fill | ImportDecision::Replace { .. } | ImportDecision::Confirm { .. })
                         && write.execute(params![entry.translation, now, entry.id, entry.source, !entry.translation.trim().is_empty()])? == 0 {
                         continue;
+                    }
+                    if let ImportDecision::Replace { previous, .. } = &decision {
+                        correct_memory(&tx, &entry.source, Some(previous), &entry.translation)?;
                     }
                     decision.record(&mut report);
                 }
@@ -1819,6 +1832,14 @@ fn classify_import(
     }
 }
 
+/// The source and the translation of a row.
+fn saved_text(conn: &Connection, id: &str) -> Result<Option<(String, Option<String>)>> {
+    Ok(conn
+        .prepare_cached("SELECT source, translation FROM strings WHERE id = ?1")?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?)
+}
+
 fn translation_save_conflict(id: &str) -> LocustError {
     LocustError::ValidationError {
         entry_id: id.to_owned(),
@@ -1903,7 +1924,7 @@ fn entry_where_clause(filter: &EntryFilter) -> (String, Vec<Value>) {
 /// LIKE ignores case for ASCII letters only and reads `%` and `_` as wildcards.
 /// For text it would get wrong, a GLOB pattern that lists both cases of every
 /// letter (`épico` becomes `*[éÉ][pP][iI][cC][oO]*`); `None` keeps plain LIKE.
-fn case_folding_glob(search: &str) -> Option<String> {
+pub(super) fn case_folding_glob(search: &str) -> Option<String> {
     let cases = |c: char| {
         let single = |mut mapped: Vec<char>| (mapped.len() == 1).then(|| mapped.remove(0));
         let upper = single(c.to_uppercase().collect()).unwrap_or(c);
