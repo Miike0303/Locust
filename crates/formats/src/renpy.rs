@@ -1,6 +1,6 @@
 use locust_core::backup::RevisionOriginal;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read as IoRead, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
@@ -471,20 +471,22 @@ impl RenPyPlugin {
             }
         }
 
-        // Build a lookup: (filename, line_number) -> (source, translation).
+        // Build a lookup: filename -> line and text -> (source, translation).
         // The source is checked again against the current extracted script
         // below, so stale database rows can never authorize a code-string edit.
-        let mut line_translations: HashMap<(String, usize), (String, String)> = HashMap::new();
+        let mut file_translations: HashMap<String, BTreeMap<_, (&str, &str)>> = HashMap::new();
         for entry in entries {
             if let Some(ref t) = entry.translation {
                 if t != &entry.source {
                     // Entry IDs are "filename.rpy#linenumber" or
                     // "archive.rpa#filename.rpy#linenumber".
-                    if let Some((prefix, line_str)) = entry.id.rsplit_once('#') {
+                    if let Some((prefix, place)) = entry.id.rsplit_once('#') {
                         let filename = prefix.rsplit('#').next().unwrap_or(prefix).to_string();
-                        if let Ok(line_num) = line_str.parse::<usize>() {
-                            line_translations
-                                .insert((filename, line_num), (entry.source.clone(), t.clone()));
+                        if let Some(place) = line_place(place) {
+                            file_translations
+                                .entry(filename)
+                                .or_default()
+                                .insert(place, (&entry.source, t));
                         }
                     }
                 }
@@ -535,9 +537,10 @@ impl RenPyPlugin {
             let (current_sources, current_monologues) =
                 current_rows(Self::extract_content(fpath, &content), &filename);
 
+            let line_translations = file_translations.get(&filename);
             let mut modified = false;
             let mut new_lines: Vec<String> = Vec::new();
-            // Count of lines matched in THIS file. Not added to strings_written
+            // Count of texts matched in THIS file. Not added to strings_written
             // until we know the write destination doesn't collide with a loose
             // file below — the collision check happens at the actual write site
             // because only there is the full destination path (with subdirectory)
@@ -551,11 +554,11 @@ impl RenPyPlugin {
             let mut monologue_lines: HashMap<usize, String> = HashMap::new();
             for (line_num, source) in &current_monologues {
                 let Some((expected, translation)) =
-                    line_translations.get(&(filename.clone(), *line_num))
+                    line_translations.and_then(|rows| rows.get(&(*line_num, 1)))
                 else {
                     continue;
                 };
-                if expected != source {
+                if *expected != source.as_str() {
                     continue;
                 }
                 if let Some(bodies) = monologue_rewrite(&lines, *line_num, source, translation) {
@@ -576,26 +579,28 @@ impl RenPyPlugin {
                     new_lines.push(format!("{body}{terminator}"));
                     continue;
                 }
-                let key = (filename.clone(), line_num);
-
-                if let Some((source, translation)) = line_translations.get(&key) {
+                let mut new_line = line.to_string();
+                for (&(_, text), (source, translation)) in line_translations
+                    .into_iter()
+                    .flat_map(|rows| rows.range(line_places(line_num)))
+                {
                     // Re-run the same extractor against the current member and
                     // require the same physical source at the same line. This
                     // admits screen text/textbutton/tooltips as well as
                     // dialogue, without admitting arbitrary code literals.
-                    let current = (line_num, source.clone());
+                    let current = (line_num, source.to_string());
                     if current_sources.contains(&current) && !current_monologues.contains(&current)
                     {
-                        if let Some(new_line) = replace_extracted_literal(line, source, translation)
+                        if let Some(replaced) =
+                            replace_extracted_literal(&new_line, text, source, translation)
                         {
-                            new_lines.push(new_line);
+                            new_line = replaced;
                             modified = true;
                             local_matched += 1;
-                            continue;
                         }
                     }
                 }
-                new_lines.push(line.to_string());
+                new_lines.push(new_line);
             }
             let new_content = new_lines.concat();
 
@@ -898,14 +903,14 @@ impl RenPyPlugin {
 
         // Entries are only counted as written after an exact current-source
         // match and a replacement of the extractor-selected literal.
-        let mut line_translations: HashMap<usize, &StringEntry> = HashMap::new();
+        let mut line_translations: BTreeMap<_, &StringEntry> = BTreeMap::new();
         for entry in file_entries {
-            if let (Some(line_num), Some(translation)) = (
-                entry_line_number(&entry.id, &filename),
+            if let (Some(place), Some(translation)) = (
+                entry_place(&entry.id, &filename),
                 entry.translation.as_deref(),
             ) {
                 if translation != entry.source.as_str() {
-                    line_translations.insert(line_num, entry);
+                    line_translations.insert(place, entry);
                 }
             }
         }
@@ -915,7 +920,7 @@ impl RenPyPlugin {
         let (bom, body) = split_bom(&content);
         let lines: Vec<&str> = body.lines().collect();
         let mut monologue_lines: HashMap<usize, String> = HashMap::new();
-        for (&line_num, entry) in &line_translations {
+        for (&(line_num, _), entry) in &line_translations {
             if !current_monologues.contains(&(line_num, entry.source.clone())) {
                 continue;
             }
@@ -941,22 +946,21 @@ impl RenPyPlugin {
                 new_lines.push(format!("{body}{terminator}"));
                 continue;
             }
-            let mut replaced_line = None;
-            if let Some(entry) = line_translations.get(&line_num) {
+            let mut new_line = line.to_string();
+            for (&(_, text), entry) in line_translations.range(line_places(line_num)) {
                 let key = (line_num, entry.source.clone());
-                if current_sources.contains(&key) && !current_monologues.contains(&key) {
-                    if let Some(translation) = entry.translation.as_deref() {
-                        replaced_line = replace_extracted_literal(line, &entry.source, translation);
-                    }
+                if !current_sources.contains(&key) || current_monologues.contains(&key) {
+                    continue;
+                }
+                if let Some(replaced) = entry.translation.as_deref().and_then(|translation| {
+                    replace_extracted_literal(&new_line, text, &entry.source, translation)
+                }) {
+                    new_line = replaced;
+                    written += 1;
+                    modified = true;
                 }
             }
-            if let Some(new_line) = replaced_line {
-                new_lines.push(new_line);
-                written += 1;
-                modified = true;
-            } else {
-                new_lines.push(line.to_string());
-            }
+            new_lines.push(new_line);
         }
 
         PreparedLooseFile {
@@ -1196,11 +1200,17 @@ impl RenPyPlugin {
             }
 
             // _("text") and __("text") patterns — always translatable
-            if let Some(text) = extract_underscore_call(trimmed) {
-                let id = format!("{}#{}", filename, line_num);
-                let mut entry = StringEntry::new(id, text, file_path.to_path_buf());
-                entry.tags = vec!["ui_label".to_string()];
-                entries.push(entry);
+            let marked = underscore_calls(trimmed);
+            if !marked.is_empty() {
+                for (index, text) in marked.into_iter().enumerate() {
+                    let mut id = format!("{}#{}", filename, line_num);
+                    if index > 0 {
+                        id = format!("{id}.{}", index + 1);
+                    }
+                    let mut entry = StringEntry::new(id, text, file_path.to_path_buf());
+                    entry.tags = vec!["ui_label".to_string()];
+                    entries.push(entry);
+                }
                 continue;
             }
 
@@ -3335,9 +3345,8 @@ fn renpy_add_line_number(entry: &StringEntry) -> usize {
         .id
         .rsplit('#')
         .next()
-        .unwrap_or("0")
-        .parse()
-        .unwrap_or(0)
+        .and_then(line_place)
+        .map_or(0, |(line, _)| line)
 }
 
 /// Check if a string looks like a file path/reference (not translatable text)
@@ -3540,19 +3549,39 @@ fn extract_define_string(line: &str) -> Option<&str> {
     }
 }
 
-fn extract_underscore_call(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    // Match _("text"), __("text") and their single-quoted forms, but not _p("text")
-    let start = ["_(\"", "_('"]
+/// The texts of `_("text")`, `__("text")` and their single-quoted forms in a line,
+/// in order, but not of `_p("text")`.
+fn underscore_calls(line: &str) -> Vec<&str> {
+    let mut texts = Vec::new();
+    let mut rest = line;
+    while let Some(start) = ["_(\"", "_('"]
         .iter()
-        .filter_map(|call| trimmed.find(call))
-        .min()?;
-    let (text, _) = extract_say_literal(&trimmed[start + 2..])?;
-    if !text.is_empty() {
-        Some(text)
-    } else {
-        None
+        .filter_map(|call| rest.find(call))
+        .min()
+    {
+        let literal = &rest[start + 2..];
+        let Some((text, end)) = extract_say_literal(literal) else {
+            break;
+        };
+        if !text.is_empty() {
+            texts.push(text);
+        }
+        rest = &literal[end..];
     }
+    texts
+}
+
+/// A line without the texts of its `_()` calls.
+fn code_around_calls(line: &str) -> Vec<&str> {
+    let mut code = Vec::new();
+    let mut rest = line;
+    for text in underscore_calls(line) {
+        let start = text.as_ptr() as usize - rest.as_ptr() as usize;
+        code.push(&rest[..start]);
+        rest = &rest[start + text.len()..];
+    }
+    code.push(rest);
+    code
 }
 
 /// Extract _p("""multi-line text""") — Ren'Py multi-paragraph translatable text
@@ -3673,12 +3702,31 @@ fn extract_screen_text(line: &str) -> Option<&str> {
     None
 }
 
-fn entry_line_number(id: &str, filename: &str) -> Option<usize> {
-    let (prefix, line) = id.rsplit_once('#')?;
+/// A script line, and which of its texts a row is: `12` or, from the second one,
+/// `12.2`.
+type LinePlace = (usize, usize);
+
+fn line_place(place: &str) -> Option<LinePlace> {
+    let (line, text) = place.split_once('.').unwrap_or((place, "1"));
+    let text = text.parse().ok().filter(|text| *text > 0)?;
+    Some((line.parse().ok()?, text))
+}
+
+/// Every place of a line.
+fn line_places(line: usize) -> std::ops::RangeInclusive<LinePlace> {
+    (line, 0)..=(line, usize::MAX)
+}
+
+fn entry_place(id: &str, filename: &str) -> Option<LinePlace> {
+    let (prefix, place) = id.rsplit_once('#')?;
     let id_filename = prefix.rsplit('#').next().unwrap_or(prefix);
     (id_filename == filename)
-        .then(|| line.parse::<usize>().ok())
+        .then(|| line_place(place))
         .flatten()
+}
+
+fn entry_line_number(id: &str, filename: &str) -> Option<usize> {
+    entry_place(id, filename).map(|(line, _)| line)
 }
 
 /// Return the exact literal slice selected by the source extractor for a line.
@@ -3686,7 +3734,7 @@ fn entry_line_number(id: &str, filename: &str) -> Option<usize> {
 /// such as Python and multi-line define blocks; this locates only the literal
 /// that pass selected, so a duplicate action string later on the line is safe.
 fn extracted_literal_on_line<'a>(line: &'a str, expected: &str) -> Option<&'a str> {
-    extracted_literal_and_kind(line, expected).map(|(literal, _)| literal)
+    extracted_literal_and_kind(line, 1, expected).map(|(literal, _)| literal)
 }
 
 /// The literal [`extracted_literal_on_line`] selects, and whether it is
@@ -3695,12 +3743,20 @@ fn extracted_literal_on_line<'a>(line: &'a str, expected: &str) -> Option<&'a st
 /// string on a continuation line of multi-line `default` / `$` data is Python
 /// too, but only the say matcher selects it, so it is written as script text:
 /// Python reads that the same way (a raw tab is a tab), except that a typed CR
-/// is dropped.
-fn extracted_literal_and_kind<'a>(line: &'a str, expected: &str) -> Option<(&'a str, bool)> {
+/// is dropped. `text` counts the `_()` texts of the line from one.
+fn extracted_literal_and_kind<'a>(
+    line: &'a str,
+    text: usize,
+    expected: &str,
+) -> Option<(&'a str, bool)> {
     let trimmed = line.trim();
     let matches_expected = |candidate: Option<&'a str>| candidate.filter(|text| *text == expected);
 
-    let python = matches_expected(extract_underscore_call(trimmed))
+    let marked = underscore_calls(trimmed).get(text - 1).copied();
+    if text > 1 {
+        return matches_expected(marked).map(|literal| (literal, false));
+    }
+    let python = matches_expected(marked)
         .or_else(|| matches_expected(extract_p_call(trimmed)))
         .or_else(|| matches_expected(extract_character_name(trimmed)))
         .or_else(|| matches_expected(extract_renpy_call(trimmed, "renpy.notify(")))
@@ -3780,8 +3836,13 @@ fn escape_renpy_literal(s: &str, triple_quoted: bool) -> String {
     escaped
 }
 
-fn replace_extracted_literal(line: &str, source: &str, translation: &str) -> Option<String> {
-    let (literal, script_text) = extracted_literal_and_kind(line, source)?;
+fn replace_extracted_literal(
+    line: &str,
+    text: usize,
+    source: &str,
+    translation: &str,
+) -> Option<String> {
+    let (literal, script_text) = extracted_literal_and_kind(line, text, source)?;
 
     let start = literal.as_ptr() as usize - line.as_ptr() as usize;
     let end = start.checked_add(literal.len())?;
@@ -4907,12 +4968,12 @@ impl FormatPlugin for RenPyPlugin {
                 continue;
             }
             let index_lines = |rows: &[StringEntry]| {
-                let mut index: HashMap<usize, Option<usize>> = HashMap::new();
+                let mut index: HashMap<LinePlace, Option<usize>> = HashMap::new();
                 for (position, row) in rows.iter().enumerate() {
-                    if let Some(line) = entry_line_number(&row.id, &filename) {
-                        // Multiple extractor rows on one line remain ambiguous.
+                    if let Some(place) = entry_place(&row.id, &filename) {
+                        // Multiple extractor rows on one place remain ambiguous.
                         index
-                            .entry(line)
+                            .entry(place)
                             .and_modify(|value| *value = None)
                             .or_insert(Some(position));
                     }
@@ -4922,13 +4983,14 @@ impl FormatPlugin for RenPyPlugin {
             let old_index = index_lines(&old_rows);
             let new_index = index_lines(&new_rows);
             for entry in file_entries {
-                let Some(line) = entry_line_number(&entry.id, &filename)
-                    .filter(|line| *line > 0 && *line <= old_lines.len())
+                let Some(place) = entry_place(&entry.id, &filename)
+                    .filter(|(line, _)| *line > 0 && *line <= old_lines.len())
                 else {
                     continue;
                 };
+                let line = place.0;
                 let (Some(Some(old)), Some(Some(new))) =
-                    (old_index.get(&line), new_index.get(&line))
+                    (old_index.get(&place), new_index.get(&place))
                 else {
                     continue;
                 };
@@ -4961,6 +5023,14 @@ impl FormatPlugin for RenPyPlugin {
                 // change on the line; action/code literals are not candidates.
                 let old_line = old_lines[line - 1];
                 let new_line = new_lines[line - 1];
+                // Several texts of a line can have changed, but not the code around them.
+                let marked = underscore_calls(old_line);
+                if marked.len() > 1 && marked.get(place.1 - 1) == Some(&old.source.as_str()) {
+                    if code_around_calls(old_line) == code_around_calls(new_line) {
+                        entry.source = new.source.clone();
+                    }
+                    continue;
+                }
                 let (Some(old_literal), Some(new_literal)) = (
                     extracted_literal_on_line(old_line, &old.source),
                     extracted_literal_on_line(new_line, &new.source),
@@ -5934,6 +6004,86 @@ mod tests {
             1
         );
         assert_eq!(std::fs::read_to_string(&current).unwrap(), content);
+    }
+
+    /// The names of the save pages in Ren'Py's own template share one line.
+    #[test]
+    fn every_marked_text_of_a_line_is_a_row() {
+        let line = "    use pages(pattern=_(\"Page {}\"), auto=_('Auto'), quick=__(\"Quick\"))";
+        let equal = "    use ask(yes=_(\"Right\"), no=_(\"Right\"))";
+        let content = format!("screen saves():\n{line}\n{equal}\n");
+        let game = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let current = game.path().join("script.rpy");
+        let original = backup.path().join("script.rpy");
+        fs::write(&current, &content).unwrap();
+        fs::write(&original, &content).unwrap();
+        let mut entries = RenPyPlugin::extract_file(&current).unwrap();
+        let rows: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.source.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("script.rpy#2", "Page {}"),
+                ("script.rpy#2.2", "Auto"),
+                ("script.rpy#2.3", "Quick"),
+                ("script.rpy#3", "Right"),
+                ("script.rpy#3.2", "Right"),
+            ]
+        );
+
+        // A translation can be equal to the next text of the line.
+        for (entry, text) in entries
+            .iter_mut()
+            .zip(["Auto", "Quick", "Rápido", "Sí", "Sí"])
+        {
+            entry.translation = Some(text.into());
+        }
+        let first = "    use pages(pattern=_(\"Auto\"), auto=_('Quick'), quick=__(\"Rápido\"))";
+        let equal = "    use ask(yes=_(\"Sí\"), no=_(\"Sí\"))";
+        let translated = format!("screen saves():\n{first}\n{equal}\n");
+        let plugin = RenPyPlugin::new();
+        let report = plugin.inject(game.path(), &entries).unwrap();
+        assert_eq!(report.strings_written, 5, "{report:?}");
+        assert_eq!(fs::read_to_string(&current).unwrap(), translated);
+
+        // A second injection knows the texts of the first.
+        let originals = HashMap::from([(
+            current.clone(),
+            RevisionOriginal::capture(&original).unwrap(),
+        )]);
+        let mut revised = entries.clone();
+        revised[1].translation = Some("Solo".into());
+        revised[4].translation = Some("Claro".into());
+        plugin
+            .prepare_revision_entries(&mut revised, &originals)
+            .unwrap();
+        plugin.inject(game.path(), &revised).unwrap();
+        assert_eq!(
+            fs::read_to_string(&current).unwrap(),
+            translated
+                .replace("'Quick'", "'Solo'")
+                .replace("no=_(\"Sí\")", "no=_(\"Claro\")")
+        );
+
+        // The same script inside an archive.
+        let packed = tempfile::tempdir().unwrap();
+        fs::create_dir(packed.path().join("game")).unwrap();
+        let archive = build_rpa(&[("packed.rpy", content.into_bytes())]);
+        fs::write(packed.path().join("game/scripts.rpa"), archive).unwrap();
+        let mut rows = plugin.extract(packed.path()).unwrap();
+        assert_eq!(rows.len(), 5);
+        for (row, entry) in rows.iter_mut().zip(&entries) {
+            row.translation = entry.translation.clone();
+        }
+        let report = plugin.inject(packed.path(), &rows).unwrap();
+        assert_eq!(report.strings_written, 5, "{report:?}");
+        assert_eq!(
+            fs::read_to_string(packed.path().join("game/packed.rpy")).unwrap(),
+            translated
+        );
     }
 
     #[test]
@@ -10685,6 +10835,7 @@ label after:
         assert_eq!(
             replace_extracted_literal(
                 r#"    "Ana" "Are they still talking?""#,
+                1,
                 "Are they still talking?",
                 "Siguen hablando?"
             )
