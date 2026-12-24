@@ -1685,7 +1685,9 @@ export const en = {
     "Unknown import format: {detail}. Use po or xliff.",
   "api.error.xaiHandleNotFound":
     "That xAI login session expired or was not found. Start login again.",
-  "api.error.unknownProviderCost": "This provider cannot estimate cost. Remove the budget limit to continue, or choose a provider with cost estimates.",
+  "api.error.unknownProviderCost": "The price of this model is not known. Enter it in Settings → Providers → Model policies, choose another model, or remove the budget limit.",
+  "api.error.providerDeclined": "The model declined to translate this batch. Translate these strings by hand, or try another model or provider.",
+  "api.error.providerAnswerCut": "The answer was too long and was cut off. Lower the batch size in Settings → Translation Defaults.",
   "api.error.providerCredentialsRejected": "{name} rejected the API key. Check it in Settings → Providers.",
   "api.error.grokSessionExpired": "Your Grok session expired. Sign in again in Settings → Providers.",
   "api.error.providerRateLimited": "The provider is limiting requests. Wait and retry, or lower the batch size in Settings → Translation Defaults.",

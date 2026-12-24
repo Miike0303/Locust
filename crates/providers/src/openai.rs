@@ -114,6 +114,12 @@ fn target_language_rules(target_lang: &str) -> &'static str {
     ""
 }
 
+/// Why an answer is unusable. The app recognizes these texts (`apiError.ts`).
+/// They name no endpoint: a name such as "my-network" would look retryable.
+pub(crate) const DECLINED: &str = "the model declined to translate this batch";
+pub(crate) const CUT_OFF: &str =
+    "the answer was too long and was cut off; use a smaller batch size";
+
 pub(crate) fn parse_json_array(text: &str) -> std::result::Result<Vec<String>, String> {
     // Try direct parse first
     if let Ok(arr) = serde_json::from_str::<Vec<String>>(text) {
@@ -337,22 +343,18 @@ impl TranslationProvider for OpenAiProvider {
         let parsed = parse_json_array(content);
 
         // Name the cause when the answer is unusable, not the broken JSON.
+        let refusal = choice.and_then(|c| c.message.refusal.as_deref());
         let cause = match choice.and_then(|c| c.finish_reason.as_deref()) {
-            Some("length") => Some("answer was too long and was cut off; use a smaller batch size"),
-            Some("content_filter") => Some("declined to translate this batch"),
-            _ if choice.is_some_and(|c| c.message.refusal.is_some()) => {
-                Some("declined to translate this batch")
-            }
+            Some("length") => Some(CUT_OFF),
+            Some("content_filter") => Some(DECLINED),
+            _ if refusal.is_some_and(|text| !text.is_empty()) => Some(DECLINED),
             _ => None,
         };
         let complete = parsed
             .as_ref()
             .is_ok_and(|translations| translations.len() == requests.len());
         if let Some(cause) = cause.filter(|_| !complete) {
-            return Err(rejection(LocustError::ProviderError(format!(
-                "{}: {cause}",
-                self.display_name
-            ))));
+            return Err(rejection(LocustError::ProviderError(cause.into())));
         }
 
         let translations = parsed.map_err(|error| {
@@ -758,6 +760,49 @@ mod tests {
         )
         .translate(&[make_request(None, None)])
         .await
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_not_retried_because_of_the_endpoint_name() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/v1/chat/completions");
+            then.status(200).json_body(serde_json::json!({
+                "choices": [{"message": {"content": null, "refusal": "No."}}]
+            }));
+        });
+        let provider = OpenAiProvider::compatible(
+            "my-network".into(),
+            "my-network (custom endpoint)".into(),
+            "key".into(),
+            server.base_url(),
+            "model".into(),
+        );
+        let error = provider
+            .translate(&[make_request(None, None)])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("declined to translate"));
+        assert!(!locust_core::translation::is_retryable(&error), "{error}");
+    }
+
+    #[tokio::test]
+    async fn only_unusable_answers_are_refused_or_cut() {
+        let choice = |content: &str, refusal: Option<&str>, reason: &str| {
+            serde_json::json!({"choices": [{
+                "message": {"content": content, "refusal": refusal}, "finish_reason": reason
+            }]})
+        };
+        // Every string arrived, whatever the reason to stop.
+        for reason in ["length", "content_filter"] {
+            let results = answer(None, choice("[\"Hola\"]", None, reason))
+                .await
+                .unwrap();
+            assert_eq!(results[0].translation, "Hola", "{reason}");
+        }
+        // Compatible servers may send an empty refusal with every answer.
+        let error = answer(None, choice("[]", Some(""), "stop")).await;
+        assert!(error.unwrap_err().to_string().contains("count mismatch"));
     }
 
     #[tokio::test]

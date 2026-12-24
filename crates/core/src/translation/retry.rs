@@ -172,6 +172,14 @@ pub fn is_retryable(e: &LocustError) -> bool {
     match e {
         LocustError::ProviderError(msg) => {
             let lower = msg.to_ascii_lowercase();
+            // The rest is the model's answer. Game text such as "Network error"
+            // says nothing about the connection, and every retry is paid.
+            // A count of 500 texts is no server error either.
+            if lower.starts_with("could not parse json array from response")
+                || lower.starts_with("translation count mismatch")
+            {
+                return false;
+            }
             if let Some(status) = returned_status(&lower) {
                 return matches!(status, 408 | 425 | 429 | 500..=599);
             }
@@ -557,6 +565,17 @@ mod tests {
                     "{message}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn game_text_in_a_broken_answer_is_not_a_network_error() {
+        for answer in ["[\"Network error 500", "connection timeout", "[7, \"DNS\"]"] {
+            let message = format!("could not parse JSON array from response: {answer}");
+            assert!(
+                !is_retryable(&LocustError::ProviderError(message)),
+                "{answer}"
+            );
         }
     }
 

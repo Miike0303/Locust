@@ -69,7 +69,7 @@ impl TranslationProvider for RejectingProvider {
                 .collect());
         }
         let error = LocustError::ProviderError(if self.retry {
-            "translation count mismatch: timeout".into()
+            "request timeout".into()
         } else {
             "translation count mismatch: sent 2 strings, got 1 back".into()
         });

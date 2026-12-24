@@ -792,14 +792,23 @@ for (const locale of ["en", "es"] as const) {
 				: `Estimated cost ($${estimated}) exceeds the cost limit ($${limit}). Raise or remove the cost limit, or choose a provider with cost estimates.`);
 		}
 		for (const reason of costReasons) {
-			const expected = reason === "this provider has no cost estimate"
+			const expected = reason.startsWith("this provider has no ")
 				? (locale === "es"
-					? "Este proveedor no puede estimar el coste. Quite el límite de presupuesto para continuar o elija un proveedor con estimaciones de coste."
-					: "This provider cannot estimate cost. Remove the budget limit to continue, or choose a provider with cost estimates.")
+					? "No se conoce el precio de este modelo. Escríbalo en Ajustes → Proveedores → Políticas de modelos, elija otro modelo o quite el límite de presupuesto."
+					: "The price of this model is not known. Enter it in Settings → Providers → Model policies, choose another model, or remove the budget limit.")
 				: providerGuidance.budget[locale];
 			check(`provider error: cannot enforce a cost limit: ${reason}`, expected);
 		}
 		assert.equal(new ApiError("provider error: cannot enforce a cost limit: this provider has no cost estimate").key, "api.error.unknownProviderCost");
+	});
+	test(`refused and cut answers say what to do in ${locale}`, () => {
+		setLocale(locale);
+		check("provider error: the model declined to translate this batch", locale === "es"
+			? "El modelo se negó a traducir este lote. Traduzca esos textos a mano o pruebe otro modelo o proveedor."
+			: "The model declined to translate this batch. Translate these strings by hand, or try another model or provider.");
+		check("provider error: the answer was too long and was cut off; use a smaller batch size", locale === "es"
+			? "La respuesta era demasiado larga y quedó cortada. Reduzca el tamaño del lote en Ajustes → Valores predeterminados de traducción."
+			: "The answer was too long and was cut off. Lower the batch size in Settings → Translation Defaults.");
 	});
 	test(`malformed provider output hides diagnostic bodies in ${locale}`, () => {
 		setLocale(locale);

@@ -1656,7 +1656,9 @@ export const es: Record<keyof typeof en, string> = {
     "Formato de importación desconocido: {detail}. Use po o xliff.",
   "api.error.xaiHandleNotFound":
     "Esa sesión de inicio de xAI caducó o no se encontró. Vuelva a iniciar sesión.",
-  "api.error.unknownProviderCost": "Este proveedor no puede estimar el coste. Quite el límite de presupuesto para continuar o elija un proveedor con estimaciones de coste.",
+  "api.error.unknownProviderCost": "No se conoce el precio de este modelo. Escríbalo en Ajustes → Proveedores → Políticas de modelos, elija otro modelo o quite el límite de presupuesto.",
+  "api.error.providerDeclined": "El modelo se negó a traducir este lote. Traduzca esos textos a mano o pruebe otro modelo o proveedor.",
+  "api.error.providerAnswerCut": "La respuesta era demasiado larga y quedó cortada. Reduzca el tamaño del lote en Ajustes → Valores predeterminados de traducción.",
   "api.error.providerCredentialsRejected": "{name} rechazó la clave API. Revísela en Ajustes → Proveedores.",
   "api.error.grokSessionExpired": "La sesión de Grok caducó. Vuelva a iniciar sesión en Ajustes → Proveedores.",
   "api.error.providerRateLimited": "El proveedor está limitando las solicitudes. Espere y vuelva a intentarlo, o reduzca el tamaño del lote en Ajustes → Valores predeterminados de traducción.",
