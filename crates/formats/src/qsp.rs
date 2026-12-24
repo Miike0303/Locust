@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use locust_core::backup::RevisionOriginal;
 use locust_core::error::{LocustError, Result};
 use locust_core::extraction::{FormatPlugin, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
@@ -1092,6 +1093,15 @@ impl FormatPlugin for QspPlugin {
             all.extend(game_to_entries(&game, &fname, fpath));
         }
         Ok(all)
+    }
+
+    fn inject_revision(
+        &self,
+        path: &Path,
+        entries: &mut [StringEntry],
+        originals: &HashMap<PathBuf, RevisionOriginal>,
+    ) -> Result<InjectionReport> {
+        crate::revision::inject_into_originals(self, path, entries, originals)
     }
 
     fn inject(&self, path: &Path, entries: &[StringEntry]) -> Result<InjectionReport> {
@@ -2265,6 +2275,17 @@ mod tests {
         assert_eq!(
             plugin.stability(),
             locust_core::extraction::FormatStability::Experimental
+        );
+    }
+
+    #[test]
+    fn edits_are_written_by_a_second_direct_injection() {
+        let dir = tempdir();
+        fs::write(dir.path().join("game.qsp"), build_minimal_qsp_game()).unwrap();
+        crate::revision::tests::assert_edits_are_written(
+            QspPlugin::new,
+            dir.path(),
+            &[["Primero", "Segundo"], ["Uno", ""]],
         );
     }
 }
