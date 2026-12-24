@@ -2107,3 +2107,33 @@ fn an_edit_saved_while_the_file_is_held_is_not_overwritten() {
     assert!(message.to_string().contains("changed"), "{message}");
     assert_eq!(fs::read(&target).unwrap(), b"edited by a person");
 }
+
+#[test]
+fn a_moved_store_is_valid_until_one_record_names_another_path() {
+    let outer = fixture();
+    let root = outer.path().join("game");
+    run(&root, "fixture", Some("es"), || Ok(()), plugin, |_| Ok(())).unwrap();
+    let moved = outer.path().join("moved");
+    fs::rename(&root, &moved).unwrap();
+    assert!(validate_store(&moved).unwrap());
+    assert_eq!(
+        store_root(&moved).unwrap(),
+        read::<StoreMarker>(&moved.join(STORE_DIR).join("store.json"))
+            .map(|marker| Some(marker.game_root))
+            .unwrap()
+    );
+    let before = status(&moved).unwrap();
+    assert_eq!(before.applied.len(), 1);
+    assert_eq!(before.game_root, moved.canonicalize().unwrap());
+
+    let id = &before.applied[0].transaction_id;
+    let path = moved
+        .join(STORE_DIR)
+        .join("operations")
+        .join(id)
+        .join("plan.json");
+    let mut plan: Plan = read(&path).unwrap();
+    plan.game_root = moved.canonicalize().unwrap();
+    fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    assert!(status(&moved).is_err(), "records must agree with the store");
+}

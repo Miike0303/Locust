@@ -1380,7 +1380,7 @@ fn recorded_hash(value: &serde_json::Value) -> Option<(String, u64)> {
 /// only after binding this exact work directory to the active Preparing operation.
 /// This read-only adapter uses schema 1; unknown schemas fail closed.
 fn patch_transaction_root(root: &Path) -> Result<Option<PathBuf>> {
-    use locust_core::injection_transaction::{validate_store, STORE_DIR};
+    use locust_core::injection_transaction::{store_root, validate_store, STORE_DIR};
     let root = root.canonicalize()?;
     if validate_store(&root)? {
         return Ok(Some(root));
@@ -1413,7 +1413,7 @@ fn patch_transaction_root(root: &Path) -> Result<Option<PathBuf>> {
     let active = patch_metadata(&store.join("active.json"))?;
     if active["schema_version"] != 1
         || active["format"] != "kirikiri"
-        || active["game_root"].as_str().map(Path::new) != Some(game)
+        || active["game_root"].as_str().map(PathBuf::from) != store_root(game)?
         || active["transaction_id"].as_str() != operation.file_name().and_then(|s| s.to_str())
         || patch_metadata(&operation.join("phase.json"))? != "preparing"
     {
@@ -1436,6 +1436,7 @@ fn owned_patches(root: &Path) -> Result<BTreeMap<String, Vec<(String, u64)>>> {
         .join(locust_core::injection_transaction::STORE_DIR)
         .join("operations");
     locust_core::patch::zipsec::ensure_no_links(&game, operations.strip_prefix(&game).unwrap())?;
+    let recorded_root = locust_core::injection_transaction::store_root(&game)?;
     let mut revisions = Vec::new();
     for entry in std::fs::read_dir(&operations)? {
         let entry = entry?;
@@ -1454,7 +1455,7 @@ fn owned_patches(root: &Path) -> Result<BTreeMap<String, Vec<(String, u64)>>> {
         }
         let plan = patch_metadata(&dir.join("plan.json"))?;
         if plan["schema_version"] != 1
-            || plan["game_root"].as_str().map(Path::new) != Some(game.as_path())
+            || plan["game_root"].as_str().map(PathBuf::from) != recorded_root
             || plan["transaction_id"].as_str() != id.to_str()
         {
             return Err(parse_err(
