@@ -342,9 +342,15 @@ struct MarshalReader<'a> {
     data: &'a [u8],
     pos: usize,
     symbols: Vec<Vec<u8>>,
+    /// Bytes copied for symbol links.
+    linked: usize,
     objects: usize,
     depth: usize,
 }
+
+/// A link takes two bytes and copies its symbol, so a small file could ask for any
+/// amount of memory. Real files stay far below this.
+const MAX_LINKED_SYMBOL_BYTES: usize = 64 * 1024 * 1024;
 
 impl<'a> MarshalReader<'a> {
     fn new(data: &'a [u8]) -> Self {
@@ -352,6 +358,7 @@ impl<'a> MarshalReader<'a> {
             data,
             pos: 0,
             symbols: Vec::new(),
+            linked: 0,
             objects: 0,
             depth: 0,
         }
@@ -498,8 +505,12 @@ impl<'a> MarshalReader<'a> {
                 let name = self
                     .symbols
                     .get(id)
-                    .ok_or_else(|| marshal_error(format!("invalid symbol link: {id}")))?
-                    .clone();
+                    .ok_or_else(|| marshal_error(format!("invalid symbol link: {id}")))?;
+                self.linked += name.len();
+                if self.linked > MAX_LINKED_SYMBOL_BYTES {
+                    return Err(marshal_error("symbol links expand to more than 64 MiB"));
+                }
+                let name = name.clone();
                 V::SymbolLink { id, name }
             }
             b'@' => {
@@ -1985,6 +1996,23 @@ mod tests {
             .prefix("locust_vxa_")
             .tempdir()
             .unwrap()
+    }
+
+    /// A link takes two bytes and stands for the whole symbol.
+    #[test]
+    fn links_to_a_long_symbol_cannot_multiply_the_file() {
+        let links = 69u8;
+        let mut file = vec![4, 8, b'[', links + 1 + 5, b':', 3, 0, 0, 0x10];
+        file.resize(file.len() + (1 << 20), b'a');
+        for _ in 0..links {
+            file.extend_from_slice(b";\0");
+        }
+        let error = MarshalValue::parse(&file).unwrap_err().to_string();
+        assert!(error.contains("symbol links"), "{error}");
+        // A short symbol may be used any number of times.
+        let mut file = vec![4, 8, b'[', 2, 0x11, 0x27, b':', 6, b'a'];
+        file.extend(b";\0".repeat(10_000));
+        assert!(MarshalValue::parse(&file).is_ok());
     }
 
     fn create_vxa_fixture() -> tempfile::TempDir {

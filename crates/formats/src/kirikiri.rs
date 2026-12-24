@@ -34,6 +34,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use locust_core::backup::RevisionOriginal;
 use locust_core::error::{LocustError, Result};
@@ -42,7 +43,24 @@ use locust_core::models::{OutputMode, StringEntry};
 use tracing::warn;
 
 use crate::kirikiri_xp3::{self, Xp3Archive, Xp3Entry};
-use crate::util::{inflate_zlib_bounded, parse_err, MAX_ENTRY_DECODED};
+use crate::util::{
+    inflate_zlib_bounded, parse_err, DecodeBudget, MAX_ARCHIVE_DECODED, MAX_ENTRY_DECODED,
+};
+
+/// All the scripts of a game stay in memory until the best copy of each is chosen.
+const MAX_SCRIPT_BYTES: u64 = if cfg!(test) {
+    32 * 1024 * 1024
+} else {
+    MAX_ARCHIVE_DECODED
+};
+
+/// The memory that a script takes: its text, and about 256 bytes for the row that each
+/// line and each tag may give.
+fn script_cost(text: &str) -> u64 {
+    let count = |end| text.bytes().filter(|byte| *byte == end).count();
+    let lines = count(b'\n').max(count(b'\r'));
+    (text.len() + 256 * (lines + count(b'['))) as u64
+}
 
 // One increment per archive-entry name inspected by a lookup. `None` means this
 // thread is not measuring (production tests stay quiet under --test-threads>1).
@@ -1708,7 +1726,13 @@ fn loader_tokens(text: &str) -> Vec<String> {
     tokens
 }
 
+/// Far above the few KB of a real loader, which is copied sign by sign to compare it.
+const MAX_LOADER_BYTES: usize = 1024 * 1024;
+
 fn has_numbered_patch_loop(text: &str) -> bool {
+    if text.len() > MAX_LOADER_BYTES {
+        return false;
+    }
     let tokens = loader_tokens(text);
     // KAG3's actual Initialize.tjs. Accept whitespace, comments, quote styles,
     // optional `var`, and any loop variable. Unrecognized custom loaders refuse.
@@ -1742,7 +1766,23 @@ fn check_numbered_patch_loader(
     root: &Path,
     report: &mut InjectionReport,
 ) -> std::result::Result<(), PatchRefusal> {
-    let mut readable = Vec::new();
+    // Conservatively refuse if any readable game initializer lacks the known loop:
+    // custom bootstraps can choose a different initializer than script precedence.
+    let mut readable = false;
+    let mut check = |label: String, bytes: &[u8]| {
+        let decoded = decode_ks_bytes(bytes, "Initialize.tjs").ok();
+        let Some(decoded) = decoded.filter(|decoded| looks_like_readable_ks(&decoded.text)) else {
+            return Ok(());
+        };
+        readable = true;
+        if has_numbered_patch_loop(&decoded.text) {
+            return Ok(());
+        }
+        Err((
+            "numbered_patch_loading_unsupported",
+            format!("readable {label} does not contain the documented numbered-patch loop"),
+        ))
+    };
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -1751,11 +1791,7 @@ fn check_numbered_patch_loader(
     {
         if entry.file_type().is_file() && entry.file_name().eq_ignore_ascii_case("Initialize.tjs") {
             if let Ok(bytes) = std::fs::read(entry.path()) {
-                if let Ok(decoded) = decode_ks_bytes(&bytes, "Initialize.tjs") {
-                    if looks_like_readable_ks(&decoded.text) {
-                        readable.push((entry.path().display().to_string(), decoded.text));
-                    }
-                }
+                check(entry.path().display().to_string(), &bytes)?;
             }
         }
     }
@@ -1774,25 +1810,11 @@ fn check_numbered_patch_loader(
                 continue;
             }
             if let Ok(bytes) = archive.read_entry(entry) {
-                if let Ok(decoded) = decode_ks_bytes(&bytes, "Initialize.tjs") {
-                    if looks_like_readable_ks(&decoded.text) {
-                        readable.push((format!("{}/{}", path.display(), entry.name), decoded.text));
-                    }
-                }
+                check(format!("{}/{}", path.display(), entry.name), &bytes)?;
             }
         }
     }
-    // Conservatively refuse if any readable game initializer lacks the known loop:
-    // custom bootstraps can choose a different initializer than script precedence.
-    for (label, text) in &readable {
-        if !has_numbered_patch_loop(text) {
-            return Err((
-                "numbered_patch_loading_unsupported",
-                format!("readable {label} does not contain the documented numbered-patch loop"),
-            ));
-        }
-    }
-    if readable.is_empty() {
+    if !readable {
         let message = "Initialize.tjs is not readable; using the documented default KAG numbered-patch loading rule";
         warn!("{message}");
         report.warnings.push(message.into());
@@ -1865,7 +1887,7 @@ impl FormatPlugin for KirikiriPlugin {
         let mut warnings = Vec::new();
         let mut skipped_scripts = Vec::new();
         // (rel virtual path, archive path, first entry with that name)
-        let mut xp3_cands: Vec<(String, PathBuf, Xp3Entry)> = Vec::new();
+        let mut xp3_cands: Vec<(String, PathBuf, Rc<Xp3Entry>)> = Vec::new();
         let mut open_archives: HashMap<PathBuf, Xp3Archive> = HashMap::new();
 
         for arch_path in &xp3_files {
@@ -1888,7 +1910,7 @@ impl FormatPlugin for KirikiriPlugin {
             };
             // ks_entries() is in index order, so the first yield of a name is the
             // same entry the old linear find returned. Later duplicates reuse it.
-            let mut first_ks: HashMap<String, Xp3Entry> = HashMap::new();
+            let mut first_ks: HashMap<String, Rc<Xp3Entry>> = HashMap::new();
             for entry in archive.ks_entries() {
                 note_xp3_name_inspection();
                 xp3_ks_seen += 1;
@@ -1896,7 +1918,7 @@ impl FormatPlugin for KirikiriPlugin {
                 let rel = format!("{arch_name}/{inner}");
                 let canonical = first_ks
                     .entry(entry.name.clone())
-                    .or_insert_with(|| entry.clone())
+                    .or_insert_with(|| Rc::new(entry.clone()))
                     .clone();
                 xp3_cands.push((rel, arch_path.clone(), canonical));
             }
@@ -1907,6 +1929,7 @@ impl FormatPlugin for KirikiriPlugin {
         // copy of the same script, and picking it would drop the only readable
         // source. Rank only arbitrates between sources that actually decoded.
         let mut readable: Vec<(String, PathBuf, String)> = Vec::new();
+        let mut budget = DecodeBudget::new(MAX_SCRIPT_BYTES);
 
         for (rel, fpath) in &loose_cands {
             let bytes = std::fs::read(fpath)?;
@@ -1915,6 +1938,7 @@ impl FormatPlugin for KirikiriPlugin {
                 skipped_scripts.push((rel.clone(), "decoded to non-script bytes".to_string()));
                 continue;
             }
+            budget.consume(script_cost(&decoded.text))?;
             readable.push((rel.clone(), fpath.clone(), decoded.text));
         }
 
@@ -1932,6 +1956,7 @@ impl FormatPlugin for KirikiriPlugin {
             let virtual_path = PathBuf::from(rel);
             match decode_ks_bytes(&payload, rel) {
                 Ok(decoded) if looks_like_readable_ks(&decoded.text) => {
+                    budget.consume(script_cost(&decoded.text))?;
                     readable.push((rel.clone(), virtual_path, decoded.text));
                 }
                 Ok(_) => {
@@ -3637,6 +3662,38 @@ This is narration.\r\n\
         assert_eq!(names, ["scenario/route/a01.ks"]);
         let about_it = |text: &String| text.starts_with("scenario/route/a01.ks: another script");
         assert!(report.warnings.iter().any(about_it), "{report:?}");
+    }
+
+    #[test]
+    fn scripts_that_expand_too_much_in_total_are_refused() {
+        let dir_guard = tempdir();
+        let dir = dir_guard.path().to_path_buf();
+        // A compressed script inside the archive expands a second time.
+        let packed = dir.join("packed");
+        write_mode2_ks(&packed, &"a".repeat(MAX_SCRIPT_BYTES as usize / 3));
+        let script = fs::read(&packed).unwrap();
+        fs::remove_file(&packed).unwrap();
+        let files: Vec<_> = (0..4)
+            .map(|n| (format!("{n}.ks"), script.clone(), true))
+            .collect();
+        let write = |files: &[(String, Vec<u8>, bool)]| {
+            let archive = crate::kirikiri_xp3::write_xp3_custom(files).unwrap();
+            fs::write(dir.join("data.xp3"), archive).unwrap();
+            KirikiriPlugin::new().extract(&dir)
+        };
+        assert!(write(&files[..2]).is_ok());
+        let error = write(&files).unwrap_err().to_string();
+        assert!(error.contains("exceeds budget"), "{error}");
+        for row in ["a\n", "[name_w n=a]"] {
+            let rows = row.repeat(MAX_SCRIPT_BYTES as usize / 256 + 1);
+            let files = [("0.ks".to_string(), rows.into_bytes(), true)];
+            let error = write(&files).unwrap_err().to_string();
+            assert!(error.contains("exceeds budget"), "{error}");
+        }
+        // The check of the loader copies every sign, so it refuses one of that size.
+        let long = ";".repeat(MAX_LOADER_BYTES);
+        assert!(has_numbered_patch_loop(C124_INIT));
+        assert!(!has_numbered_patch_loop(&format!("{C124_INIT}{long}")));
     }
 
     #[test]

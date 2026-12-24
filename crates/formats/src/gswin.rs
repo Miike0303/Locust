@@ -52,7 +52,7 @@ use locust_core::models::{OutputMode, StringEntry};
 use locust_core::patch::GameLock;
 
 use crate::archive_replace::{guard_target, note_backups, replace_files};
-use crate::util::parse_err;
+use crate::util::{parse_err, DecodeBudget};
 
 const FORMAT_ID: &str = "gswin";
 const PACK_MAGIC: &[u8] = b"DataPack5";
@@ -244,6 +244,14 @@ impl Pack {
             .checked_mul(INDEX_ENTRY)
             .and_then(|size| decode_stream(coded, size))
             .ok_or_else(|| bad("index does not decode"))?;
+        // Entries may overlap, so a small file could ask for any amount of memory.
+        let sizes = index.chunks_exact(INDEX_ENTRY);
+        let total: u64 = sizes
+            .map(|r| u64::from(u32_at(r, INDEX_NAME + 4).unwrap()))
+            .sum();
+        if total > MAX_ARCHIVE_BYTES {
+            return Err(bad("entries are larger than 64 MiB in total"));
+        }
         let mut entries = Vec::with_capacity(count);
         for record in index.chunks_exact(INDEX_ENTRY) {
             let end = record[..INDEX_NAME]
@@ -349,6 +357,7 @@ impl Script {
         }
         let pool = &payload[pool_at..names_at];
         let mut texts_bytes = Vec::with_capacity(strings);
+        let mut used = 0;
         for pair in payload[string_table_at..label_table_at].chunks_exact(8) {
             let start = u32_at(pair, 0).unwrap() as usize;
             let length = u32_at(pair, 4).unwrap() as usize;
@@ -358,6 +367,11 @@ impl Script {
                 .and_then(|raw| raw.split_last())
                 .filter(|(terminator, body)| **terminator == 0 && !body.contains(&0))
                 .ok_or_else(|| bad("string is not a NUL-terminated pool slice"))?;
+            // The only supported layout stores each string once.
+            used += length;
+            if used > pool.len() {
+                return Err(bad("strings overlap in the pool"));
+            }
             texts_bytes.push(text.1.to_vec());
         }
 
@@ -597,6 +611,8 @@ impl FormatPlugin for GsWinPlugin {
             .to_string_lossy()
             .into_owned();
         let mut entries = Vec::new();
+        // Any number of records may name the same string.
+        let mut budget = DecodeBudget::new(MAX_DECODED_BYTES as u64);
         for member in Self::read_archive(&archive)?.entries {
             if !member.data.starts_with(SCRIPT_MAGIC) {
                 continue;
@@ -605,6 +621,7 @@ impl FormatPlugin for GsWinPlugin {
             let script = Script::parse(&member.data, &label)?;
             let file_path = archive.join(&member.name);
             for &(record, role, index) in &script.texts {
+                budget.consume(script.strings[index].len() as u64 + 64)?;
                 let Some(text) = decode_text(&script.strings[index]) else {
                     continue;
                 };
@@ -1072,6 +1089,71 @@ mod tests {
             std::fs::read(dir.path().join("System.dat")).unwrap(),
             sample_archive()
         );
+    }
+
+    /// Every entry may point at the same bytes, so the index decides how much is copied.
+    #[test]
+    fn entries_that_overlap_cannot_multiply_the_archive() {
+        let mut slot = vec![0u8; INDEX_ENTRY];
+        slot[0] = b'S';
+        put_u32(&mut slot, INDEX_NAME + 4, 1 << 20).unwrap();
+        let count = 65; // of 1 MiB each
+        let index = encode_stream(&slot.repeat(count));
+        let mut archive = vec![0u8; 0x800 + (1 << 20)];
+        archive[..PACK_MAGIC.len()].copy_from_slice(PACK_MAGIC);
+        put_u32(&mut archive, PACK_COUNT, count).unwrap();
+        put_u32(&mut archive, PACK_DATA_START, 0x800).unwrap();
+        put_u32(&mut archive, PACK_INDEX_SIZE, index.len()).unwrap();
+        put_u32(&mut archive, PACK_INDEX_OFFSET, 0x800 + (1 << 20)).unwrap();
+        archive.extend_from_slice(&index);
+        let error = Pack::parse(&archive, "x").err().unwrap().to_string();
+        assert!(error.contains("larger than"), "{error}");
+
+        // The strings of a script may overlap in the same way.
+        let mut script = sample_script();
+        let coded = script.split_off(SCRIPT_HEADER);
+        let unpacked = u32_at(&script, 0x18).unwrap() as usize;
+        let mut payload = decode_stream(&coded, unpacked).unwrap();
+        let table = u32_at(&script, 0x24).unwrap() as usize * 8;
+        let longest = payload[table..table + 8].to_vec();
+        for index in 1..u32_at(&script, 0x28).unwrap() as usize {
+            payload[table + index * 8..][..8].copy_from_slice(&longest);
+        }
+        let coded = encode_stream(&payload);
+        put_u32(&mut script, 0x1C, coded.len()).unwrap();
+        script.extend_from_slice(&coded);
+        let error = Script::parse(&script, "x").err().unwrap().to_string();
+        assert!(error.contains("overlap"), "{error}");
+
+        // So may the records: each one that names a string becomes a row with its text.
+        let long = encode_text(&"あ".repeat(1 << 20)).unwrap();
+        let region = record(OP_MESSAGE, 0, &[(KIND_STRING, 0)]);
+        let mut entry = Vec::new();
+        entry.extend(0u32.to_le_bytes());
+        entry.extend((region.len() as u32).to_le_bytes());
+        let mut header = vec![0u8; SCRIPT_HEADER];
+        header[..SCRIPT_MAGIC.len()].copy_from_slice(SCRIPT_MAGIC);
+        put_u32(&mut header, 0x24, 33).unwrap();
+        put_u32(&mut header, 0x28, 1).unwrap();
+        put_u32(&mut header, 0x30, region.len()).unwrap();
+        let script = Script {
+            header,
+            record_table: entry.repeat(33),
+            middle: region,
+            strings: vec![long],
+            label_names: Vec::new(),
+            texts: Vec::new(),
+        }
+        .build()
+        .unwrap();
+        assert_eq!(Script::parse(&script, "x").unwrap().texts.len(), 33);
+        let dir = game_dir();
+        let path = dir.path().join("System.dat");
+        let mut pack = Pack::parse(&std::fs::read(&path).unwrap(), "x").unwrap();
+        pack.entries[0].data = script;
+        std::fs::write(&path, pack.build().unwrap()).unwrap();
+        let error = GsWinPlugin::new().extract(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("exceeds budget"), "{error}");
     }
 
     #[test]
