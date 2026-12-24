@@ -88,7 +88,7 @@ pub(crate) fn openai(model: &str) -> Option<TokenPrice> {
         .checked_sub(11)
         .map(|at| model.split_at_checked(at))
     {
-        Some(Some((name, date))) if is_date_suffix(date) => name,
+        Some(Some((name, date))) if is_date_suffix(date) && date != "-2024-05-13" => name,
         _ => model,
     };
     Some(match model {
@@ -141,6 +141,8 @@ mod tests {
     fn only_a_full_date_is_removed_from_an_openai_id() {
         assert_eq!(openai("gpt-4o-2024-11-20"), openai("gpt-4o"));
         assert_ne!(openai("gpt-4o-mini"), openai("gpt-4o"));
+        // The first snapshot had a higher price and no current page lists it.
+        assert_eq!(openai("gpt-4o-2024-05-13"), None);
         for unlisted in [
             "gpt-4o-11-20",
             "gpt-4o-2024-11-2x",

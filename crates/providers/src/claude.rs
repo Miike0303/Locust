@@ -25,7 +25,7 @@ impl ClaudeProvider {
     }
 }
 
-use crate::openai::{build_batch_prompt, parse_json_array};
+use crate::openai::{build_batch_prompt, parse_json_array, CUT_OFF, DECLINED};
 
 /// Room for a full batch in any language, plus the thinking that newer models
 /// add and count here. It also bounds what one call can overshoot a spend limit.
@@ -179,10 +179,8 @@ impl TranslationProvider for ClaudeProvider {
 
         // Name the cause when the answer is unusable, not the broken JSON.
         let cause = match claude_resp.stop_reason.as_deref() {
-            Some("refusal") => Some("Claude declined to translate this batch"),
-            Some("max_tokens") => {
-                Some("Claude's answer was too long and was cut off; use a smaller batch size")
-            }
+            Some("refusal") => Some(DECLINED),
+            Some("max_tokens") => Some(CUT_OFF),
             _ => None,
         };
         let complete = parsed
