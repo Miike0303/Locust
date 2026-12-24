@@ -25,6 +25,18 @@ impl Default for ArgosProvider {
     }
 }
 
+/// The code of a language in LibreTranslate. Every version knows the short codes; none
+/// knows `zh-CN`, `zh-TW` or a region such as `es-419`.
+fn language_code(code: &str) -> String {
+    match crate::deepl::target_code(code).as_str() {
+        "ZH-HANT" => return "zt".into(),
+        "PT-BR" => return "pb".into(),
+        _ => {}
+    }
+    let base = code.trim().split(['-', '_']).next().unwrap_or_default();
+    base.to_lowercase()
+}
+
 #[derive(Serialize)]
 struct ArgosRequest {
     q: Vec<String>,
@@ -61,15 +73,12 @@ impl TranslationProvider for ArgosProvider {
             return Ok(Vec::new());
         }
 
-        let source_lang = &requests[0].source_lang;
-        let target_lang = &requests[0].target_lang;
-
         let sources: Vec<String> = requests.iter().map(|r| r.source.clone()).collect();
 
         let body = ArgosRequest {
             q: sources,
-            source: source_lang.clone(),
-            target: target_lang.clone(),
+            source: language_code(&requests[0].source_lang),
+            target: language_code(&requests[0].target_lang),
         };
 
         let resp = self
@@ -86,9 +95,11 @@ impl TranslationProvider for ArgosProvider {
             })?;
 
         if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
             return Err(LocustError::ProviderError(
                 crate::error_sanitizer::sanitize_provider_error(
-                    &format!("Argos returned status {}", resp.status()),
+                    &format!("Argos returned status {status}: {}", body.trim()),
                     &[],
                 ),
             ));
@@ -234,6 +245,54 @@ mod tests {
         assert_eq!(results[0].translation, "Hola");
         assert_eq!(results[1].translation, "Mundo");
         assert_eq!(results[2].translation, "Prueba");
+    }
+
+    #[test]
+    fn the_language_codes_of_the_server_are_used() {
+        for (code, expected) in [
+            ("zh-CN", "zh"),
+            ("zh-TW", "zt"),
+            ("zh-Hant", "zt"),
+            ("zh_MO", "zt"),
+            ("pt-BR", "pb"),
+            ("pt", "pt"),
+            ("es-419", "es"),
+            ("ja", "ja"),
+            ("auto", "auto"),
+        ] {
+            assert_eq!(language_code(code), expected, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_says_why() {
+        let server = MockServer::start();
+        let endpoint = server.mock(|when, then| {
+            when.method(POST)
+                .path("/translate")
+                .json_body_partial(r#"{"source": "ja", "target": "zh"}"#);
+            then.status(400)
+                .body("{\"error\": \"zh is not supported\"}\n");
+        });
+        let request = TranslationRequest {
+            entry_id: "e1".to_string(),
+            source: "Hello".to_string(),
+            source_lang: "ja".to_string(),
+            target_lang: "zh-CN".to_string(),
+            context: None,
+            glossary_hint: None,
+        };
+        let provider = ArgosProvider::new(server.base_url());
+        let error = provider.translate(&[request]).await.unwrap_err();
+        endpoint.assert();
+        let error = error.to_string();
+        assert!(
+            error.contains("Argos returned status 400 Bad Request: "),
+            "{error}"
+        );
+        assert!(error.contains("zh is not supported"), "{error}");
+        // The app only recognizes an error of one line.
+        assert!(!error.contains('\n'));
     }
 
     #[tokio::test]
