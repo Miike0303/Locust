@@ -169,6 +169,24 @@ async fn deepl_paid_tier_cost_gate_stops_the_next_batch() {
 }
 
 #[tokio::test]
+async fn a_refused_batch_does_not_stop_a_job_with_a_cost_limit() {
+    let server = MockServer::start();
+    let refused = server.mock(|when, then| {
+        when.method(POST).body_contains("Hello");
+        then.status(429);
+    });
+    let [_, goodbye] = mock_translations(&server);
+    let (db, outcome, _) = run_deepl_job(&server, false, Some(1.0), 1).await;
+    outcome.unwrap();
+    refused.assert_hits(1);
+    goodbye.assert_hits(1);
+    assert_saved_translations(&db, [None, Some("Adiós")]);
+    let runs = db.get_translation_runs().unwrap();
+    assert!((runs[0].cost_usd - "Goodbye".len() as f64 * 0.00002).abs() < 1e-12);
+    assert!(runs[0].cost_is_complete);
+}
+
+#[tokio::test]
 async fn deepl_count_mismatches_save_no_results() {
     for translations in [vec!["EXTRA", "Hola", "Adiós"], vec!["Hola"], vec![]] {
         let server = MockServer::start();

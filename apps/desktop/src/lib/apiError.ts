@@ -125,6 +125,14 @@ const SPANISH_ONLY_EXACT: Record<string, MessageKey> = {
 
 type PrefixRule = { prefix: string; key: MessageKey; detail?: boolean; singleLine?: boolean; spanishOnly?: boolean };
 
+// The names of the services that share the OpenAI adapter (`error_name` in openai.rs).
+const COMPATIBLE_PROVIDERS = ["OpenAI", "DeepSeek", "Grok (xAI)", "Grok (subscription)", "Google Gemini", "LM Studio (local LLM)", "Custom endpoint"];
+const CREDIT_CODES = /credit_balance_exhausted|spend_limit_exceeded|enforced_spend_limit_reached/;
+const COMPATIBLE_PATTERN = COMPATIBLE_PROVIDERS.map(name => name.replace(/[()]/g, String.raw`\$&`)).join("|");
+const CREDENTIALS = new RegExp(String.raw`^provider error: (${COMPATIBLE_PATTERN}|Claude|DeepL) returned status (?:401(?: Unauthorized)?|403(?: Forbidden)?)(?:: .*)?$`);
+const REFUSED = new RegExp(String.raw`^provider error: (${COMPATIBLE_PATTERN}|Claude|DeepL) returned status (402|429|456)(?: [^:]*)?(?:: (.*))?$`);
+const RATE_LIMITED = new RegExp(String.raw`^provider error: (?:${COMPATIBLE_PATTERN}|Claude|DeepL|Ollama|Google Translate|Argos) returned status 429(?: Too Many Requests)?(?:: .*)?$`);
+
 const PREFIXES: PrefixRule[] = [
     { prefix: "backup error: cannot verify backup references; deletion refused: ", key: "api.error.backupReferencesUnverifiable", singleLine: true },
 	// Batch 3: opaque paths/parser diagnostics stay in the existing raw logs.
@@ -134,7 +142,7 @@ const PREFIXES: PrefixRule[] = [
 	{ prefix: "unsafe zip entry: ", key: "api.error.patchUnsafeEntry", singleLine: true, spanishOnly: true },
 	// Verified provider Display prefixes. Opaque response bodies belong only in logs.
 	...[
-		"provider error: OpenAI connection failed: ",
+		...COMPATIBLE_PROVIDERS.map(name => `provider error: ${name} connection failed: `),
 		"provider error: Claude connection failed: ",
 		"provider error: DeepL connection failed: ",
 		"provider error: Ollama connection failed: ",
@@ -142,7 +150,7 @@ const PREFIXES: PrefixRule[] = [
 		"provider error: Google Translate request failed: ",
 	].map(prefix => ({ prefix, key: "api.error.providerConnection" as const, singleLine: true })),
 	...[
-		"provider error: OpenAI malformed response: ",
+		...COMPATIBLE_PROVIDERS.map(name => `provider error: ${name} malformed response: `),
 		"provider error: Claude malformed response: ",
 		"provider error: Ollama malformed response: ",
 		"provider error: DeepL returned malformed response: ",
@@ -250,9 +258,18 @@ function mapProviderFailure(body: string): string | null {
 	if (exact) return t(exact);
 
 	// Rust http::StatusCode Display includes the canonical reason phrase.
-	const credentials = /^provider error: (OpenAI|Claude|DeepL) returned status (?:401(?: Unauthorized)?|403(?: Forbidden)?)(?:: .*)?$/.exec(body);
+	const credentials = CREDENTIALS.exec(body);
+	if (credentials?.[1] === "Grok (subscription)") {
+		// 403: the plan has no access, or xAI refused the text. A new login does not help.
+		return body.includes(" returned status 401") ? t("api.error.grokSessionExpired") : null;
+	}
 	if (credentials) return t("api.error.providerCredentialsRejected", { name: credentials[1] });
-	if (/^provider error: (?:OpenAI|Claude|DeepL|Ollama|Google Translate|Argos) returned status 429(?: Too Many Requests)?(?:: .*)?$/.test(body)) {
+	const [, name, status, detail = ""] = REFUSED.exec(body) ?? [];
+	// Other services use the code of OpenAI for limits per minute as well.
+	if (status === "402" || status === "456" || CREDIT_CODES.test(detail) || (name === "OpenAI" && detail.includes("insufficient_quota"))) {
+		return t("api.error.providerOutOfCredit");
+	}
+	if (RATE_LIMITED.test(body)) {
 		return t("api.error.providerRateLimited");
 	}
 

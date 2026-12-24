@@ -80,12 +80,18 @@ where
             Ok(v) => return Ok(v),
             Err(e) => {
                 if is_retryable(&e) && attempt < config.max_attempts - 1 {
-                    let mut delay_ms = jitter_delay(compute_delay(config, attempt));
+                    let wait_ms = requested_wait(&e).map_or(0, |wait| wait.as_millis() as u64);
+                    if wait_ms > MAX_REQUESTED_WAIT_MS {
+                        return Err(e);
+                    }
+                    let mut delay_ms = jitter_delay(compute_delay(config, attempt)).max(wait_ms);
                     if let Some(dl) = deadline {
                         let remaining = dl
                             .saturating_duration_since(tokio::time::Instant::now())
                             .as_millis() as u64;
-                        if remaining == 0 {
+                        // An earlier request would only be refused again, and a later one
+                        // needs time for its answer.
+                        if remaining == 0 || wait_ms > remaining / 2 {
                             return Err(e);
                         }
                         delay_ms = delay_ms.min(remaining);
@@ -148,6 +154,18 @@ fn returned_status(message: &str) -> Option<u16> {
     })
 }
 
+/// A job without a deadline does not sleep longer than this because a server says so.
+const MAX_REQUESTED_WAIT_MS: u64 = 10 * 60 * 1000;
+
+/// How long the server asks to wait: `X returned status 429 ...: retry after 20 s: ...`.
+fn requested_wait(error: &LocustError) -> Option<Duration> {
+    let message = error.to_string();
+    let (_, status) = message.split_once("returned status ")?;
+    let (_, detail) = status.split_once(": ")?;
+    let (seconds, _) = detail.strip_prefix("retry after ")?.split_once(" s")?;
+    Some(Duration::from_secs(seconds.parse().ok()?))
+}
+
 fn bare_status_codes(message: &str) -> impl Iterator<Item = u16> + '_ {
     let mut after_comparison = false;
     message.split_whitespace().filter_map(move |token| {
@@ -177,6 +195,19 @@ pub fn is_retryable(e: &LocustError) -> bool {
             // A count of 500 texts is no server error either.
             if lower.starts_with("could not parse json array from response")
                 || lower.starts_with("translation count mismatch")
+            {
+                return false;
+            }
+            // An account without credit gets the status of a rate limit. Other services
+            // use OpenAI's `insufficient_quota` for limits per minute as well.
+            let codes = [
+                "credit_balance_exhausted",
+                "spend_limit_exceeded",
+                "enforced_spend_limit_reached",
+            ];
+            let openai = lower.starts_with("openai returned");
+            if codes.iter().any(|code| lower.contains(code))
+                || openai && lower.contains("insufficient_quota")
             {
                 return false;
             }
@@ -407,6 +438,55 @@ mod tests {
             "OpenAI returned status 400 Bad Request: max_tokens must be <= 500".into(),
         );
         assert!(!is_retryable(&error));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_that_the_server_asks_for_is_respected() {
+        let slow = "X returned status 429 Too Many Requests: retry after 40 s: not now";
+        let long = "X returned status 429 Too Many Requests: retry after 100 s: not now";
+        let quoted = "X returned status 429 Too Many Requests: please retry after 40 s: not now";
+        let day = "X returned status 429 Too Many Requests: retry after 86400 s: not now";
+        let limited = RetryConfig::default();
+        let endless = RetryConfig {
+            overall_deadline: None,
+            ..RetryConfig::default()
+        };
+        for (config, message, waits, calls) in [
+            (&limited, slow, 80..=81, 3),
+            (&limited, long, 0..=0, 1),
+            (&limited, quoted, 1..=5, 3),
+            (&endless, long, 200..=201, 3),
+            (&endless, day, 0..=0, 1),
+        ] {
+            let made = std::sync::atomic::AtomicU32::new(0);
+            let start = tokio::time::Instant::now();
+            let outcome: Result<()> = with_retry(config, || {
+                made.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err(LocustError::ProviderError(message.into())))
+            })
+            .await;
+            assert!(outcome.unwrap_err().to_string().contains(message));
+            assert_eq!(made.load(Ordering::SeqCst), calls, "{message}");
+            let waited = start.elapsed().as_secs();
+            assert!(waits.contains(&waited), "{message}: {waited}");
+        }
+    }
+
+    #[test]
+    fn an_account_without_credit_is_not_retried() {
+        for (name, code, expected) in [
+            ("OpenAI", "insufficient_quota", false),
+            ("OpenAI", "credit_balance_exhausted", false),
+            ("OpenAI", "project_spend_limit_exceeded", false),
+            ("Claude", "enforced_spend_limit_reached", false),
+            ("OpenAI", "rate_limit_exceeded", true),
+            // Alibaba's service answers this for a limit per minute.
+            ("Custom endpoint", "insufficient_quota", true),
+        ] {
+            let message = format!("{name} returned status 429 Too Many Requests: {code}");
+            let error = LocustError::ProviderError(message);
+            assert_eq!(is_retryable(&error), expected, "{name} {code}");
+        }
     }
 
     #[test]

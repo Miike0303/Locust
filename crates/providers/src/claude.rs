@@ -127,17 +127,7 @@ impl TranslationProvider for ClaudeProvider {
             })?;
 
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body_text = crate::error_sanitizer::sanitize_provider_error(
-                &resp.text().await.unwrap_or_default(),
-                &[&self.api_key],
-            );
-            return Err(LocustError::ProviderError(
-                crate::error_sanitizer::sanitize_provider_error(
-                    &format!("Claude returned status {}: {}", status, body_text),
-                    &[&self.api_key],
-                ),
-            ));
+            return Err(crate::http_error::refused("Claude", "claude", &self.api_key, resp).await);
         }
 
         let claude_resp: ClaudeResponse = resp.json().await.map_err(|e| {

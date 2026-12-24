@@ -168,7 +168,8 @@ impl TranslationProvider for DeepLProvider {
                 Ok(results) => successes.extend(results),
                 Err(error) => {
                     // The next requests would be refused for the same reason.
-                    let message = match error {
+                    let usage = error.usage().cloned();
+                    let message = match error.without_usage() {
                         LocustError::ProviderError(message) => message,
                         other => other.to_string(),
                     };
@@ -178,6 +179,10 @@ impl TranslationProvider for DeepLProvider {
                             .iter()
                             .map(|request| {
                                 let error = LocustError::ProviderError(message.clone());
+                                let error = match &usage {
+                                    Some(usage) => error.with_usage(usage.clone()),
+                                    None => error,
+                                };
                                 (request.entry_id.clone(), error)
                             })
                             .collect(),
@@ -265,17 +270,7 @@ impl DeepLProvider {
             })?;
 
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body_text = crate::error_sanitizer::sanitize_provider_error(
-                &resp.text().await.unwrap_or_default(),
-                &[&self.api_key],
-            );
-            return Err(LocustError::ProviderError(
-                crate::error_sanitizer::sanitize_provider_error(
-                    &format!("DeepL returned status {}: {}", status, body_text),
-                    &[&self.api_key],
-                ),
-            ));
+            return Err(crate::http_error::refused("DeepL", "deepl", &self.api_key, resp).await);
         }
 
         let deepl_resp: DeepLResponse = resp.json().await.map_err(|e| {
@@ -529,6 +524,10 @@ mod tests {
         let (failed_ids, errors): (Vec<_>, Vec<_>) = failed.into_iter().unzip();
         assert_eq!(failed_ids, ids(50..120));
         assert!(errors.iter().all(locust_core::translation::is_retryable));
+        for error in &errors {
+            assert_eq!(error.usage().unwrap().cost_usd, Some(0.0));
+            assert_eq!(error.to_string().matches("provider error").count(), 1);
+        }
 
         // One request has nothing to keep: its error is reported as it is.
         successes.clear();
@@ -563,7 +562,8 @@ mod tests {
                     DeepLProvider::with_base_url("test-key".into(), free_tier, server.base_url());
                 let outcome = provider.translate(&batch_requests()).await;
                 mock.assert_hits(1);
-                let LocustError::ProviderError(message) = outcome.unwrap_err() else {
+                let LocustError::ProviderError(message) = outcome.unwrap_err().without_usage()
+                else {
                     panic!("auth/quota failure must remain a provider error");
                 };
                 assert!(message.contains(&status.to_string()), "{message}");

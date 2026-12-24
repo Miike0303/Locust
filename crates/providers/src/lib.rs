@@ -4,6 +4,7 @@ pub mod claude;
 pub mod deepl;
 mod error_sanitizer;
 pub mod google;
+mod http_error;
 pub mod mock;
 mod model_policy;
 pub mod ollama;
