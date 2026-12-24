@@ -171,6 +171,57 @@ fn base_patch_and_generated_override_by_resource() {
     );
 }
 
+#[test]
+fn one_unreadable_resource_does_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let (game, menu) = (inner("en", "Game"), inner("en", "Menu"));
+    let pak = |name: &str, files: &[(&str, &str)]| {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, greeting)| PakWriteFile {
+                name: name.to_string(),
+                data: if greeting.is_empty() {
+                    b"not a locres".to_vec()
+                } else {
+                    let file = locres("Dialog", &[("Greeting", greeting)]);
+                    file.serialize().unwrap()
+                },
+            })
+            .collect();
+        let bytes = write_pak(DEFAULT_MOUNT_POINT, 8, &files, name).unwrap();
+        fs::write(dir.path().join(name), bytes).unwrap();
+    };
+    let plugin = UnrealPlugin::new();
+    pak("Game.pak", &[(&game, ""), (&menu, "Hello")]);
+    let found = plugin.extract_with_diagnostics(dir.path()).unwrap();
+    assert_eq!(greeting_of(&found.entries), ["Hello"]);
+    assert!(!found.complete, "saved rows of the unread file must stay");
+    assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+    assert!(found.warnings[0].contains("Game.locres"));
+
+    // The texts of an older copy could be written over an unread update.
+    pak("Game.pak", &[(&game, "Old"), (&menu, "Hello")]);
+    pak("Game_P.pak", &[(&game, "")]);
+    let error = plugin.extract(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("superseded"), "{error}");
+
+    fs::remove_file(dir.path().join("Game.pak")).unwrap();
+    let error = plugin.extract(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("Game.locres"), "{error}");
+}
+
+#[test]
+fn archives_without_localization_say_so() {
+    let dir = tempfile::tempdir().unwrap();
+    write_pak_named(
+        dir.path(),
+        "Game.pak",
+        &[("TestGame/Content/Text.bin", locres("Dialog", &[]))],
+    );
+    let error = UnrealPlugin::new().extract(dir.path()).unwrap_err();
+    assert!(error.to_string().contains("no .locres"), "{error}");
+}
+
 /// The paths of a patch pak as the engine resolves them.
 fn pak_paths(path: &Path) -> Vec<String> {
     let index = read_index(&fs::read(path).unwrap(), "patch.pak").unwrap();
