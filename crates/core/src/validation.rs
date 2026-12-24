@@ -489,6 +489,15 @@ fn invalid_provenance_issue(entry: &StringEntry, error: &LocustError) -> Validat
     }
 }
 
+/// The ASCII digit for a decimal digit of the scripts that translations use.
+fn ascii_digit(c: char) -> char {
+    // Fullwidth, Arabic, Persian and Urdu, Devanagari, Bengali, Thai.
+    ['０', '٠', '۰', '०', '০', '๐']
+        .into_iter()
+        .find_map(|zero| char::from_digit((c as u32).checked_sub(zero as u32)?, 10))
+        .unwrap_or(c)
+}
+
 /// Inspect only text left by the existing control/placeholder scanners. Remove
 /// their minted tokens too, without introducing word boundaries that could
 /// turn a formatted HP50 into a standalone visible integer.
@@ -504,13 +513,7 @@ fn visible_integers(text: &str) -> (BTreeMap<String, usize>, BTreeSet<String>) {
         tail = after;
     }
     visible.push_str(tail);
-    let chars: Vec<_> = visible
-        .chars()
-        .map(|c| match c {
-            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
-            _ => c,
-        })
-        .collect();
+    let chars: Vec<_> = visible.chars().map(ascii_digit).collect();
     let mut spans = Vec::new();
     let mut index = 0;
     while index < chars.len() {
@@ -533,7 +536,7 @@ fn visible_integers(text: &str) -> (BTreeMap<String, usize>, BTreeSet<String>) {
             // A leading decimal point/comma (including .5) is ambiguous too.
             || start
                 .checked_sub(1)
-                .is_some_and(|p| matches!(chars[p], '.' | ',' | '．' | '，'));
+                .is_some_and(|p| matches!(chars[p], '.' | ',' | '．' | '，' | '٫' | '٬'));
         if i > 0 {
             let previous_end = spans[i - 1].1;
             let gap = &chars[previous_end..start];
@@ -545,6 +548,8 @@ fn visible_integers(text: &str) -> (BTreeMap<String, usize>, BTreeSet<String>) {
                     '.' | ','
                         | '．'
                         | '，'
+                        | '٫'
+                        | '٬'
                         | '-'
                         | '–'
                         | '—'

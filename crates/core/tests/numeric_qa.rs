@@ -83,6 +83,16 @@ fn empty_source_is_skipped() {
 }
 
 #[test]
+fn digits_of_other_scripts_are_the_same_numbers() {
+    for number in ["١٢", "۱۲", "१२", "১২", "๑๒"] {
+        assert!(numeric_issues("Collect 12", number).is_empty(), "{number}");
+    }
+    assert_mismatch("Collect 12 gems", "اجمع ١٣ جوهرة", &["12"], &["13"]);
+    assert!(numeric_issues("1.5", "١٫٥").is_empty());
+    assert!(numeric_issues("1,000 gems", "١٬٠٠٠ جوهرة").is_empty());
+}
+
+#[test]
 fn ambiguous_numeric_forms_are_skipped() {
     for source in [
         "1.5",

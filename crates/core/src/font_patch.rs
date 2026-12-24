@@ -195,7 +195,22 @@ fn write_font_patch_with(
 
 #[cfg(not(windows))]
 fn publish_font_patch(staging: &Path, output: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(staging, output)
+    match std::fs::hard_link(staging, output) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            publish_without_link(staging, output)
+        }
+        done => done,
+    }
+}
+
+/// FAT and exFAT have no hard links. Take the name first, which refuses an
+/// existing file, and then replace the empty file that this call made.
+#[cfg(not(windows))]
+fn publish_without_link(staging: &Path, output: &Path) -> std::io::Result<()> {
+    drop(std::fs::File::create_new(output)?);
+    std::fs::rename(staging, output).inspect_err(|_| {
+        let _ = std::fs::remove_file(output);
+    })
 }
 
 #[cfg(windows)]
@@ -506,6 +521,20 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"winner");
         assert_eq!(std::fs::read(&foreign).unwrap(), b"another operation");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_drive_without_hard_links_gets_the_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staging, output) = (dir.path().join("staging"), dir.path().join("font.zip"));
+        std::fs::write(&staging, b"first").unwrap();
+        publish_without_link(&staging, &output).unwrap();
+        std::fs::write(&staging, b"second").unwrap();
+        assert!(publish_without_link(&staging, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"first");
+        assert!(publish_without_link(&dir.path().join("gone"), &dir.path().join("other")).is_err());
+        assert!(!dir.path().join("other").exists());
     }
 
     #[test]
