@@ -1214,7 +1214,9 @@ impl RenPyPlugin {
             }
 
             // Character("Name") in define or $ — extract the character name
-            if let Some(name) = extract_character_name(trimmed) {
+            if let Some(name) = extract_character_name(trimmed)
+                .filter(|_| !is_dynamic_character(&all_lines[line_idx..]))
+            {
                 let id = format!("{}#{}", filename, line_num);
                 let mut entry = StringEntry::new(id, name, file_path.to_path_buf());
                 entry.tags = vec!["actor_name".to_string()];
@@ -1580,7 +1582,7 @@ fn extract_say_parts(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
         || trimmed.starts_with('#')
         || trimmed.starts_with("label ")
         || trimmed.starts_with("jump ")
-        || trimmed.starts_with("return")
+        || trimmed.starts_with("return ")
         || trimmed.starts_with("define ")
         || trimmed.starts_with("default ")
         || trimmed.starts_with("menu:")
@@ -1598,11 +1600,10 @@ fn extract_say_parts(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
         || trimmed.starts_with("with ")
         || trimmed.starts_with("play ")
         || trimmed.starts_with("stop ")
-        || trimmed.starts_with("pause")
+        || trimmed.starts_with("pause ")
         || trimmed.starts_with("call ")
-        || trimmed.starts_with("pass")
+        || trimmed.starts_with("pass ")
         || trimmed.starts_with("translate ")
-        || trimmed.starts_with("_")
         // Image/UI property keywords
         || trimmed.starts_with("idle ")
         || trimmed.starts_with("hover ")
@@ -1740,7 +1741,7 @@ fn extract_say_parts(line: &str) -> Option<(Option<Cow<'_, str>>, &str)> {
 /// games. Zero when there is none.
 fn say_who_len(line: &str) -> usize {
     let part = |rest: &str| {
-        rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))
             .unwrap_or(rest.len())
     };
     let mut end = part(line);
@@ -3518,15 +3519,7 @@ fn extract_define_string(line: &str) -> Option<&str> {
     // Skip non-translatable define patterns
     let before_eq = &trimmed[7..trimmed.find('=')?];
     let var_name = before_eq.trim();
-    if var_name.starts_with("config.version")
-        || var_name.starts_with("config.save_directory")
-        || var_name.starts_with("config.window_title")
-        || var_name.starts_with("config.window")
-        || var_name.starts_with("config.screen_width")
-        || var_name.starts_with("config.screen_height")
-        || var_name.starts_with("config.name") && !var_name.contains("_(")
-        || var_name.starts_with("config.language")
-        || var_name.starts_with("config.layer")
+    if var_name.starts_with("config.")
         || var_name.starts_with("build.")
         || var_name.starts_with("bubble.")
         || is_gui_non_translatable(var_name)
@@ -3549,11 +3542,12 @@ fn extract_define_string(line: &str) -> Option<&str> {
 
 fn extract_underscore_call(line: &str) -> Option<&str> {
     let trimmed = line.trim();
-    // Match _("text") or __("text") but not _p("text")
-    let start = trimmed.find("_(\"").or_else(|| trimmed.find("__(\""))?;
-    let paren_pos = trimmed[start..].find("(\"")? + start;
-    let inner = &trimmed[paren_pos + 1..]; // after `(`
-    let (text, _) = extract_quoted_string(inner)?;
+    // Match _("text"), __("text") and their single-quoted forms, but not _p("text")
+    let start = ["_(\"", "_('"]
+        .iter()
+        .filter_map(|call| trimmed.find(call))
+        .min()?;
+    let (text, _) = extract_say_literal(&trimmed[start + 2..])?;
     if !text.is_empty() {
         Some(text)
     } else {
@@ -3575,34 +3569,56 @@ fn extract_p_call(line: &str) -> Option<&str> {
     }
 }
 
+/// Whether the call that starts in the first line has `dynamic=True` in any of its lines.
+fn is_dynamic_character(lines: &[&str]) -> bool {
+    let mut open = 0isize;
+    for line in lines {
+        if line.replace(' ', "").contains("dynamic=True") {
+            return true;
+        }
+        open += line.matches('(').count() as isize - line.matches(')').count() as isize;
+        if open <= 0 {
+            return false;
+        }
+    }
+    false
+}
+
 /// Extract character name from Character("Name", ...) definitions
 fn extract_character_name(line: &str) -> Option<&str> {
     let trimmed = line.trim();
-    // Must be a define or $ assignment with Character(...)
-    if !trimmed.starts_with("define ") && !trimmed.starts_with("$ ") {
+    let (before, after) = trimmed.split_once("Character(")?;
+    // The name of a dynamic character is a Python expression.
+    if before.ends_with("Dynamic") || after.replace(' ', "").contains("dynamic=True") {
         return None;
     }
-    // Find Character( call
-    let char_pos = trimmed.find("Character(")?;
-    let after = &trimmed[char_pos + 10..]; // after `Character(`
-    let after_trimmed = after.trim();
-    // Skip Character(None, ...) and Character(_("..."), ...) (already handled by _() extractor)
-    if after_trimmed.starts_with("None") || after_trimmed.starts_with("_(") {
+    // Not Character(None, ...) nor Character(_("..."), ...), which the _() extractor reads.
+    let (name, _) = extract_say_literal(after)?;
+    // Skip empty names and pure variable references like "[name]"
+    if name.is_empty() || (name.starts_with('[') && name.ends_with(']') && !name.contains(' ')) {
         return None;
     }
-    // Extract the quoted name
-    if let Some((name, _)) = extract_quoted_string(after_trimmed) {
-        // Skip empty names and pure variable references like "[name]"
-        if name.is_empty() {
-            return None;
-        }
-        // Pure variable reference: skip (e.g., "[name]" or "[l]")
-        if name.starts_with('[') && name.ends_with(']') && !name.contains(' ') {
-            return None;
-        }
-        return Some(name);
+    let is_word = |text: &str| text.chars().all(|c| c.is_alphanumeric() || c == '_');
+    // An identifier, and not a name to show: `getCharacter("gil")`, `ShopCharacter("hal")`,
+    // or `"player_name"`.
+    let class = before
+        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or_default();
+    let is_class = class.starts_with(char::is_uppercase);
+    if (!class.is_empty() && (!is_class || name.starts_with(char::is_lowercase)))
+        || (name.contains('_') && is_word(name))
+    {
+        return None;
     }
-    None
+    // A declaration, or an assignment in Python.
+    let declared = ["define ", "default ", "$ "]
+        .iter()
+        .any(|word| before.starts_with(word));
+    let assigned = before
+        .split_once('=')
+        .is_some_and(|(target, _)| target.trim().split('.').all(is_word));
+    (declared || assigned).then_some(name)
 }
 
 /// Extract text from renpy.notify("text") or renpy.input("text") calls
@@ -3615,7 +3631,7 @@ fn extract_renpy_call<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     if after_trimmed.starts_with("_(") {
         return None;
     }
-    let (text, _) = extract_quoted_string(after_trimmed)?;
+    let (text, _) = extract_say_literal(after_trimmed)?;
     if !text.is_empty() && !is_file_reference(text) {
         Some(text)
     } else {
@@ -3624,12 +3640,12 @@ fn extract_renpy_call<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// Extract translatable text from screen UI elements:
-/// text "string", textbutton "string", tooltip "string"
+/// text "string", textbutton "string", tooltip "string", and `show text "string"`
 fn extract_screen_text(line: &str) -> Option<&str> {
     let trimmed = line.trim();
 
     // Match: text "string", textbutton "string", tooltip "string", tooltip ("string")
-    let prefixes = &["text ", "textbutton ", "tooltip "];
+    let prefixes = &["text ", "textbutton ", "tooltip ", "show text "];
 
     for &prefix in prefixes {
         if !trimmed.starts_with(prefix) {
@@ -3641,17 +3657,9 @@ fn extract_screen_text(line: &str) -> Option<&str> {
         if rest.starts_with("_(") || rest.starts_with("__(") {
             return None;
         }
-        // Skip variable references (no quote)
-        if !rest.starts_with('"') && !rest.starts_with("(\"") {
-            return None;
-        }
-        // Handle tooltip ("string") with parens
-        let rest = if rest.starts_with("(\"") {
-            &rest[1..]
-        } else {
-            rest
-        };
-        let (text, _) = extract_quoted_string(rest)?;
+        // Handle tooltip ("string") with parens. A variable reference has no quote.
+        let rest = rest.strip_prefix('(').unwrap_or(rest);
+        let (text, _) = extract_say_literal(rest)?;
         if text.is_empty() || is_file_reference(text) {
             return None;
         }
@@ -10069,6 +10077,82 @@ label after:
                     "'Anónimo donó 20 $. \\\"¿Será real?\\\"'"
                 )
         );
+    }
+
+    #[test]
+    fn names_and_interface_texts_are_found_in_every_spelling() {
+        let lines = [
+            ("define a = Character('Ann')", Some("Ann")),
+            ("define b = Character(_('Bob'), color='#fff')", Some("Bob")),
+            (
+                "default c = ShopCharacter(\"Ms. Cole\", 3)",
+                Some("Ms. Cole"),
+            ),
+            ("$ d = Character(\"Dan\")", Some("Dan")),
+            ("label start:", None),
+            (
+                "    show text \"Going to sleep...\" with dissolve",
+                Some("Going to sleep..."),
+            ),
+            ("    _e \"Hello\"", Some("Hello")),
+            ("    passenger \"Hi\"", Some("Hi")),
+            ("    小明 \"你好\"", Some("你好")),
+            ("    $ renpy.notify('Saved it')", Some("Saved it")),
+            ("    return", None),
+            ("screen shop():", None),
+            ("    textbutton 'Buy' action Return()", Some("Buy")),
+            ("    textbutton _('Sell') action Return()", Some("Sell")),
+            ("    text 'It\\'s closed'", Some("It\\'s closed")),
+            ("init python:", None),
+            ("    f = Character(\"Fay\")", Some("Fay")),
+            // Names that are code, and settings of the engine.
+            ("    g = getCharacter(\"gil\")", None),
+            ("    h = ShopCharacter(\"hal\")", None),
+            ("    $ gil = getCharacter('gil')", None),
+            ("define i = Character(\"player\", dynamic = True)", None),
+            ("define l = Character('player', color=\"#fff\",", None),
+            ("    dynamic=True)", None),
+            ("define j = DynamicCharacter(\"player_name\")", None),
+            ("define k = Character(\"[player]\")", None),
+            ("define config.default_language = \"english\"", None),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = game.join("script.rpy");
+        let source: String = lines.iter().map(|(line, _)| format!("{line}\n")).collect();
+        fs::write(&script, &source).unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(root.path()).unwrap();
+        let found: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.source.as_str()))
+            .collect();
+        let ids: Vec<String> = (1..=lines.len())
+            .map(|n| format!("script.rpy#{n}"))
+            .collect();
+        let expected: Vec<(&str, &str)> = lines
+            .iter()
+            .zip(&ids)
+            .filter_map(|((_, text), id)| Some((id.as_str(), (*text)?)))
+            .collect();
+        assert_eq!(found, expected);
+
+        let count = entries.len();
+        for entry in &mut entries {
+            entry.translation = Some("L'X".into());
+        }
+        let report = plugin.inject(root.path(), &entries).unwrap();
+        assert_eq!(report.strings_written, count, "{report:?}");
+        let replaced = fs::read_to_string(&script).unwrap();
+        for ((line, text), new) in lines.iter().zip(replaced.lines()) {
+            let expected = match text {
+                Some(text) if line.contains(&format!("'{text}'")) => line.replace(text, "L\\'X"),
+                Some(text) => line.replace(text, "L'X"),
+                None => line.to_string(),
+            };
+            assert_eq!(new, expected);
+        }
     }
 
     #[test]
