@@ -15,6 +15,31 @@ use crate::openai::{build_batch_prompt, parse_json_array};
 
 const MAX_PROMPT_UNITS: usize = 24_000;
 
+/// The rows without a translation, and why.
+type Failures = Vec<(String, LocustError)>;
+
+fn same_error(error: &LocustError) -> LocustError {
+    match error {
+        LocustError::ProviderError(message) => LocustError::ProviderError(message.clone()),
+        LocustError::ProviderNotConfigured(message) => {
+            LocustError::ProviderNotConfigured(message.clone())
+        }
+        LocustError::IoError(error) => std::io::Error::new(error.kind(), error.to_string()).into(),
+        other => LocustError::ProviderError(other.to_string()),
+    }
+}
+
+fn too_long(request: &TranslationRequest) -> LocustError {
+    let message = format!(
+        "Antigravity command line limit exceeded by entry {}; shorten its source/context/glossary",
+        request.entry_id
+    );
+    LocustError::ProviderError(crate::error_sanitizer::sanitize_provider_error(
+        &message,
+        &[],
+    ))
+}
+
 struct ProcessOutput {
     success: bool,
     code: Option<i32>,
@@ -190,10 +215,7 @@ impl AntigravityProvider {
                     start = end - 1;
                 }
                 if !self.prompt_fits(&build_prompt(&requests[start..end])?) {
-                    return Err(LocustError::ProviderError(crate::error_sanitizer::sanitize_provider_error(&format!(
-                        "Antigravity command line limit exceeded by entry {}; shorten its source/context/glossary",
-                        requests[start].entry_id
-                    ), &[])));
+                    return Err(too_long(&requests[start]));
                 }
             }
         }
@@ -220,53 +242,140 @@ impl AntigravityProvider {
         Ok(output)
     }
 
+    /// The translations of one call, or `None` when the answer is not usable.
+    async fn answer(&self, chunk: &[TranslationRequest]) -> Result<Option<Vec<TranslationResult>>> {
+        let output = self
+            .run(&self.args(build_prompt(chunk)?), self.timeout)
+            .await?;
+        let parsed = parse_json_array(&output.stdout).ok().filter(|strings| {
+            strings.len() == chunk.len()
+                && strings
+                    .iter()
+                    .zip(chunk)
+                    .all(|(s, r)| r.source.is_empty() || !s.trim().is_empty())
+        });
+        if parsed.is_none() && (auth_message(&output.stderr) || login_notice(&output.stdout)) {
+            return Err(LocustError::ProviderError(
+                "Antigravity unauthorized; log in to Antigravity CLI again".into(),
+            ));
+        }
+        let result = |(request, translation): (&TranslationRequest, String)| TranslationResult {
+            entry_id: request.entry_id.clone(),
+            translation,
+            detected_source_lang: None,
+            provider: self.id().into(),
+            tokens_used: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+        };
+        Ok(parsed.map(|strings| chunk.iter().zip(strings).map(result).collect()))
+    }
+
+    /// Without `keep_going` the first failure ends the work. The last value is the
+    /// error that ended it.
     async fn translate_chunk(
         &self,
         requests: &[TranslationRequest],
-    ) -> Result<Vec<TranslationResult>> {
+        keep_going: bool,
+    ) -> (Vec<TranslationResult>, Failures, Option<LocustError>) {
         // A depth-first stack bounds recovery to single entries (at most 2n-1
         // calls). Discard invalid arrays completely before trying either half.
         let mut pending = vec![requests];
         let mut results = Vec::with_capacity(requests.len());
+        let mut failures = Failures::new();
         while let Some(chunk) = pending.pop() {
-            let output = self
-                .run(&self.args(build_prompt(chunk)?), self.timeout)
-                .await?;
-            let parsed = parse_json_array(&output.stdout).ok().filter(|strings| {
-                strings.len() == chunk.len()
-                    && strings
-                        .iter()
-                        .zip(chunk)
-                        .all(|(s, r)| r.source.is_empty() || !s.trim().is_empty())
-            });
-            if let Some(strings) = parsed {
-                results.extend(chunk.iter().zip(strings).map(|(request, translation)| {
-                    TranslationResult {
-                        entry_id: request.entry_id.clone(),
-                        translation,
-                        detected_source_lang: None,
-                        provider: self.id().into(),
-                        tokens_used: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                        cost_usd: None,
+            let error = match self.answer(chunk).await {
+                Ok(Some(answered)) => {
+                    results.extend(answered);
+                    continue;
+                }
+                Ok(None) if chunk.len() > 1 => {
+                    let (left, right) = chunk.split_at(chunk.len() / 2);
+                    pending.push(right);
+                    pending.push(left);
+                    continue;
+                }
+                Ok(None) => {
+                    let id = chunk[0].entry_id.clone();
+                    let message = format!("Antigravity invalid translation for entry {id}: expected one non-empty JSON string per source");
+                    let message = crate::error_sanitizer::sanitize_provider_error(&message, &[]);
+                    let error = LocustError::ProviderError(message);
+                    // Every bad row costs several calls: stop when they are the majority.
+                    if keep_going && failures.len() < results.len().max(2) {
+                        failures.push((id, error));
+                        continue;
                     }
-                }));
-            } else {
-                if auth_message(&output.stderr) || login_notice(&output.stdout) {
-                    return Err(LocustError::ProviderError(
-                        "Antigravity unauthorized; log in to Antigravity CLI again".into(),
-                    ));
+                    error
                 }
-                if chunk.len() == 1 {
-                    return Err(LocustError::ProviderError(crate::error_sanitizer::sanitize_provider_error(&format!("Antigravity invalid translation for entry {}: expected one non-empty JSON string per source", chunk[0].entry_id), &[])));
+                Err(error) => error,
+            };
+            pending.push(chunk);
+            let left = pending.into_iter().rev().flatten();
+            failures.extend(left.map(|r| (r.entry_id.clone(), same_error(&error))));
+            return (results, failures, Some(error));
+        }
+        (results, failures, None)
+    }
+
+    /// Translate the chunks, a few at a time, and add the answers as they arrive.
+    async fn run_chunks(
+        &self,
+        chunks: &[&[TranslationRequest]],
+        keep_going: bool,
+        successes: &mut Vec<TranslationResult>,
+    ) -> Failures {
+        let mut failures = Failures::new();
+        let mut pending = chunks.iter();
+        let mut active = tokio::task::JoinSet::new();
+        // Why the other chunks are not sent.
+        let mut stop = None;
+        loop {
+            while stop.is_none() && active.len() < self.parallel {
+                let Some(chunk) = pending.next() else {
+                    break;
+                };
+                let provider = self.clone();
+                let chunk = chunk.to_vec();
+                active.spawn(async move { provider.translate_chunk(&chunk, keep_going).await });
+            }
+            let Some(finished) = active.join_next().await else {
+                break;
+            };
+            match finished {
+                Ok((results, failed, broken)) => {
+                    successes.extend(results);
+                    if let Some((_, error)) = failed.first() {
+                        tracing::warn!("{} rows without a translation: {error}", failed.len());
+                    }
+                    failures.extend(failed);
+                    if !keep_going && !failures.is_empty() {
+                        return failures;
+                    }
+                    let fatal = |e: &LocustError| !locust_core::translation::is_retryable(e);
+                    stop = stop.or(broken.filter(fatal));
                 }
-                let (left, right) = chunk.split_at(chunk.len() / 2);
-                pending.push(right);
-                pending.push(left);
+                Err(e) => {
+                    let message = format!("Antigravity worker failed: {e}");
+                    let message = crate::error_sanitizer::sanitize_provider_error(&message, &[]);
+                    stop = Some(LocustError::ProviderError(message));
+                }
             }
         }
-        Ok(results)
+        if let Some(error) = stop {
+            let known: std::collections::HashSet<_> = successes
+                .iter()
+                .map(|result| result.entry_id.clone())
+                .chain(failures.iter().map(|(id, _)| id.clone()))
+                .collect();
+            let missing = chunks
+                .iter()
+                .flat_map(|chunk| chunk.iter())
+                .filter(|request| !known.contains(&request.entry_id))
+                .map(|request| (request.entry_id.clone(), same_error(&error)));
+            failures.extend(missing);
+        }
+        failures
     }
 }
 
@@ -406,38 +515,44 @@ impl TranslationProvider for AntigravityProvider {
     }
     async fn translate(&self, requests: &[TranslationRequest]) -> Result<Vec<TranslationResult>> {
         let chunks = self.chunks(requests)?;
-        let mut pending = chunks.into_iter().enumerate();
-        let mut active = tokio::task::JoinSet::new();
-        let mut completed = Vec::new();
-        loop {
-            while active.len() < self.parallel {
-                let Some((index, chunk)) = pending.next() else {
-                    break;
-                };
-                let provider = self.clone();
-                let chunk = chunk.to_vec();
-                active.spawn(async move {
-                    provider
-                        .translate_chunk(&chunk)
-                        .await
-                        .map(|results| (index, results))
-                });
-            }
-            let Some(result) = active.join_next().await else {
-                break;
-            };
-            completed.push(result.map_err(|e| {
-                LocustError::ProviderError(crate::error_sanitizer::sanitize_provider_error(
-                    &format!("Antigravity worker failed: {e}"),
-                    &[],
-                ))
-            })??);
+        let mut results = Vec::with_capacity(requests.len());
+        let failures = self.run_chunks(&chunks, false, &mut results).await;
+        if let Some((_, error)) = failures.into_iter().next() {
+            return Err(error);
         }
-        completed.sort_by_key(|(index, _)| *index);
-        Ok(completed
-            .into_iter()
-            .flat_map(|(_, results)| results)
-            .collect())
+        let order: std::collections::HashMap<_, _> = requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| (request.entry_id.as_str(), index))
+            .collect();
+        results.sort_by_key(|result| order[result.entry_id.as_str()]);
+        Ok(results)
+    }
+
+    /// One bad row, or one failed call of several, does not discard the other rows.
+    async fn translate_partial(
+        &self,
+        requests: &[TranslationRequest],
+        successes: &mut Vec<TranslationResult>,
+    ) -> Option<Vec<(String, LocustError)>> {
+        if requests.len() < 2 {
+            return None;
+        }
+        let fits = |request: &TranslationRequest| {
+            build_prompt(std::slice::from_ref(request))
+                .is_ok_and(|prompt| self.prompt_fits(&prompt))
+        };
+        let (rows, long): (Vec<_>, Vec<_>) = requests.iter().cloned().partition(fits);
+        let chunks = self.chunks(&rows).ok()?;
+        let mut failures: Failures = long
+            .iter()
+            .map(|request| (request.entry_id.clone(), too_long(request)))
+            .collect();
+        for (_, error) in &failures {
+            tracing::warn!("{error}");
+        }
+        failures.extend(self.run_chunks(&chunks, true, successes).await);
+        Some(failures)
     }
     async fn estimate_cost(&self, _: usize, _: &str) -> Option<f64> {
         None
@@ -658,6 +773,105 @@ mod tests {
             assert_eq!(runner.calls.lock().unwrap().len(), 3);
             assert!(!is_retryable(&error));
         }
+    }
+
+    async fn partial(
+        provider: &AntigravityProvider,
+        input: &[TranslationRequest],
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let mut successes = Vec::new();
+        let failures = provider
+            .translate_partial(input, &mut successes)
+            .await
+            .unwrap();
+        let mut answered: Vec<_> = successes.into_iter().map(|r| r.entry_id).collect();
+        answered.sort();
+        let failures = failures
+            .into_iter()
+            .map(|(id, error)| (id, error.to_string()))
+            .collect();
+        (answered, failures)
+    }
+
+    fn has_row(args: &[String], row: usize) -> bool {
+        let source = format!("source-{row}");
+        records(args).iter().any(|r| r["source"] == source.as_str())
+    }
+
+    #[tokio::test]
+    async fn a_bad_row_does_not_discard_the_others() {
+        let (provider, _) = fake(|args| {
+            if has_row(args, 2) {
+                output("not JSON")
+            } else {
+                echo(args)
+            }
+        });
+        let mut input = requests(6);
+        input[4].glossary_hint = Some("x".repeat(MAX_PROMPT_UNITS));
+        let (answered, failures) = partial(&provider, &input).await;
+        assert_eq!(answered, ["entry-0", "entry-1", "entry-3", "entry-5"]);
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].0, "entry-4");
+        assert!(failures[0].1.contains("command line"));
+        assert_eq!(failures[1].0, "entry-2");
+        assert!(failures[1].1.contains("invalid translation"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_keeps_what_the_others_answered() {
+        for (reason, expected_calls, answered_rows) in [
+            // The next call can work, and these rows are sent again.
+            ("connection reset", 3, vec!["entry-0", "entry-1", "entry-4"]),
+            // Every other call would fail as well.
+            ("not logged in", 2, vec!["entry-0", "entry-1"]),
+        ] {
+            let (mut provider, runner) = fake(move |args| {
+                if has_row(args, 2) {
+                    return Ok(ProcessOutput {
+                        success: false,
+                        code: Some(1),
+                        stdout: String::new(),
+                        stderr: reason.into(),
+                    });
+                }
+                echo(args)
+            });
+            provider.chunk_size = 2;
+            provider.parallel = 1;
+            let input = requests(5);
+            let (answered, failures) = partial(&provider, &input).await;
+            assert_eq!(answered, answered_rows, "{reason}");
+            assert_eq!(answered.len() + failures.len(), 5, "{reason}");
+            assert!(failures
+                .iter()
+                .all(|(_, error)| error.contains("exit code 1")));
+            assert_eq!(runner.calls.lock().unwrap().len(), expected_calls);
+        }
+        // More bad rows than good ones: the rest of them is not asked one by one.
+        let (provider, runner) = fake(|args| {
+            if has_row(args, 0) && records(args).len() == 1 {
+                echo(args)
+            } else {
+                output("not JSON")
+            }
+        });
+        let (answered, failures) = partial(&provider, &requests(64)).await;
+        assert_eq!((answered.len(), failures.len()), (1, 63));
+        assert!(runner.calls.lock().unwrap().len() < 20);
+        // A model that never gives a usable answer is not asked for every row.
+        let (provider, runner) = fake(|_| output("not JSON"));
+        let (answered, failures) = partial(&provider, &requests(64)).await;
+        assert_eq!((answered.len(), failures.len()), (0, 64));
+        assert_eq!(runner.calls.lock().unwrap().len(), 10);
+        // One row has nothing to keep: its error is reported as it is.
+        let (provider, runner) = fake(echo);
+        let mut successes = Vec::new();
+        let one = provider
+            .translate_partial(&requests(1), &mut successes)
+            .await;
+        assert!(one.is_none() && successes.is_empty());
+        assert!(runner.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
