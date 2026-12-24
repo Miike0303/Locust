@@ -118,7 +118,6 @@ pub(crate) async fn cmd_replace(
     let db = open_existing_project(&project)?;
     // SQLite LIKE is case-insensitive only for ASCII. With non-ASCII find in
     // case-insensitive mode, skip the SQL prefilter and match in Rust.
-    const ENTRY_LIMIT: usize = 100_000;
     let use_sql_search = case_sensitive || find.is_ascii();
     let entries = db.get_entries(&EntryFilter {
         search: if use_sql_search {
@@ -126,15 +125,8 @@ pub(crate) async fn cmd_replace(
         } else {
             None
         },
-        limit: Some(ENTRY_LIMIT),
         ..Default::default()
     })?;
-    if entries.len() == ENTRY_LIMIT {
-        eprintln!(
-            "warning: result set hit the {ENTRY_LIMIT}-entry cap; results may be truncated. \
-             Use a narrower --find."
-        );
-    }
 
     let mut updates = Vec::new();
     let mut occurrences = 0usize;

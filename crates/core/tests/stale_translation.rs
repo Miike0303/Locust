@@ -167,6 +167,42 @@ async fn successful_save_paths_and_explicit_review_clear_only_stale_metadata() {
     }
 }
 
+/// Replacing words inside an old translation does not check it against the new
+/// source. Emptying it leaves nothing outdated.
+#[tokio::test]
+async fn a_replacement_inside_an_outdated_translation_does_not_accept_it() {
+    use locust_core::database::TranslationBatchItem;
+    let edit = |translation: &str, expected: &str| TranslationBatchItem {
+        id: "row".into(),
+        translation: translation.into(),
+        expected_translation: Some(Some(expected.into())),
+    };
+    let db = Database::open_in_memory().unwrap();
+    stale(&db).await;
+    let report = db
+        .save_translations_batch_if_unchanged(
+            vec![edit("Go to town", "Go to village")],
+            "search-replace",
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.applied, 1);
+    let row = db.get_entry("row").unwrap().unwrap();
+    assert_eq!(row.translation.as_deref(), Some("Go to town"));
+    assert_eq!(row.status, StringStatus::Pending);
+    assert!(row
+        .require_current_translation()
+        .unwrap_err()
+        .contains("stale translation"));
+
+    db.save_translations_batch_if_unchanged(vec![edit("", "Go to town")], "search-replace")
+        .await
+        .unwrap();
+    let row = db.get_entry("row").unwrap().unwrap();
+    assert_eq!((row.translation, row.status), (None, StringStatus::Pending));
+    assert!(!row.metadata.contains_key(STALE_TRANSLATION_METADATA_KEY));
+}
+
 #[tokio::test]
 async fn failed_empty_and_status_only_updates_do_not_accept_stale_translation() {
     for status in [

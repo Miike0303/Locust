@@ -2,7 +2,7 @@ use rusqlite::params;
 
 use crate::error::Result;
 
-use super::{lock_connection, Database, GlossaryEntry, GlossaryMergeReport};
+use super::{lock_connection, write_transaction, Database, GlossaryEntry, GlossaryMergeReport};
 
 impl Database {
     pub fn save_glossary_entry(&self, entry: &GlossaryEntry) -> Result<()> {
@@ -76,7 +76,7 @@ impl Database {
         use rusqlite::OptionalExtension;
 
         let conn = lock_connection(&self.conn);
-        let tx = conn.unchecked_transaction()?;
+        let tx = write_transaction(&conn)?;
         let mut report = GlossaryMergeReport::default();
         {
             let mut current = tx.prepare_cached(

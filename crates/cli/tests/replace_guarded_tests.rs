@@ -65,6 +65,36 @@ fn replace_preserves_an_edit_after_read_and_reports_conflicts() {
 }
 
 #[test]
+fn replace_reads_every_row_of_a_big_project() {
+    let (_dir, path, db, conn) = fixture();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+         INSERT INTO strings (id, source, status, file_path, tags, metadata, created_at)
+         SELECT printf('0%06d', n.i), 'Source', 'pending', s.file_path, s.tags, s.metadata,
+                s.created_at
+         FROM n, (SELECT * FROM strings WHERE id = 'a') s",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE strings SET translation = 'ÁVILA' WHERE id = 'c'",
+        [],
+    )
+    .unwrap();
+    // Letters outside ASCII are matched in Rust, over every row.
+    locust()
+        .arg("replace")
+        .arg(&path)
+        .args(["--find", "ávila", "--replace", "Toledo"])
+        .assert()
+        .success();
+    assert_eq!(
+        db.get_entry("c").unwrap().unwrap().translation.as_deref(),
+        Some("Toledo")
+    );
+}
+
+#[test]
 fn replace_rolls_back_the_whole_batch_on_database_error() {
     let (_dir, path, db, conn) = fixture();
     conn.execute_batch(

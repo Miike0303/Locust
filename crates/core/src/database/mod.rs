@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 mod connection;
 mod files;
@@ -46,6 +46,13 @@ pub struct Database {
 
 fn lock_connection(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
     conn.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A transaction that will write. SQLite waits for another writer only when a
+/// transaction starts: one that reads first and writes later fails at once with
+/// "database is locked", so take the write lock before reading.
+fn write_transaction(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
 }
 
 #[cfg(test)]

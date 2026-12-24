@@ -13,9 +13,10 @@ use crate::models::{
 
 use super::html_ids::{saved_html_ids, SavedRow};
 use super::{
-    lock_connection, sha256_hex, Database, EntryFilter, FileStats, GuardedMerge, ImportApplyReport,
-    ImportChange, ImportPreview, MergeStats, PivotResult, ProjectStats, StringFacets,
-    TranslationBatchItem, TranslationBatchReport, TranslationSaveGuard, TranslationSaveOutcome,
+    lock_connection, sha256_hex, write_transaction, Database, EntryFilter, FileStats, GuardedMerge,
+    ImportApplyReport, ImportChange, ImportPreview, MergeStats, PivotResult, ProjectStats,
+    StringFacets, TranslationBatchItem, TranslationBatchReport, TranslationSaveGuard,
+    TranslationSaveOutcome,
 };
 #[cfg(test)]
 use super::{
@@ -32,7 +33,7 @@ impl Database {
         // which takes minutes for a full game extraction.
         // prepare_cached: parse/plan the INSERT once per connection, not per row
         // (33k Ochiru / 22k Injuu extracts).
-        let tx = conn.unchecked_transaction()?;
+        let tx = write_transaction(&conn)?;
         let mut insert = tx.prepare_cached(
             "INSERT OR REPLACE INTO strings
                  (id, source, translation, status, file_path, context, tags, metadata,
@@ -484,7 +485,7 @@ impl Database {
         tokio::task::spawn_blocking(move || {
             let conn = lock_connection(&conn);
             let now = (!cleared).then(|| Utc::now().to_rfc3339());
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_transaction(&conn)?;
             let n = tx.execute(
                 "UPDATE strings SET translation = ?1, status = COALESCE(?8, 'translated'),
                  provider_used = ?2, translated_at = ?3,
@@ -547,7 +548,9 @@ impl Database {
     /// Compare and write each item in one transaction. Conflicts are left
     /// untouched and included in `skipped`; unknown ids are only skipped.
     /// Absent expectations retain unconditional legacy behavior. An emptied
-    /// translation makes the row pending, as a single edit does.
+    /// translation makes the row pending, as a single edit does. An item with an
+    /// expectation edits the text that is there: it does not accept a translation
+    /// of an older source, so that row stays outdated.
     pub async fn save_translations_batch_if_unchanged(
         &self,
         updates: Vec<TranslationBatchItem>,
@@ -561,21 +564,31 @@ impl Database {
         tokio::task::spawn_blocking(move || {
             let conn = lock_connection(&conn);
             let now = Utc::now().to_rfc3339();
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_transaction(&conn)?;
             let mut report = TranslationBatchReport {
                 requested: updates.len(),
                 ..Default::default()
             };
             {
                 let mut stmt = tx.prepare_cached(
-                    "UPDATE strings SET translation = ?1, status = CASE WHEN ?1 IS NULL THEN 'pending' ELSE 'translated' END, provider_used = ?2, translated_at = ?3, metadata = CASE WHEN ?5 THEN json_remove(metadata, '$.locust_stale_translation') ELSE metadata END WHERE id = ?4 AND (?6 = 0 OR translation IS ?7)",
+                    "UPDATE strings SET translation = ?1,
+                     status = CASE WHEN ?1 IS NULL THEN 'pending'
+                         WHEN ?6 AND json_type(metadata, '$.locust_stale_translation') IS NOT NULL
+                             THEN status
+                         ELSE 'translated' END,
+                     provider_used = ?2, translated_at = ?3,
+                     metadata = CASE WHEN ?1 IS NULL OR (?5 AND NOT ?6)
+                         THEN json_remove(metadata, '$.locust_stale_translation') ELSE metadata END
+                     WHERE id = ?4 AND (?6 = 0 OR translation IS ?7)",
                 )?;
-                let mut exists = tx.prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM strings WHERE id = ?1)",
-                )?;
+                let mut exists =
+                    tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM strings WHERE id = ?1)")?;
                 for update in &updates {
                     let guarded = update.expected_translation.is_some();
-                    let expected = update.expected_translation.as_ref().and_then(|v| v.as_deref());
+                    let expected = update
+                        .expected_translation
+                        .as_ref()
+                        .and_then(|v| v.as_deref());
                     let cleared = update.translation.is_empty();
                     let n = stmt.execute(params![
                         (!cleared).then_some(&update.translation),
@@ -588,7 +601,9 @@ impl Database {
                     ])?;
                     if n > 0 {
                         report.applied += 1;
-                    } else if guarded && exists.query_row([&update.id], |row| row.get::<_, bool>(0))? {
+                    } else if guarded
+                        && exists.query_row([&update.id], |row| row.get::<_, bool>(0))?
+                    {
                         report.conflicts.push(update.id.clone());
                     }
                 }
@@ -629,7 +644,7 @@ impl Database {
             #[cfg(test)]
             IMPORT_READ_QUERIES.with(|count| count.set(0));
             let conn = lock_connection(&conn);
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_transaction(&conn)?;
             let now = Utc::now().to_rfc3339();
             let mut report = ImportApplyReport::default();
             {
@@ -759,7 +774,7 @@ impl Database {
         let results = results.to_vec();
         tokio::task::spawn_blocking(move || {
             let conn = lock_connection(&conn);
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_transaction(&conn)?;
             let now = Utc::now().to_rfc3339();
             {
                 let mut stmt = tx.prepare_cached(
@@ -829,7 +844,7 @@ impl Database {
         let conn = self.conn.clone();
         let result = tokio::task::spawn_blocking(move || {
             let conn = lock_connection(&conn);
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_transaction(&conn)?;
             let now = Utc::now().to_rfc3339();
             {
                 let mut statement = tx.prepare_cached(
@@ -873,7 +888,7 @@ impl Database {
         let status_str = status.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = lock_connection(&conn);
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_transaction(&conn)?;
             let n = tx.execute(
                 "UPDATE strings SET status = ?1, metadata = CASE WHEN ?1 IN ('reviewed', 'approved') THEN json_remove(metadata, '$.locust_stale_translation') ELSE metadata END, reviewed_at = CASE WHEN ?1 IN ('reviewed', 'approved') THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') ELSE reviewed_at END WHERE id = ?2 AND (?3 = 0 OR translation IS ?4)",
                 params![status_str, entry_id, expected_translation.is_some(), expected_translation.flatten()],
@@ -903,7 +918,8 @@ impl Database {
         // LEFT JOIN also returns the token for a project with no strings.
         let stmt = conn.prepare_cached(
             "WITH counts AS (SELECT status, COUNT(*) AS n FROM strings GROUP BY status)
-             SELECT counts.status, COALESCE(counts.n, 0), r.content_epoch, r.content_revision
+             SELECT counts.status, COALESCE(counts.n, 0), r.content_epoch, r.content_revision,
+                    (SELECT TOTAL(cost_usd) FROM translation_runs)
              FROM project_content_revision r LEFT JOIN counts ON TRUE
              WHERE r.singleton = 1",
         );
@@ -915,7 +931,7 @@ impl Database {
                     && message == "no such table: project_content_revision" =>
             {
                 conn.prepare_cached(
-                    "SELECT status, COUNT(*), NULL, NULL FROM strings GROUP BY status",
+                    "SELECT status, COUNT(*), NULL, NULL, 0.0 FROM strings GROUP BY status",
                 )?
             }
             result => result?,
@@ -926,11 +942,13 @@ impl Database {
                 row.get::<_, usize>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<u64>>(3)?,
+                row.get::<_, f64>(4)?,
             ))
         })?;
         let mut stats = ProjectStats::default();
         for row in rows {
-            let (status, n, epoch, revision) = row?;
+            let (status, n, epoch, revision, cost) = row?;
+            stats.total_cost_usd = cost;
             stats.content_epoch = epoch;
             stats.content_revision = revision;
             stats.total += n;
@@ -1030,7 +1048,7 @@ impl Database {
         extracted_as: Option<(&str, bool)>,
     ) -> Result<GuardedMerge> {
         let conn = lock_connection(&self.conn);
-        let tx = conn.unchecked_transaction()?;
+        let tx = write_transaction(&conn)?;
 
         struct Stored {
             source: String,

@@ -9,7 +9,7 @@ use crate::validation::{
     ValidationKindCounts, ValidationSummary,
 };
 
-use super::{lock_connection, Database};
+use super::{lock_connection, write_transaction, Database};
 
 // Existing kinds use serde's externally tagged enum representation: a JSON
 // string for unit variants and a one-key object for variants carrying details.
@@ -38,7 +38,7 @@ impl Database {
         let issues: Vec<ValidationIssue> = issues.to_vec();
         tokio::task::spawn_blocking(move || {
             let conn = lock_connection(&conn);
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_transaction(&conn)?;
             let ignored = {
                 let mut stmt =
                     tx.prepare("SELECT entry_id, kind FROM validation_issues WHERE resolved = 1")?;
