@@ -462,8 +462,31 @@ pub async fn device_login() -> Result<TokenStore> {
     }
 }
 
-async fn refresh(tokens: &TokenStore) -> Result<TokenStore> {
-    refresh_with_endpoint(tokens, TOKEN_URL, &reqwest::Client::new()).await
+const SESSION_EXPIRED: &str = "xAI session expired — run `locust auth grok` to log in again";
+
+/// The tokens, refreshed when they expire soon. When the refresh fails for another
+/// reason than the login, a token that is still valid is used, and the next refresh
+/// waits a minute.
+async fn usable_tokens(
+    tokens: TokenStore,
+    url: &str,
+    client: &reqwest::Client,
+) -> Result<TokenStore> {
+    static NEXT_REFRESH: AtomicU64 = AtomicU64::new(0);
+    let left = tokens.expires_at.saturating_sub(now_secs());
+    let is_valid = left > 60;
+    let is_paused = now_secs() < NEXT_REFRESH.load(Ordering::Relaxed);
+    if left >= REFRESH_SKEW_SECS || is_valid && is_paused {
+        return Ok(tokens);
+    }
+    match refresh_with_endpoint(&tokens, url, client).await {
+        Err(LocustError::ProviderError(error)) if is_valid && error != SESSION_EXPIRED => {
+            tracing::warn!("{error}; the current login is valid for {left} s more");
+            NEXT_REFRESH.store(now_secs() + 60, Ordering::Relaxed);
+            Ok(tokens)
+        }
+        outcome => outcome,
+    }
 }
 
 async fn refresh_with_endpoint(
@@ -496,9 +519,7 @@ async fn refresh_with_endpoint(
         if matches!(status.as_u16(), 401 | 403)
             || (status.is_client_error() && !transient && body.contains("invalid_grant"))
         {
-            return Err(LocustError::ProviderError(
-                "xAI session expired — run `locust auth grok` to log in again".to_string(),
-            ));
+            return Err(LocustError::ProviderError(SESSION_EXPIRED.to_string()));
         }
 
         // Redact before truncating so echoed tokens crossing the excerpt boundary
@@ -529,6 +550,11 @@ async fn refresh_with_endpoint(
             .unwrap_or_else(|| tokens.refresh_token.clone()),
         expires_at: now_secs() + tr.expires_in,
     };
+    // The user may have logged in again in the meantime.
+    let is_other = |now: &TokenStore| now.refresh_token != tokens.refresh_token;
+    if let Some(new_login) = current_tokens().filter(is_other) {
+        return Ok(new_login);
+    }
     keep_refreshed_tokens(&store);
     Ok(store)
 }
@@ -552,18 +578,20 @@ impl GrokSubscriptionProvider {
         // Concurrent batches must not rotate the same refresh token at once.
         // Re-read after acquiring the gate so later batches see the new token.
         static REFRESH_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let guard = REFRESH_GATE.lock().await;
-        let tokens = current_tokens().ok_or_else(|| {
-            LocustError::ProviderError(
-                "not logged in to xAI — run `locust auth grok` first".to_string(),
-            )
-        })?;
-        let tokens = if tokens.expires_at.saturating_sub(now_secs()) < REFRESH_SKEW_SECS {
-            refresh(&tokens).await?
-        } else {
-            tokens
-        };
-        drop(guard);
+        // A task of its own finishes when the job is cancelled: the server has replaced
+        // the refresh token by then, and without the new one the login is lost.
+        let refreshed = tokio::spawn(async {
+            let _guard = REFRESH_GATE.lock().await;
+            let tokens = current_tokens().ok_or_else(|| {
+                LocustError::ProviderError(
+                    "not logged in to xAI — run `locust auth grok` first".to_string(),
+                )
+            })?;
+            usable_tokens(tokens, TOKEN_URL, &reqwest::Client::new()).await
+        });
+        let tokens = refreshed
+            .await
+            .map_err(|e| LocustError::ProviderError(format!("token refresh failed: {e}")))??;
         Ok(OpenAiProvider::compatible(
             "grok-sub".to_string(),
             "Grok (subscription)".to_string(),
@@ -1143,6 +1171,65 @@ mod tests {
             assert!(!message.contains("log in again"), "{message}");
         }
         message.clone()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_refresh_does_not_replace_a_new_login() {
+        let fixture = RefreshFixture::new();
+        let server = MockServer::start();
+        let refresh = server.mock(|when, then| {
+            when.method(POST).path("/oauth2/token");
+            then.status(200)
+                .json_body(serde_json::json!({"access_token": "of-the-old-login"}));
+        });
+        // The user logs in again while the refresh runs.
+        let new_login = TokenStore {
+            access_token: "new-login".into(),
+            refresh_token: "new-login-refresh".into(),
+            expires_at: now_secs() + 7200,
+        };
+        save_tokens(&new_login).unwrap();
+        let url = server.url("/oauth2/token");
+        let client = reqwest::Client::new();
+        let used = refresh_with_endpoint(&fixture.tokens, &url, &client)
+            .await
+            .unwrap();
+        refresh.assert();
+        assert_eq!(used.access_token, "new-login");
+        assert_eq!(load_tokens().unwrap().access_token, "new-login");
+    }
+
+    /// The refresh starts an hour before the token expires.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_failed_refresh_does_not_block_a_token_that_is_still_valid() {
+        let fixture = RefreshFixture::new();
+        let client = reqwest::Client::new();
+        // After a failure the refresh waits a minute, unless the token expires.
+        for (status, left, usable, requests) in [
+            (401, 1800, false, 1),
+            (503, 30, false, 1),
+            (503, 1800, true, 1),
+            (401, 1800, true, 0),
+            (503, 30, false, 1),
+        ] {
+            let server = MockServer::start();
+            let mock = server.mock(|when, then| {
+                when.method(POST).path("/oauth2/token");
+                then.status(status).body("not now");
+            });
+            let tokens = TokenStore {
+                expires_at: now_secs() + left,
+                ..fixture.tokens.clone()
+            };
+            let outcome = usable_tokens(tokens, &server.url("/oauth2/token"), &client).await;
+            mock.assert_hits(requests);
+            assert_eq!(outcome.is_ok(), usable, "{status}, {left} s left");
+            if let Ok(kept) = outcome {
+                assert_eq!(kept.access_token, fixture.tokens.access_token);
+            }
+        }
     }
 
     #[tokio::test]

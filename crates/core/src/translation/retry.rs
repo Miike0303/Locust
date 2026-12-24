@@ -361,8 +361,11 @@ async fn call_provider_with_limiter(
                     state
                         .pending
                         .retain(|r| retry_ids.contains(r.entry_id.as_str()));
-                    match failed.into_iter().find(|(_, error)| is_retryable(error)) {
-                        Some((_, error)) => Err(error),
+                    let retry = failed.iter().position(|(_, error)| is_retryable(error));
+                    // Without any answer the first error tells why.
+                    let first = (state.results.is_empty() && !failed.is_empty()).then_some(0);
+                    match retry.or(first) {
+                        Some(index) => Err(failed.into_iter().nth(index).unwrap().1),
                         None => Ok(()),
                     }
                 }
@@ -402,7 +405,7 @@ async fn call_provider_with_limiter(
             state.error = Some("provider returned mismatched or duplicate entry IDs in interrupted partial outcome".into());
         }
     }
-    if !state.partial {
+    if !state.partial || (state.results.is_empty() && state.error.is_none()) {
         outcome?;
     }
     let failed_ids = if state.partial {
@@ -708,6 +711,13 @@ mod tests {
             requests: &[TranslationRequest],
             successes: &mut Vec<TranslationResult>,
         ) -> Option<Vec<(String, LocustError)>> {
+            if requests[0].source.starts_with("down") {
+                let refuse = |request: &TranslationRequest| {
+                    let error = LocustError::ProviderError(request.source.clone());
+                    (request.entry_id.clone(), error)
+                };
+                return Some(requests.iter().map(refuse).collect());
+            }
             if requests.len() <= 2 {
                 return None;
             }
@@ -723,6 +733,32 @@ mod tests {
         }
         async fn health_check(&self) -> Result<()> {
             Ok(())
+        }
+    }
+
+    /// Otherwise the user only learns that every row failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_without_any_answer_says_why() {
+        for reason in ["down: returned status 456", "down: returned status 503"] {
+            let requests: Vec<_> = (0..3)
+                .map(|index| TranslationRequest {
+                    entry_id: format!("row-{index}"),
+                    source: reason.into(),
+                    source_lang: "en".into(),
+                    target_lang: "es".into(),
+                    context: None,
+                    glossary_hint: None,
+                })
+                .collect();
+            let outcome = call_provider(
+                Arc::new(SplittingProvider),
+                &requests,
+                &RetryConfig::default(),
+                &CancellationToken::new(),
+            )
+            .await;
+            let error = outcome.err().expect("no row was translated");
+            assert!(error.to_string().contains(reason), "{error}");
         }
     }
 
