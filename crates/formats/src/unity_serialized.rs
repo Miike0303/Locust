@@ -54,21 +54,12 @@ std::thread_local! {
 
 /// Unity class ID for TextAsset.
 pub const CLASS_ID_TEXT_ASSET: i32 = 49;
-/// Unity class ID for Shader (HLSL source — not player-facing text).
-pub const CLASS_ID_SHADER: i32 = 48;
-/// InputManager stores control/axis identifiers, not localized UI labels.
-pub const CLASS_ID_INPUT_MANAGER: i32 = 13;
-/// Tag/layer and shader registry identifiers are runtime configuration.
-pub const CLASS_ID_TAG_MANAGER: i32 = 78;
-pub const CLASS_ID_SHADER_NAME_REGISTRY: i32 = 94;
 /// Unity class ID for MonoBehaviour.
 pub const CLASS_ID_MONO_BEHAVIOUR: i32 = 114;
-/// Unity class ID for MonoScript (assembly type metadata — heuristic noise).
+/// Unity class ID for MonoScript (assembly type metadata).
 pub const CLASS_ID_MONO_SCRIPT: i32 = 115;
 /// Unity class ID for legacy TextMesh (3D text component).
 pub const CLASS_ID_TEXT_MESH: i32 = 102;
-/// BuildSettings lists scene paths, plugins and build tags.
-pub const CLASS_ID_BUILD_SETTINGS: i32 = 141;
 /// Unity class ID for legacy GUIText (screen-space text component).
 pub const CLASS_ID_GUI_TEXT: i32 = 132;
 
@@ -661,6 +652,64 @@ impl<'a> SerializedFile<'a> {
         stripped_layout(script).or_else(|| self.declared_layout(script))
     }
 
+    /// The strings of a text component whose exact layout is unknown: another
+    /// version than the verified ones, in a game without assemblies to read
+    /// (IL2CPP). The fields up to the text have had four layouts since Unity 2018.
+    /// In the 13,600 text components of five games exactly one of them gave a
+    /// readable text, and the right one.
+    fn text_of_unknown_version(
+        &self,
+        data: &[u8],
+        obj: &ObjectInfo,
+        kind: Option<UiKind>,
+    ) -> Option<Vec<LayoutString>> {
+        static LAYOUTS: OnceLock<Vec<(UiKind, Vec<LayoutOp>)>> = OnceLock::new();
+        let kind = kind.filter(|_| !self.has_type_tree)?;
+        let layouts = LAYOUTS.get_or_init(|| {
+            let mut layouts = Vec::new();
+            for (padding, calls) in [
+                // 2020: m_RaycastPadding, and one more name in each call.
+                (
+                    "16 b a",
+                    "[ 12 s:event s:event 16 s:event 8 s:event 1 a 4 ] a",
+                ),
+                ("b a", "[ 12 s:event 16 s:event 8 s:event 1 a 4 ] a"),
+                // Before m_Maskable was saved.
+                (
+                    "",
+                    "[ 12 s:event 16 s:event 8 s:event 1 a 4 ] a s:m_TypeName",
+                ),
+                ("", "[ 12 s:event 16 s:event 8 s:event 1 a 4 ] a"),
+            ] {
+                for (kind, text) in [
+                    (UiKind::Text, "12 8 b a 12 b a b a 12 s:m_Text"),
+                    (UiKind::Tmp, "s:m_text b a 24 [ 12 ] a 12 [ 12 ] a *"),
+                ] {
+                    let schema =
+                        format!("12 a b a 12 a s:m_Name a 28 b a {padding} {calls} {text}");
+                    layouts.push((kind, parse_layout_schema(&schema)));
+                }
+            }
+            layouts
+        });
+        let mut readable = layouts
+            .iter()
+            .filter(|(of, _)| *of == kind)
+            .filter_map(|(_, layout)| {
+                read_layout_strings(data, obj, self.header.endian, "", layout).ok()
+            })
+            .filter(|fields| {
+                fields
+                    .iter()
+                    .any(|field| field_is_display(Some(kind), &field.path, &field.text))
+                    && fields.iter().all(|field| {
+                        (field.path == "m_TypeName") == field.text.contains("CullStateChangedEvent")
+                    })
+            });
+        let fields = readable.next()?;
+        readable.next().is_none().then_some(fields)
+    }
+
     fn script_identity(
         &self,
         data: &[u8],
@@ -1090,26 +1139,27 @@ impl<'a> SerializedFile<'a> {
             script.and_then(|script| self.component_layout(script))
         };
         if self.has_type_tree || kind.is_some() {
-            if let Some(layout) = &layout {
-                let fields =
-                    read_layout_strings(&self.data, obj, self.header.endian, &label, layout);
-                if let Ok(fields) = fields {
-                    for (index, field) in fields
-                        .into_iter()
-                        .filter(|f| f.path != "m_Name")
-                        .enumerate()
-                    {
-                        if field_is_display(kind, &field.path, &field.text) {
-                            out.push(MonoStringData {
-                                path_id,
-                                mono_name: mono_name.clone(),
-                                field_index: index + 1,
-                                text: field.text,
-                                len_offset: field.offset,
-                                byte_len: field.len,
-                            });
-                        }
-                    }
+            let fields = match &layout {
+                Some(layout) => {
+                    read_layout_strings(&self.data, obj, self.header.endian, &label, layout).ok()
+                }
+                None => self.text_of_unknown_version(&self.data, obj, kind),
+            };
+            for (index, field) in fields
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| f.path != "m_Name")
+                .enumerate()
+            {
+                if field_is_display(kind, &field.path, &field.text) {
+                    out.push(MonoStringData {
+                        path_id,
+                        mono_name: mono_name.clone(),
+                        field_index: index + 1,
+                        text: field.text,
+                        len_offset: field.offset,
+                        byte_len: field.len,
+                    });
                 }
             }
             return Ok(out);
@@ -1442,20 +1492,15 @@ impl<'a> SerializedFile<'a> {
         joined_ranges(ranges, 0)
     }
 
-    /// Ranges the heuristic length-prefix scan must not re-read: structural
-    /// extract classes **plus** known non-text blobs (MonoScript type names,
-    /// Shader source and input configuration) that contain engine identifiers.
+    /// Ranges the scan for length prefixes must not read: every object. Those with
+    /// visible text have a structural reader; the others hold names that injection
+    /// never writes (see [`Self::forbidden_injection_byte_ranges`]).
     pub fn heuristic_skip_byte_ranges(&self) -> Vec<(usize, usize)> {
-        self.objects
-            .iter()
-            .filter(|o| {
-                is_structural_extract_class(o.class_id) || is_heuristic_noise_class(o.class_id)
-            })
-            .map(|o| {
-                let s = o.data_abs as usize;
-                (s, s + o.byte_size as usize)
-            })
-            .collect()
+        let objects = self.objects.iter().map(|o| {
+            let start = o.data_abs as usize;
+            (start, start.saturating_add(o.byte_size as usize))
+        });
+        joined_ranges(objects.collect(), 15)
     }
 }
 
@@ -1479,22 +1524,6 @@ pub fn is_structural_extract_class(class_id: i32) -> bool {
         || is_monobehaviour_class(class_id)
         || class_id == CLASS_ID_TEXT_MESH
         || class_id == CLASS_ID_GUI_TEXT
-}
-
-/// Classes that are never player-facing dialogue but often contain length-prefixed
-/// ASCII identifiers (type names, HLSL, control bindings). The heuristic scan
-/// skips their byte ranges; old heuristic injection targets are rejected too.
-#[inline]
-pub fn is_heuristic_noise_class(class_id: i32) -> bool {
-    matches!(
-        class_id,
-        CLASS_ID_MONO_SCRIPT
-            | CLASS_ID_SHADER
-            | CLASS_ID_INPUT_MANAGER
-            | CLASS_ID_TAG_MANAGER
-            | CLASS_ID_SHADER_NAME_REGISTRY
-            | CLASS_ID_BUILD_SETTINGS
-    )
 }
 
 /// Try reading Unity `string[]` / `List<string>`: i32/u32 count already at `r.pos`,
@@ -1576,6 +1605,10 @@ pub(crate) enum LayoutOp {
     Align,
     String(String),
     Array(Vec<LayoutOp>),
+    /// One byte, 0 or 1.
+    Flag,
+    /// The rest of the object.
+    Rest,
 }
 
 struct LayoutString {
@@ -1596,6 +1629,8 @@ pub(crate) fn parse_layout_schema(schema: &str) -> Vec<LayoutOp> {
                 "]" => break,
                 "[" => LayoutOp::Array(parse(tokens)),
                 "a" => LayoutOp::Align,
+                "b" => LayoutOp::Flag,
+                "*" => LayoutOp::Rest,
                 s if s.starts_with("s:") => LayoutOp::String(s[2..].into()),
                 n => LayoutOp::Bytes(n.parse().expect("static layout byte width")),
             });
@@ -1630,6 +1665,12 @@ fn read_layout_strings(
                     r.align4();
                     r.need(0)?;
                 }
+                LayoutOp::Flag => {
+                    if r.u8()? > 1 {
+                        return Err(err(r.file, "invalid flag"));
+                    }
+                }
+                LayoutOp::Rest => r.pos = r.data.len(),
                 LayoutOp::String(path) => {
                     let (text, offset, len) = r.aligned_string()?;
                     r.need(0)?;
@@ -1698,7 +1739,18 @@ fn field_is_display(kind: Option<UiKind>, path: &str, text: &str) -> bool {
         Some(UiKind::Managed) => path == "defaultValue",
         Some(UiKind::Dialog) => matches!(path, "Text" | "_warningWindowLabel"),
         Some(UiKind::Tooltip) => path == "Text",
-        None => return mono_script_field_worth_extracting(text),
+        None => {
+            // `START` can be a constant, unless the name of the field says text.
+            let capitals = || {
+                text.trim().chars().all(|c| c.is_ascii_uppercase())
+                    && mono_name_worth_extracting(text)
+                    && field_use(path) == FieldUse::Text
+            };
+            // The slash of a closing tag makes no path: `<b>Warning</b>`. The search
+            // for lengths keeps its rule, because it gives the rows their numbers.
+            let plain = text.replace("</", "<").replace("/>", ">");
+            return mono_script_field_worth_extracting(&plain) || capitals();
+        }
     };
     display && is_label(text)
 }
@@ -2687,10 +2739,17 @@ pub fn rewrite_text_asset_script_inplace(
                     } else {
                         script.and_then(|script| sf.component_layout(script))
                     };
-                    let fields = layout.and_then(|layout| {
-                        read_layout_strings(file_bytes, obj, sf.header.endian, file_label, &layout)
-                            .ok()
-                    });
+                    let fields = match layout {
+                        Some(layout) => read_layout_strings(
+                            file_bytes,
+                            obj,
+                            sf.header.endian,
+                            file_label,
+                            &layout,
+                        )
+                        .ok(),
+                        None => sf.text_of_unknown_version(file_bytes, obj, kind),
+                    };
                     if !fields.is_some_and(|fields| {
                         fields.iter().any(|field| {
                             field.offset == script_len_offset
@@ -3044,6 +3103,85 @@ mod tests {
             }
         }
     }
+    /// Neither the fingerprint of the class nor the game's assemblies are known, as
+    /// in every IL2CPP game with another version of the component.
+    #[test]
+    fn text_components_of_unknown_versions_are_read() {
+        const TEXT_SCHEMA: &str = "12 a 1 a 12 a s:m_Name a 29 a 17 a [ 12 s:m_TargetAssemblyTypeName s:m_MethodName 16 s:m_ObjectArgumentAssemblyTypeName 8 s:m_StringArgument 1 a 4 ] a 21 a 13 a 1 a 12 s:m_Text";
+        let event = "UnityEngine.UI.MaskableGraphic+CullStateChangedEvent, UnityEngine.UI";
+        let old = |schema: &str, before_calls: &str, after_calls: &str| {
+            schema
+                .replace("29 a 17 a [", &format!("29 a {before_calls} ["))
+                .replace("s:m_TargetAssemblyTypeName ", "")
+                .replacen("4 ] a", &format!("4 ] a {after_calls}"), 1)
+        };
+        for (class, namespace, assembly, schema) in [
+            (
+                "TextMeshProUGUI",
+                "TMPro",
+                "Unity.TextMeshPro",
+                UI05_TMP_SCHEMA,
+            ),
+            ("Text", "UnityEngine.UI", "UnityEngine.UI", TEXT_SCHEMA),
+        ] {
+            for schema in [
+                schema.to_string(),
+                old(schema, "1 a", ""),
+                old(schema, "", "s:m_TypeName"),
+                old(schema, "", ""),
+            ] {
+                for (be, calls) in [(false, 0), (true, 0), (false, 2)] {
+                    let values = [
+                        ("m_text", "LOW"),
+                        ("m_TypeName", event),
+                        ("m_MethodName", "Show"),
+                        ("m_StringArgument", "Play"),
+                    ];
+                    let payload = ui05_payload(&schema, be, &values, &[calls]);
+                    let bytes =
+                        ui05_asset((class, namespace, assembly), [0; 16], payload, be, None);
+                    let sf = SerializedFile::parse(bytes.clone(), "field.assets").unwrap();
+                    let fields = sf.read_mono_strings(10).unwrap();
+                    let texts: Vec<&str> = fields.iter().map(|f| f.text.as_str()).collect();
+                    let expected = if class == "Text" { "Low" } else { "LOW" };
+                    assert_eq!(texts, [expected], "{schema} be={be} calls={calls}");
+                    ui05_assert_inject(&bytes, &fields);
+                    if calls == 0 {
+                        continue;
+                    }
+                    let callback = bytes.windows(4).position(|x| x == b"Show").unwrap();
+                    let mut copy = bytes.clone();
+                    let write = rewrite_text_asset_script_inplace(
+                        &mut copy,
+                        callback - 4,
+                        4,
+                        "Hide",
+                        "field.assets",
+                    );
+                    assert!(write.is_err());
+                    assert_eq!(copy, bytes);
+                }
+            }
+        }
+    }
+    #[test]
+    fn capital_words_and_markup_of_script_fields() {
+        for (path, text, shown) in [
+            ("m_Localized", "START", true),
+            ("entries[].text", "START", true),
+            ("buttonLabel", "QUIT", true),
+            ("buttonLabel", "MENU_QUIT", false),
+            ("soundKey", "QUIT", false),
+            ("anything", "<b>Warning</b>", true),
+            ("anything", "<color=red>Audio/Voice</color>", false),
+            ("anything", "One<br/>two", true),
+            ("anything", "Audio/Voice", false),
+        ] {
+            assert_eq!(field_is_display(None, path, text), shown, "{path}: {text}");
+        }
+        // The rule that numbers the rows of older projects is the same as before.
+        assert!(!mono_script_field_worth_extracting("<b>Warning</b>"));
+    }
     #[test]
     fn ui05_stripped_dropdown_actual_headers_options_and_event() {
         for be in [false, true] {
@@ -3165,7 +3303,6 @@ mod tests {
             let identity = ("TextMeshProUGUI", "TMPro", "Unity.TextMeshPro");
             let p = ui05_payload(UI05_TMP_SCHEMA, be, &[("m_text", "MENU")], &[]);
             for (hash, mut payload) in [
-                ([0; 16], p.clone()),
                 (UI05_TMP_HASH, p.clone()),
                 (UI05_TMP_HASH, p.clone()),
                 (UI05_TMP_HASH, p.clone()),
@@ -3173,13 +3310,13 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, (h, mut p))| {
-                if i == 1 {
+                if i == 0 {
                     p.extend_from_slice(&[0; 4]);
                 }
-                if i == 2 {
+                if i == 1 {
                     p.truncate(88);
                 }
-                if i == 3 {
+                if i == 2 {
                     p[28..32].copy_from_slice(&if be {
                         u32::MAX.to_be_bytes()
                     } else {
@@ -3236,7 +3373,8 @@ mod tests {
     }
 
     /// A TextMesh Pro version without a verified layout: the assemblies of the
-    /// game tell which field is the label. Without them nothing is guessed.
+    /// game tell which field is the label. Without them this object, too short for
+    /// any known layout, gives no text.
     #[test]
     fn ui05_text_component_of_any_version_is_read_with_the_game_scripts() {
         use locust_core::extraction::FormatPlugin;
@@ -4983,16 +5121,6 @@ mod tests {
     }
 
     #[test]
-    fn is_heuristic_noise_class_excludes_runtime_configuration() {
-        assert!(is_heuristic_noise_class(CLASS_ID_MONO_SCRIPT));
-        assert!(is_heuristic_noise_class(CLASS_ID_SHADER));
-        assert!(is_heuristic_noise_class(CLASS_ID_INPUT_MANAGER));
-        assert!(!is_heuristic_noise_class(CLASS_ID_TEXT_ASSET));
-        assert!(!is_heuristic_noise_class(CLASS_ID_MONO_BEHAVIOUR));
-        assert!(!is_heuristic_noise_class(1)); // GameObject — may still be scanned
-    }
-
-    #[test]
     fn ranges_join_over_padding_only_when_asked() {
         let ranges = vec![(40, 50), (0, 10), (20, 30), (5, 12), (45, 47)];
         assert_eq!(
@@ -5022,10 +5150,9 @@ mod tests {
             std::fs::write(&level, &bytes).unwrap();
             let plugin = crate::unity::UnityPlugin::new();
             let mut rows = plugin.extract(dir.path()).unwrap();
-            // Still offered: later rows keep their ids.
-            let name = rows.iter_mut().find(|row| row.source == "Background");
-            name.unwrap().translation = Some("Fondo".into());
-            let report = plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!(rows.len(), 1, "class {class_id}: {rows:?}");
+            // Saved by a version that offered it.
+            let report = inject_legacy_name(dir.path(), &level, "Background", None, false);
             assert_eq!(report.strings_written, 0, "class {class_id}");
             assert_eq!(report.skip_reasons.get("invalid_target"), Some(&1));
             assert!(std::fs::read(&level).unwrap() == bytes, "class {class_id}");
@@ -5043,12 +5170,7 @@ mod tests {
     fn heuristic_skip_includes_monoscript_range() {
         let bytes = write_v17_monoscript_noise_fixture();
         let sf = SerializedFile::parse(bytes, "ms.assets").unwrap();
-        let structural = sf.structural_object_byte_ranges();
         let skip = sf.heuristic_skip_byte_ranges();
-        assert!(
-            skip.len() > structural.len(),
-            "MonoScript range must expand heuristic skip beyond structural"
-        );
         // MonoScript object path_id=2
         let ms = sf
             .objects
@@ -5162,7 +5284,6 @@ mod tests {
         assert_eq!((CLASS_ID_TEXT_MESH, CLASS_ID_GUI_TEXT), (102, 132));
         // 141 is BuildSettings: scene paths and plugin names, never text.
         assert!(!is_structural_extract_class(141));
-        assert!(is_heuristic_noise_class(141));
     }
 
     #[test]
