@@ -155,11 +155,11 @@ the expected semantic source, as documented above; `--lang` asserts the target.
 | Import validation | UTF-8 file reads are capped at 32 MiB + one detection byte before decoding. All languages, units and the document tail validate before any project write. Invalid UTF-8, ambiguous/malformed XML and exceeded limits fail the whole import. |
 | Import matching | Decoded ID **and exact current source** must match. Unknown IDs and outdated sources are skipped/counted, never created or source-matched by fallback. No source trimming or Unicode normalization. |
 | Preview | `--dry-run` shows replacements/confirmations and fill counts, with no saved row or counter changes. |
-| Preserve local work | `--keep-existing` keeps differing nonblank saved translations; it still fills blank rows and permits explicit confirmation of identical pending text. |
+| Preserve local work | `--keep-existing` keeps differing nonblank saved translations, unless they are pending and made for an older source; it still fills blank rows and permits explicit confirmation of identical pending text. |
 | Status/provenance | New/replaced/confirmed text becomes `translated`, provider `import`, not `approved`. Identical non-pending rows count as imported/unchanged and preserve approval, timestamps and metadata. Reimport is idempotent. |
 
 Successful imports print `Imported N translations from …`; N includes identical
-non-pending rows. Additional `Unchanged`, `Kept` and `Skipped` lines explain the
+non-pending rows. Additional `Replaced`, `Unchanged`, `Kept` and `Skipped` lines explain the
 result. `Skipped` separates outdated sources, unknown IDs and empty, fuzzy or
 unfinished entries (the shared label includes TMX review-marked targets and XLIFF
 targets in state `new` or `needs-*`). Empty targets never

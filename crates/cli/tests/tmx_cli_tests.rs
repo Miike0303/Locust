@@ -474,15 +474,16 @@ fn preview_keep_existing_confirmation_and_reimport_match_full_public_snapshots()
         result(f.import(&preview_args), 0, &format!("Would replace {} translation(s):\n{replacement}  confirm: \"Anterior\" (pending) -> \"Anterior\"\nWould fill 2 empty row(s)\nUnchanged 1 (already identical)\n{kept_preview}Dry run: nothing was saved.\n", if keep {1} else {2}), "");
         assert_eq!(f.snapshot(), before);
         let start = chrono::Utc::now();
-        let kept = if keep {
-            "Kept 1 existing translation(s) (--keep-existing)\n"
+        let unchanged = "Unchanged 1 (already identical)\n";
+        let (replaced, kept) = if keep {
+            ("", "Kept 1 existing translation(s) (--keep-existing)\n")
         } else {
-            ""
+            ("Replaced 1 (1 of them reviewed or approved)\n", "")
         };
         result(
             f.import(&extra),
             0,
-            &(imported(&f, if keep { 4 } else { 5 }) + "Unchanged 1 (already identical)\n" + kept),
+            &(imported(&f, if keep { 4 } else { 5 }) + replaced + unchanged + kept),
             "",
         );
         let end = chrono::Utc::now();
@@ -622,7 +623,7 @@ fn export_limits_fail_before_replacing_catalog_and_empty_selection_creates_nothi
             .unwrap(),
         1,
         "",
-        &profile_error("decoded field exceeds byte limit"),
+        &profile_error("decoded field exceeds byte limit (row \"a\")"),
     );
     assert_eq!(std::fs::read(&f.input).unwrap(), b"Retained catalog");
     assert_eq!(f.snapshot(), before);

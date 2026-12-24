@@ -639,7 +639,8 @@ impl Database {
 
     /// Identical translations on non-pending rows count as imported without changes.
     /// Pending rows are written to confirm their translation, even if identical.
-    /// With `keep_existing`, differing nonblank translations are also preserved.
+    /// With `keep_existing`, differing nonblank translations are also preserved,
+    /// unless they are outdated and pending: then the import is the correction.
     pub async fn save_imported_translations_batch_with(
         &self,
         updates: Vec<crate::export::ImportedTranslation>,
@@ -1774,7 +1775,8 @@ fn validate_import_ids(updates: &[crate::export::ImportedTranslation]) -> Result
     Ok(())
 }
 
-type ImportRow = (String, Option<String>, String);
+/// Source, translation, status, and whether the translation is of an older source.
+type ImportRow = (String, Option<String>, String, bool);
 
 /// Use the caller's connection so a save reads and writes in the same transaction.
 fn read_import_rows(
@@ -1785,13 +1787,18 @@ fn read_import_rows(
     for chunk in updates.chunks(500) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let mut statement = conn.prepare_cached(&format!(
-            "SELECT id, source, translation, status FROM strings WHERE id IN ({placeholders})"
+            "SELECT id, source, translation, status,
+                 json_type(metadata, '$.locust_stale_translation') IS NOT NULL
+             FROM strings WHERE id IN ({placeholders})"
         ))?;
         #[cfg(test)]
         IMPORT_READ_QUERIES.with(|count| count.set(count.get() + 1));
         let rows = statement.query_map(
             rusqlite::params_from_iter(chunk.iter().map(|entry| &entry.id)),
-            |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?))),
+            |row| {
+                let state = (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+                Ok((row.get(0)?, state))
+            },
         )?;
         for row in rows {
             let (id, state) = row?;
@@ -1806,7 +1813,7 @@ fn classify_import(
     entry: &crate::export::ImportedTranslation,
     keep_existing: bool,
 ) -> ImportDecision {
-    let Some((source, translation, status)) = current else {
+    let Some((source, translation, status, outdated)) = current else {
         return ImportDecision::Unknown;
     };
     if source != &entry.source {
@@ -1823,7 +1830,8 @@ fn classify_import(
         };
     }
     match translation.as_ref().filter(|text| !text.trim().is_empty()) {
-        Some(_) if keep_existing => ImportDecision::Kept,
+        // Outdated text that nobody confirmed since is no work to keep.
+        Some(_) if keep_existing && !(*outdated && status == "pending") => ImportDecision::Kept,
         Some(previous) => ImportDecision::Replace {
             previous: previous.clone(),
             previous_status: status.clone(),

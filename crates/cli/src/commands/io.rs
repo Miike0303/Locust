@@ -220,6 +220,20 @@ pub(crate) fn cmd_export(
         ),
     };
 
+    // A project without translation runs has no language of its own yet.
+    let project_languages = export::project_import_languages(&db, &source_lang, &lang)?;
+    let declared = export::CatalogLanguages {
+        target: vec![lang.clone()],
+        source_required: false,
+        ..Default::default()
+    };
+    if export::validate_import_languages(&declared, &project_languages).is_err() {
+        eprintln!(
+            "Warning: the last translation of this project was into {}, not {lang}. The file could not be imported again",
+            project_languages.target.as_deref().unwrap_or("another language")
+        );
+    }
+
     export::write_file_atomically(&output, |file| file.write_all(content.as_bytes()))?;
     println!(
         "Exported {} entries to {} ({}→{})",
@@ -312,6 +326,7 @@ pub(crate) async fn cmd_import(
     }
     let (updates, pre_skipped) = (catalog.updates, catalog.skipped);
     let attempted = updates.len();
+    let mut replaced = Vec::new();
     let report = if dry_run {
         let preview = db.preview_imported_translations(&updates, keep_existing)?;
         println!(
@@ -338,6 +353,9 @@ pub(crate) async fn cmd_import(
         println!("Would fill {} empty row(s)", preview.fill_ids.len());
         preview.report
     } else {
+        replaced = db
+            .preview_imported_translations(&updates, keep_existing)?
+            .replacements;
         db.save_imported_translations_batch_with(updates, keep_existing)
             .await?
     };
@@ -352,6 +370,15 @@ pub(crate) async fn cmd_import(
             "Imported {} translations from {}",
             imported,
             input.display()
+        );
+    }
+    if !replaced.is_empty() {
+        let is_checked = |status: &str| matches!(status, "reviewed" | "approved");
+        let checked = replaced.iter().filter(|r| is_checked(&r.previous_status));
+        println!(
+            "Replaced {} ({} of them reviewed or approved)",
+            replaced.len(),
+            checked.count()
         );
     }
     if report.unchanged > 0 {
