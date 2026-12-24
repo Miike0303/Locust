@@ -95,8 +95,8 @@ impl Fixture {
         values.extend([
             ("Map001", map),
             ("CommonEvents", common),
-            // HEAD does not extract System or Troops. Direct must preserve these
-            // opaque files; adding support would change the first-pass contract.
+            // This System has no layout that can be read. Direct must preserve
+            // the file.
             (
                 "System",
                 object(
@@ -200,7 +200,7 @@ fn repeated_direct(ext: &str) {
     let mut f = Fixture::new(ext);
     assert_eq!(
         f.rows.len(),
-        48,
+        52,
         "all supported database fields and event messages"
     );
     f.translate(1);
@@ -219,10 +219,7 @@ fn repeated_direct(ext: &str) {
     for ((path, _), (actual, expected)) in f.files.iter().zip(pass2.iter().zip(oracle.bytes())) {
         // Unsupported files retain their own original bytes (fixture HashMaps
         // can serialize differently before the deterministic writer is fixed).
-        if matches!(
-            path.file_stem().unwrap().to_str().unwrap(),
-            "System" | "Troops"
-        ) {
+        if path.file_stem().unwrap() == "System" {
             continue;
         }
         assert!(
@@ -253,9 +250,9 @@ fn repeated_direct(ext: &str) {
                 && words(&new.source) == words(old.translation.as_deref().unwrap()))),
         "fixture must shift later command IDs"
     );
-    for (path, original) in f.files.iter().rev().take(2) {
-        assert_eq!(&fs::read(path).unwrap(), original);
-    }
+    let system = |(path, _): &&(PathBuf, Vec<u8>)| path.file_stem().unwrap() == "System";
+    let (path, original) = f.files.iter().find(system).unwrap();
+    assert_eq!(&fs::read(path).unwrap(), original);
     let modified: Vec<_> = f
         .files
         .iter()
@@ -282,6 +279,109 @@ fn direct_revision_vx_rvdata() {
 #[test]
 fn direct_revision_ace_rvdata2() {
     repeated_direct("rvdata2");
+}
+
+#[test]
+fn battles_scrolling_text_names_and_map_names_are_translated() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("Data");
+    fs::create_dir_all(&data).unwrap();
+    let text = |code: i64, text: &str| command(code, vec![V::Str(text.into())]);
+    let list = V::Array(vec![
+        command(105, vec![V::Int(2), V::Bool(false)]),
+        text(405, "THE END"),
+        text(405, ""),
+        text(405, "Story by Ann"),
+        text(405, "Art by Bob"),
+        command(320, vec![V::Int(1), V::Str("Hero".into())]),
+        command(324, vec![V::Int(1), V::Str("The Brave".into())]),
+        text(405, "One line."),
+        text(401, "You will not pass!"),
+        command(0, vec![]),
+    ]);
+    let page = object("RPG::Troop::Page", &[("@list", list)]);
+    let troop = object(
+        "RPG::Troop",
+        &[
+            ("@name", V::Str("Bats*3".into())),
+            ("@pages", V::Array(vec![page])),
+        ],
+    );
+    let map = object(
+        "RPG::Map",
+        &[
+            ("@display_name", V::Str("Old Town".into())),
+            ("@events", V::Hash(vec![])),
+        ],
+    );
+    let armor = object(
+        "RPG::Armor",
+        &[
+            ("@name", V::Str("Shield".into())),
+            ("@note", V::Str("<element_rate 3: 150%>".into())),
+        ],
+    );
+    for (name, value) in [
+        ("Troops", V::Array(vec![V::Nil, troop])),
+        ("Map001", map),
+        ("Armors", V::Array(vec![V::Nil, armor])),
+    ] {
+        fs::write(
+            data.join(format!("{name}.rvdata2")),
+            value.try_serialize().unwrap(),
+        )
+        .unwrap();
+    }
+
+    let plugin = RpgMakerVxaPlugin::new();
+    let mut rows = plugin.extract(temp.path()).unwrap();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let found: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.id.as_str(), row.source.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Armors.rvdata2#1#@name", "Shield"),
+            ("Map001.rvdata2#display_name", "Old Town"),
+            (
+                "Troops.rvdata2#1#page_0#cmd_1#msg",
+                "THE END\n\nStory by Ann\nArt by Bob"
+            ),
+            ("Troops.rvdata2#1#page_0#cmd_5#name", "Hero"),
+            ("Troops.rvdata2#1#page_0#cmd_6#name", "The Brave"),
+            ("Troops.rvdata2#1#page_0#cmd_7#msg", "One line."),
+            ("Troops.rvdata2#1#page_0#cmd_8#msg", "You will not pass!"),
+        ]
+    );
+
+    let translations = [
+        "Escudo",
+        "Pueblo viejo",
+        "FIN\n\nHistoria de Ann\nArte de Bob",
+        "Héroe",
+        "El valiente",
+        "Una línea que ahora es tan larga que ocupa dos.",
+        "¡No pasarás!",
+    ];
+    for (row, text) in rows.iter_mut().zip(translations) {
+        row.translation = Some(text.into());
+    }
+    let report = plugin.inject(temp.path(), &rows).unwrap();
+    assert_eq!(report.strings_written, 7, "{report:?}");
+    let mut translated = plugin.extract(temp.path()).unwrap();
+    translated.sort_by(|a, b| a.id.cmp(&b.id));
+    for (row, text) in translated.iter().zip(translations) {
+        assert_eq!(words(&row.source), words(text));
+    }
+    // The credits keep their lines, and a long line goes on in a command of its kind.
+    assert_eq!(translated[2].source, translations[2]);
+    assert_eq!(translated[5].source.lines().count(), 2);
+    assert_eq!(translated.len(), 7);
+    let armors = V::parse(&fs::read(data.join("Armors.rvdata2")).unwrap()).unwrap();
+    let note = armors.as_array().unwrap()[1].get_ivar("@note").unwrap();
+    assert_eq!(note.as_str(), Some("<element_rate 3: 150%>"));
 }
 
 #[test]

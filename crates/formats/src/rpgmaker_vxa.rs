@@ -959,17 +959,16 @@ impl<'a> MarshalWriter<'a> {
 
 // ─── VXA Plugin ────────────────────────────────────────────────────────────
 
+// `@note` holds tags for scripts (`<element_rate 3: 150%>`): it is not a text.
 const ACTOR_FIELDS: &[(&str, &str)] = &[
     ("@name", "actor_name"),
     ("@description", "description"),
-    ("@note", "note"),
     ("@nickname", "actor_name"),
 ];
 
 const SKILL_FIELDS: &[(&str, &str)] = &[
     ("@name", "actor_name"),
     ("@description", "description"),
-    ("@note", "note"),
     ("@message1", "dialogue"),
     ("@message2", "dialogue"),
 ];
@@ -977,7 +976,6 @@ const SKILL_FIELDS: &[(&str, &str)] = &[
 const STATE_FIELDS: &[(&str, &str)] = &[
     ("@name", "actor_name"),
     ("@description", "description"),
-    ("@note", "note"),
     ("@nickname", "actor_name"),
     ("@message1", "dialogue"),
     ("@message2", "dialogue"),
@@ -985,11 +983,7 @@ const STATE_FIELDS: &[(&str, &str)] = &[
     ("@message4", "dialogue"),
 ];
 
-const ITEM_FIELDS: &[(&str, &str)] = &[
-    ("@name", "actor_name"),
-    ("@description", "description"),
-    ("@note", "note"),
-];
+const ITEM_FIELDS: &[(&str, &str)] = &[("@name", "actor_name"), ("@description", "description")];
 
 // VX Ace only. Switches, variables and resource filenames are developer data.
 const SYSTEM_TEXT_FIELDS: &[&str] = &[
@@ -1038,7 +1032,7 @@ impl Message101Role {
     }
 
     fn carries_text(self, code: i64) -> bool {
-        code == 401 || (code == 101 && self == Self::FirstLine)
+        matches!(code, 401 | 405) || (code == 101 && self == Self::FirstLine)
     }
 }
 
@@ -1102,6 +1096,8 @@ impl RpgMakerVxaPlugin {
             Self::extract_map_file(filename, root, path)
         } else if stem == "commonevents" {
             Self::extract_common_events(filename, root, path)
+        } else if stem == "troops" {
+            Self::extract_troops(filename, root, path)
         } else {
             Self::extract_array_file(filename, root, path)
         };
@@ -1190,6 +1186,19 @@ impl RpgMakerVxaPlugin {
 
     fn extract_map_file(filename: &str, root: &MarshalValue, file_path: &Path) -> Vec<StringEntry> {
         let mut entries = Vec::new();
+        // Shown when the player enters the map (VX Ace).
+        if let Some(name) = root
+            .get_ivar("@display_name")
+            .and_then(MarshalValue::as_str)
+        {
+            if !name.trim().is_empty() {
+                let id = format!("{filename}#display_name");
+                let mut entry = StringEntry::new(id, name, file_path.to_path_buf())
+                    .with_format_id("rpgmaker-vxa");
+                entry.tags = vec!["location".to_string()];
+                entries.push(entry);
+            }
+        }
         let events = match root.get_ivar("@events") {
             Some(v) => v,
             None => return entries,
@@ -1205,26 +1214,45 @@ impl RpgMakerVxaPlugin {
                 MarshalValue::Int(i) => *i,
                 _ => continue,
             };
-            let pages = match ev_val.get_ivar("@pages") {
-                Some(MarshalValue::Array(a)) => a,
-                _ => continue,
-            };
-            for (page_idx, page) in pages.iter().enumerate() {
-                let list = match page.get_ivar("@list") {
-                    Some(MarshalValue::Array(a)) => a,
-                    _ => continue,
-                };
-                let prefix = format!("{filename}#0#event_{ev_id}#page_{page_idx}");
-                Self::extract_command_list(
-                    list,
-                    &prefix,
-                    Message101Role::for_file(filename),
-                    file_path,
-                    &mut entries,
-                );
-            }
+            let prefix = format!("{filename}#0#event_{ev_id}");
+            Self::extract_pages(filename, ev_val, &prefix, file_path, &mut entries);
         }
         entries
+    }
+
+    /// The events of battles. The name of a troop is for the developer.
+    fn extract_troops(filename: &str, root: &MarshalValue, file_path: &Path) -> Vec<StringEntry> {
+        let mut entries = Vec::new();
+        for (idx, troop) in root.as_array().into_iter().flatten().enumerate() {
+            let prefix = format!("{filename}#{idx}");
+            Self::extract_pages(filename, troop, &prefix, file_path, &mut entries);
+        }
+        entries
+    }
+
+    /// The command lists in the pages of an event or troop.
+    fn extract_pages(
+        filename: &str,
+        owner: &MarshalValue,
+        prefix: &str,
+        file_path: &Path,
+        entries: &mut Vec<StringEntry>,
+    ) {
+        let Some(MarshalValue::Array(pages)) = owner.get_ivar("@pages") else {
+            return;
+        };
+        for (page_idx, page) in pages.iter().enumerate() {
+            let Some(MarshalValue::Array(list)) = page.get_ivar("@list") else {
+                continue;
+            };
+            Self::extract_command_list(
+                list,
+                &format!("{prefix}#page_{page_idx}"),
+                Message101Role::for_file(filename),
+                file_path,
+                entries,
+            );
+        }
     }
 
     fn extract_common_events(
@@ -1282,10 +1310,11 @@ impl RpgMakerVxaPlugin {
                 // Show Text command (101); VX/VX Ace keep 101 as a
                 // face/position header and put all lines in 401s.
                 // Either way the whole box merges into one #msg entry.
-                101 | 401 if message_101_role.carries_text(code) => {
+                // Scrolling text is a run of 405s.
+                101 | 401 | 405 if message_101_role.carries_text(code) => {
                     let mut lines: Vec<String> = Vec::new();
                     match params.first().and_then(MarshalValue::as_str) {
-                        Some(text) if code == 401 || !text.trim().is_empty() => {
+                        Some(text) if code != 101 || !text.trim().is_empty() => {
                             lines.push(text.to_string());
                         }
                         // XP Show Text with an empty first line: the
@@ -1294,7 +1323,7 @@ impl RpgMakerVxaPlugin {
                     }
                     let mut end = cmd_idx + 1;
                     while let Some(next) = list.get(end) {
-                        if cmd_code(next) != Some(401) {
+                        if cmd_code(next) != Some(continuation_code(code)) {
                             break;
                         }
                         lines.push(cmd_first_str(next).unwrap_or_default());
@@ -1307,8 +1336,25 @@ impl RpgMakerVxaPlugin {
                         let id = format!("{prefix}#cmd_{cmd_idx}#msg");
                         let mut entry = StringEntry::new(id, &text, file_path.to_path_buf())
                             .with_format_id("rpgmaker-vxa");
-                        entry.tags = vec!["dialogue".to_string()];
+                        let tag = if code == 405 {
+                            "scroll_text"
+                        } else {
+                            "dialogue"
+                        };
+                        entry.tags = vec![tag.to_string()];
                         entries.push(entry);
+                    }
+                }
+                // Change Name / Nickname
+                320 | 324 => {
+                    if let Some(text) = params.get(1).and_then(MarshalValue::as_str) {
+                        if !text.trim().is_empty() {
+                            let id = format!("{prefix}#cmd_{cmd_idx}#name");
+                            let mut entry = StringEntry::new(id, text, file_path.to_path_buf())
+                                .with_format_id("rpgmaker-vxa");
+                            entry.tags = vec!["actor_name".to_string()];
+                            entries.push(entry);
+                        }
                     }
                 }
                 102 => {
@@ -1340,12 +1386,14 @@ impl RpgMakerVxaPlugin {
         let rewrapped: Vec<(&str, String)> = entries
             .iter()
             .filter_map(|e| {
-                e.translation.as_deref().map(|t| {
-                    (
-                        e.id.as_str(),
-                        crate::rpgmaker_mv::rewrap_to_source_width(&e.source, t),
-                    )
-                })
+                let t = e.translation.as_deref()?;
+                // Messages are wrapped with their commands.
+                let text = if e.id.ends_with("#msg") {
+                    t.to_string()
+                } else {
+                    crate::rpgmaker_mv::rewrap_to_source_width(&e.source, t)
+                };
+                Some((e.id.as_str(), text))
             })
             .collect();
         let lookup: HashMap<&str, &str> =
@@ -1364,6 +1412,13 @@ impl RpgMakerVxaPlugin {
         } else if stem_lower == "commonevents" {
             // CommonEvents: navigate array → @list → commands
             Self::apply_common_event_translations(root, filename, &lookup, &mut next_object_id);
+        } else if stem_lower == "troops" {
+            if let MarshalValue::Array(troops) = root.value_mut() {
+                for (idx, troop) in troops.iter_mut().enumerate() {
+                    let prefix = format!("{filename}#{idx}");
+                    Self::apply_pages(filename, troop, &prefix, &lookup, &mut next_object_id);
+                }
+            }
         } else if stem_lower == "system" && filename.ends_with(".rvdata2") {
             Self::apply_system_translations(root, filename, &lookup);
         } else {
@@ -1436,6 +1491,11 @@ impl RpgMakerVxaPlugin {
         lookup: &HashMap<&str, &str>,
         next_object_id: &mut usize,
     ) {
+        if let Some(name) = lookup.get(format!("{filename}#display_name").as_str()) {
+            if let Some(MarshalValue::Str(text)) = root.get_ivar_mut("@display_name") {
+                *text = name.to_string();
+            }
+        }
         let events = match root.get_ivar_mut("@events") {
             Some(v) => v,
             None => return,
@@ -1451,24 +1511,32 @@ impl RpgMakerVxaPlugin {
                 MarshalValue::Int(i) => *i,
                 _ => continue,
             };
-            let pages = match ev_val.get_ivar_mut("@pages") {
-                Some(MarshalValue::Array(a)) => a,
-                _ => continue,
+            let prefix = format!("{filename}#0#event_{ev_id}");
+            Self::apply_pages(filename, ev_val, &prefix, lookup, next_object_id);
+        }
+    }
+
+    fn apply_pages(
+        filename: &str,
+        owner: &mut MarshalValue,
+        prefix: &str,
+        lookup: &HashMap<&str, &str>,
+        next_object_id: &mut usize,
+    ) {
+        let Some(MarshalValue::Array(pages)) = owner.get_ivar_mut("@pages") else {
+            return;
+        };
+        for (page_idx, page) in pages.iter_mut().enumerate() {
+            let Some(MarshalValue::Array(list)) = page.get_ivar_mut("@list") else {
+                continue;
             };
-            for (page_idx, page) in pages.iter_mut().enumerate() {
-                let list = match page.get_ivar_mut("@list") {
-                    Some(MarshalValue::Array(a)) => a,
-                    _ => continue,
-                };
-                let prefix = format!("{}#0#event_{}#page_{}", filename, ev_id, page_idx);
-                Self::apply_list_translations(
-                    list,
-                    lookup,
-                    &prefix,
-                    Message101Role::for_file(filename),
-                    next_object_id,
-                );
-            }
+            Self::apply_list_translations(
+                list,
+                lookup,
+                &format!("{prefix}#page_{page_idx}"),
+                Message101Role::for_file(filename),
+                next_object_id,
+            );
         }
     }
 
@@ -1514,6 +1582,7 @@ impl RpgMakerVxaPlugin {
         enum Op<'a> {
             Msg(&'a str),
             Line(&'a str),
+            Name(&'a str),
             Choice(usize, &'a str),
         }
 
@@ -1532,6 +1601,7 @@ impl RpgMakerVxaPlugin {
             match parts.next() {
                 None => ops.push((idx, Op::Line(translation))),
                 Some("msg") => ops.push((idx, Op::Msg(translation))),
+                Some("name") => ops.push((idx, Op::Name(translation))),
                 Some(c) => {
                     if let Some(ci) = c.strip_prefix("choice_").and_then(|s| s.parse().ok()) {
                         ops.push((idx, Op::Choice(ci, translation)));
@@ -1555,6 +1625,18 @@ impl RpgMakerVxaPlugin {
                         }
                     }
                 }
+                Op::Name(t) => {
+                    if let Some(MarshalValue::Array(params)) = list
+                        .get_mut(idx)
+                        .and_then(|cmd| cmd.get_ivar_mut("@parameters"))
+                    {
+                        if let Some(MarshalValue::Str(name)) =
+                            params.get_mut(1).map(MarshalValue::value_mut)
+                        {
+                            *name = t.to_string();
+                        }
+                    }
+                }
                 Op::Choice(ci, t) => {
                     if let Some(cmd) = list.get_mut(idx) {
                         if let Some(MarshalValue::Array(params)) = cmd.get_ivar_mut("@parameters") {
@@ -1575,9 +1657,9 @@ impl RpgMakerVxaPlugin {
     }
 
     /// Replace a message block anchored at `cmd_idx` (XP: a 101 carrying the
-    /// first line; VX/VX Ace: the first 401 of a run) with the translation
-    /// re-wrapped to the original line width. Continuation 401s are spliced,
-    /// so the run may grow or shrink.
+    /// first line; VX/VX Ace: the first 401 of a run; the first 405 of a
+    /// scrolling text) with the translation re-wrapped to the original line
+    /// width. Continuation commands are spliced, so the run may grow or shrink.
     fn apply_message_block(
         list: &mut Vec<MarshalValue>,
         cmd_idx: usize,
@@ -1594,10 +1676,11 @@ impl RpgMakerVxaPlugin {
             return;
         }
 
+        let line_code = continuation_code(anchor_code);
         let mut source_lines = vec![cmd_first_str(&list[cmd_idx]).unwrap_or_default()];
         let mut end = cmd_idx + 1;
         while let Some(next) = list.get(end) {
-            if cmd_code(next) != Some(401) {
+            if cmd_code(next) != Some(line_code) {
                 break;
             }
             source_lines.push(cmd_first_str(next).unwrap_or_default());
@@ -1610,30 +1693,33 @@ impl RpgMakerVxaPlugin {
             .unwrap_or(0);
 
         let width = max_width.max(40);
-        // A speaker line stays on its own line above the wrapped dialogue.
-        let (speaker, body) =
-            match crate::rpgmaker_mv::split_speaker_line(&source_lines.join("\n"), translation) {
+        let mut lines = if line_code == 405 {
+            crate::rpgmaker_mv::scrolling_lines(&source_lines, translation, width)
+        } else {
+            // A speaker line stays on its own line above the wrapped dialogue.
+            let source = source_lines.join("\n");
+            let split = crate::rpgmaker_mv::split_speaker_line(&source, translation);
+            let (speaker, body) = match split {
                 Some((speaker, body)) => (Some(speaker), body),
                 None => (None, translation),
             };
-        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut lines = speaker
-            .into_iter()
-            .chain(crate::rpgmaker_mv::wrap_message(&flat, width))
-            .collect::<Vec<_>>()
-            .into_iter();
+            let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            let wrapped = crate::rpgmaker_mv::wrap_message(&flat, width);
+            speaker.into_iter().chain(wrapped).collect()
+        }
+        .into_iter();
 
         // First line goes into the anchor command itself
         let first = lines.next().unwrap_or_default();
         set_cmd_text(&mut list[cmd_idx], &first);
 
-        // Continuation lines become 401s modeled on an existing one (or the anchor)
+        // Continuation lines become commands modeled on an existing one (or the anchor)
         let template = if end > cmd_idx + 1 {
             list[cmd_idx + 1].clone()
         } else {
-            make_401_like(&list[cmd_idx])
+            make_line_like(&list[cmd_idx], line_code)
         };
-        let new_401s: Vec<MarshalValue> = lines
+        let new_lines: Vec<MarshalValue> = lines
             .enumerate()
             .map(|(index, line)| {
                 let mut cmd = if cmd_idx + 1 + index < end {
@@ -1645,7 +1731,7 @@ impl RpgMakerVxaPlugin {
                 cmd
             })
             .collect();
-        list.splice(cmd_idx + 1..end, new_401s);
+        list.splice(cmd_idx + 1..end, new_lines);
     }
 }
 
@@ -1675,11 +1761,20 @@ fn set_cmd_text(cmd: &mut MarshalValue, text: &str) {
     }
 }
 
-/// Clone `anchor` into a continuation-line command (@code 401, single text param).
-fn make_401_like(anchor: &MarshalValue) -> MarshalValue {
+/// The command of the next lines of a message (401) or scrolling text (405).
+fn continuation_code(code: i64) -> i64 {
+    if code == 405 {
+        405
+    } else {
+        401
+    }
+}
+
+/// Clone `anchor` into a continuation-line command (single text param).
+fn make_line_like(anchor: &MarshalValue, line_code: i64) -> MarshalValue {
     let mut cmd = anchor.clone();
     if let Some(code) = cmd.get_ivar_mut("@code") {
-        *code = MarshalValue::Int(401);
+        *code = MarshalValue::Int(line_code);
     }
     if let Some(MarshalValue::Array(params)) = cmd.get_ivar_mut("@parameters") {
         params.truncate(1);

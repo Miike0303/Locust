@@ -2240,6 +2240,25 @@ pub(crate) fn wrap_message(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// The lines of a scrolling text such as the credits: those of the translation when
+/// there are as many as in the source, only cut where they are too long.
+pub(crate) fn scrolling_lines(source: &[String], translation: &str, width: usize) -> Vec<String> {
+    let wrap = |text: &str| wrap_message(text, width);
+    let translation = &translation.replace('\r', "");
+    if translation.split('\n').count() == source.len() {
+        let fit = |line: &str| {
+            if visible_len(line) <= width {
+                vec![line.to_string()]
+            } else {
+                wrap(line)
+            }
+        };
+        return translation.split('\n').flat_map(fit).collect();
+    }
+    preserve_blank_line_layout(&source.join("\n"), translation, wrap)
+        .unwrap_or_else(|| wrap(translation))
+}
+
 /// Split a leading YEP-style name tag (`\n<Name>`) off a message, returning
 /// (tag, rest). Returns an empty tag when the message doesn't start with one.
 fn split_name_tag(text: &str) -> (&str, &str) {
