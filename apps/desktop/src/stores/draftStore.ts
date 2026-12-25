@@ -11,6 +11,8 @@ export interface EntryDraft {
   baseline?: string | null;
   /** Only focused so far: it keeps the baseline, and nothing was typed. */
   opened?: boolean;
+  /** From before the project was last opened, and not edited since. */
+  restored?: boolean;
   conflict?: boolean;
   error: string | null;
   saving: boolean;
@@ -18,7 +20,7 @@ export interface EntryDraft {
 }
 function restoredDraft(record: DurableDraft): EntryDraft {
   return { text: record.text, baseline: record.baseline, conflict: record.conflict,
-    error: record.error, saving: false, revision: record.revision };
+    error: record.error, saving: false, revision: record.revision, restored: true };
 }
 const persistence = createDraftPersistence();
 const loaded = persistence.read();
@@ -69,6 +71,11 @@ if (typeof window !== "undefined") {
     if (event.key === null || event.key.startsWith(DRAFT_PREFIX)) refreshDurableDrafts();
   });
 }
+/** After an update of the game, the same row id can name another text. */
+export function setDraftsAside(projectKey: string): void {
+  useDraftStore.setState(({ drafts }) => ({ drafts: Object.fromEntries(Object.entries(drafts).map(([key, draft]) =>
+    [key, (JSON.parse(key) as [string, string])[0] === projectKey ? { ...draft, restored: true } : draft])) }));
+}
 export function draftAlternatives(key: string, records: DurableDraft[], current?: EntryDraft): DurableDraft[] {
   return branches(records.filter(r => r.entryKey === key)).filter(r => r.revision !== current?.revision && r.text !== current?.text);
 }
@@ -96,7 +103,7 @@ export function openDraft(key: string, text: string, baseline: string | null): v
 }
 export function editDraft(key: string, text: string, baseline?: string | null): void {
   useDraftStore.setState(({ drafts }) => ({ drafts: {
-    ...drafts, [key]: { baseline, ...drafts[key], text, opened: false, error: null, saving: drafts[key]?.saving ?? false },
+    ...drafts, [key]: { baseline, ...drafts[key], text, opened: false, restored: false, error: null, saving: drafts[key]?.saving ?? false },
   } }));
   // Synchronous persistence covers abrupt reload/exit without an unload handler.
   persistDraft(key);

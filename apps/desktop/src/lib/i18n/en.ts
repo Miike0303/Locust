@@ -324,6 +324,15 @@ export const en = {
   "table.editTranslation": "Edit translation",
   "table.saving": "Saving…",
   "table.unsaved": "Draft — not saved to the project",
+  "unsaved.waiting": "Edits waiting to be saved: {count}. Locust saves them when the translation ends.",
+  "unsaved.left": "Edits not saved: {count}. They are not in the project or in the game.",
+  "unsaved.saved": "Edits saved: {count}. A game that was already written does not have them: inject again.",
+  "unsaved.older": "Some are from before the project was last opened: check them before you save.",
+  "unsaved.lost": "The project no longer has the text of {count} of them.",
+  "unsaved.discardLost": "Discard those",
+  "unsaved.discarded": "An edit without its text in the project was discarded",
+  "unsaved.save": "Save now",
+  "unsaved.show": "Show them",
   "detail.status.translated": "Translated",
   "detail.status.error": "Error",
   "settings.configLoadFailed": "Your settings could not be read. Locust is using temporary defaults and will not overwrite the original file. Repair the configuration below and restart the app before saving settings.",
@@ -1130,6 +1139,7 @@ export const en = {
   "inject.recordingKey": "(recording key)",
   "inject.selected": "Selected: {langs}",
   "inject.selectedNone": "none",
+  "inject.unsavedEdits": "Edits not saved: {count}. The game will not have them. Close this window to save them in the editor.",
   "inject.noTranslations": "The last loaded project counts show no translated or approved strings. Check your translations before injecting.",
   "inject.multiRecording": "Choose the language translated in this project. For another language, create and translate a separate pivot project.",
   "inject.outputFolder": "Output folder",
@@ -1616,7 +1626,7 @@ export const en = {
   "api.error.http": "Server error {status}: {body}",
   "api.error.invalidJson": "Invalid response from {path}.",
   "api.error.translationInFlight":
-    "A translation is still running. Wait for it to finish or cancel it before opening another project.",
+    "A translation is still running. Wait for it to finish or cancel it, and try again.",
   "api.error.patchApplyInFlight":
     "A patch is already being applied to this game folder. Wait for it to finish or cancel it before starting another.",
   "api.error.projectBusy":

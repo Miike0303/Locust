@@ -156,13 +156,19 @@ export default function DetailPanel({
 			if (!useDraftStore.getState().drafts[draftKey]) {
 				editDraft(draftKey, previous.translation ?? "", previous.translation);
 			}
-			await saveDraft(draftKey, previous.translation ?? "", async () => {
+			let refusal: unknown;
+			const done = await saveDraft(draftKey, previous.translation ?? "", async () => {
 				if (!isCurrentProject()) throw new Error(t("detail.projectChanged"));
 				const blank = clearedEntryId.current === id && previous.translation == null && (status === "reviewed" || status === "approved");
-				const saved = await patchString(id, { ...(blank ? { translation: "" } : {}), status, expected_translation: previous.translation });
+				const saved = await patchString(id, { ...(blank ? { translation: "" } : {}), status, expected_translation: previous.translation })
+					.catch((error: unknown) => { refusal = error; throw error; });
 				if (currentEntryId.current === id) latestEntry.current.saved = saved;
 				if (isCurrentProject()) onRefetch(saved, previous);
 			}, false, true);
+			// The text itself is saved, so its draft is gone with the reason in it.
+			// A conflict stays there and has its own message.
+			const conflict = useDraftStore.getState().drafts[draftKey]?.conflict;
+			if (!done && refusal !== undefined && !conflict) throw refusal;
 			setActionError(null);
 		} catch (error) {
 			if (currentEntryId.current === id) setActionError(error instanceof Error ? error.message : String(error));

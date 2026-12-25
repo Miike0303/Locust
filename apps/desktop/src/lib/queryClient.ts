@@ -42,6 +42,15 @@ export async function invalidateProjectData(
   });
 }
 
+/** Put a saved row in the lists that show it, before they are read again. */
+export function showSavedRow(client: QueryClient, projectKey: string, saved: StringEntry): void {
+  client.setQueryData<StringEntry>(["string", saved.id, projectKey], shown => shown && saved);
+  client.setQueriesData<StringsResponse>(
+    { queryKey: ["strings"], predicate: query => query.queryKey[2] === projectKey },
+    page => page && { ...page, entries: page.entries.map(entry => entry.id === saved.id ? saved : entry) },
+  );
+}
+
 type EditRefetch = { running: boolean; again: boolean; promise: Promise<void> };
 const editRefetches = new WeakMap<QueryClient, Map<Query, EditRefetch>>();
 

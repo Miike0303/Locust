@@ -209,7 +209,7 @@ assert.deepEqual(parseApiError("no project open"), {
 setLocale("es");
 assert.equal(
 	localizeApiError(`409: ${TRANSLATION_IN_FLIGHT_EN}`),
-	"Todavía hay una traducción en curso. Espere a que termine o cancele antes de abrir otro proyecto.",
+	"Todavía hay una traducción en curso. Espere a que termine o cancélela, y vuelva a intentarlo.",
 );
 assert.equal(
 	localizeApiError(PATCH_APPLY_IN_FLIGHT_EN),
@@ -273,7 +273,7 @@ assert.equal(
 setLocale("en");
 assert.equal(
 	localizeApiError(`409: ${TRANSLATION_IN_FLIGHT_EN}`),
-	TRANSLATION_IN_FLIGHT_EN,
+	"A translation is still running. Wait for it to finish or cancel it, and try again.",
 );
 assert.equal(localizeApiError(PROJECT_BUSY_EN), PROJECT_BUSY_EN);
 assert.equal(
