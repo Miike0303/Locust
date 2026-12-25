@@ -865,9 +865,34 @@ pub fn game_folder_name(path: &Path) -> String {
     name.unwrap_or_default().to_string_lossy().into_owned()
 }
 
+fn is_program(path: &Path) -> bool {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    extension.is_some_and(|extension| {
+        ["exe", "bat", "cmd", "lnk", "sh", "x86_64", "appimage"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
+/// `Binaries/Win64` of Unreal, `lib/py3-windows-x86_64` of Ren'Py, and similar ones.
+fn is_program_folder(dir: &Path) -> bool {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.to_ascii_lowercase();
+    let known = [
+        "binaries", "engine", "win64", "win32", "wingdk", "linux", "lib", "bin", "x64", "x86",
+        "x86_64",
+    ];
+    known.contains(&name.as_str())
+        || ["py2-", "py3-", "windows-", "linux-"]
+            .iter()
+            .any(|platform| name.starts_with(platform))
+}
+
 /// Resolve a file path (executable, .html, .rpy, etc.) to the game root directory.
 /// If the path is already a directory, return it as-is.
-/// If it's a file, walk up to find the directory that a plugin can detect.
+/// If it's a file, walk up to find the directory that a plugin can detect. A
+/// program leaves only the folders where engines keep it, because the folder
+/// that contains all games can look like a game as well.
 pub fn resolve_game_root(path: &Path, registry: &FormatRegistry) -> PathBuf {
     if path.is_dir() {
         return path.to_path_buf();
@@ -883,6 +908,9 @@ pub fn resolve_game_root(path: &Path, registry: &FormatRegistry) -> PathBuf {
     while let Some(dir) = current {
         if registry.detect(dir).is_some() {
             return dir.to_path_buf();
+        }
+        if is_program(path) && !is_program_folder(dir) {
+            break;
         }
         current = dir.parent();
     }
@@ -2768,6 +2796,78 @@ mod tests {
         let mut reg = FormatRegistry::new();
         reg.register(Box::new(MockFormatPlugin));
         reg
+    }
+
+    /// Accepts a folder that contains a `.mock` file, like most plugins.
+    struct FolderMock;
+    impl FormatPlugin for FolderMock {
+        fn id(&self) -> &str {
+            "folder-mock"
+        }
+        fn name(&self) -> &str {
+            "Folder Mock"
+        }
+        fn supported_extensions(&self) -> &[&str] {
+            &[".mock"]
+        }
+        fn detect(&self, path: &Path) -> bool {
+            path.join("game.mock").is_file()
+        }
+        fn extract(&self, _path: &Path) -> Result<Vec<StringEntry>> {
+            Ok(vec![])
+        }
+        fn inject(&self, _path: &Path, _entries: &[StringEntry]) -> Result<InjectionReport> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_program_belongs_to_its_own_game_only() {
+        let mut registry = FormatRegistry::new();
+        registry.register(Box::new(FolderMock));
+        let dir = tempdir();
+        let games = dir.path().join("games");
+        let file = |path: &str| {
+            let path = games.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "").unwrap();
+            path
+        };
+        // A loose file of another game makes the whole folder look like a game.
+        file("game.mock");
+        for (program, root) in [
+            ("Unsupported/Game.exe", "Unsupported"),
+            ("Unsupported/start.BAT", "Unsupported"),
+            (
+                "Unsupported/Binaries/Win64/Game.exe",
+                "Unsupported/Binaries/Win64",
+            ),
+        ] {
+            assert_eq!(
+                resolve_game_root(&file(program), &registry),
+                games.join(root),
+                "{program}"
+            );
+        }
+        for game in ["Unreal/Project", "RenPy", "Plain"] {
+            file(&format!("{game}/game.mock"));
+        }
+        for (path, root) in [
+            ("Plain/Game.exe", "Plain"),
+            (
+                "Unreal/Project/Binaries/Win64/Project-Win64-Shipping.exe",
+                "Unreal/Project",
+            ),
+            ("RenPy/lib/py3-windows-x86_64/RenPy.exe", "RenPy"),
+            ("Plain/Engine/Binaries/Win64/UE4Game.exe", "Plain"),
+            ("Plain/data/maps/first/Map001.bin", "Plain"),
+        ] {
+            assert_eq!(
+                resolve_game_root(&file(path), &registry),
+                games.join(root),
+                "{path}"
+            );
+        }
     }
 
     #[test]
