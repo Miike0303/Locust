@@ -116,6 +116,86 @@ pub fn preview_rollback(game_root: &Path, opts: RollbackOptions) -> Result<Rollb
     Ok(report)
 }
 
+/// An install that stopped while it saved the originals has no record yet, and
+/// every saved file is in the game as it was, except the one that was being
+/// written. Dropping such a backup loses nothing.
+fn saved_nothing_new(store: &PatchStore, game_root: &Path) -> Result<bool> {
+    for record in [
+        store.backup_manifest_path(),
+        store.receipt_path(),
+        store.journal_path(),
+    ] {
+        if !matches!(record.try_exists(), Ok(false)) {
+            return Ok(false); // a record that cannot be read is not a missing one
+        }
+    }
+    let files = store.backup_files_dir();
+    let (mut saved, mut unfinished) = (0usize, 0usize);
+    for entry in walkdir::WalkDir::new(&files).follow_links(false) {
+        let Ok(entry) = entry else {
+            return Ok(false);
+        };
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let relative = entry.path().strip_prefix(&files).unwrap_or(entry.path());
+        if !entry.file_type().is_file() {
+            return Ok(false);
+        }
+        match compare_copy(entry.path(), &game_root.join(relative)) {
+            Ok(Saved::Whole) => {}
+            Ok(Saved::Unfinished) => unfinished += 1,
+            _ => return Ok(false),
+        }
+        saved += 1;
+    }
+    // Each copy is checked before the next one starts.
+    Ok(saved > 0 && unfinished <= 1)
+}
+
+enum Saved {
+    Whole,
+    Unfinished,
+    Other,
+}
+
+/// A copy of `original` that was not finished ends early, or has zeros from some
+/// point on.
+fn compare_copy(saved: &Path, original: &Path) -> std::io::Result<Saved> {
+    use std::io::Read;
+    let (length, full) = (fs::metadata(saved)?.len(), fs::metadata(original)?.len());
+    if length > full {
+        return Ok(Saved::Other);
+    }
+    let mut saved = fs::File::open(saved)?;
+    let mut original = std::io::BufReader::new(fs::File::open(original)?);
+    let (mut copied, mut expected) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    let mut same = true;
+    loop {
+        let count = saved.read(&mut copied)?;
+        if count == 0 {
+            return Ok(match same && length == full {
+                true => Saved::Whole,
+                false => Saved::Unfinished,
+            });
+        }
+        let mut rest = &copied[..count];
+        if same {
+            original.read_exact(&mut expected[..count])?;
+            let equal = rest
+                .iter()
+                .zip(&expected[..count])
+                .take_while(|(left, right)| left == right)
+                .count();
+            rest = &rest[equal..];
+            same = rest.is_empty();
+        }
+        if rest.iter().any(|byte| *byte != 0) {
+            return Ok(Saved::Other);
+        }
+    }
+}
+
 /// Caller must hold GameLock for this canonical root across the complete
 /// rollback-and-reapply transition. Never reenter the public locking wrapper.
 pub(super) fn rollback_under_lock(
@@ -201,6 +281,22 @@ fn rollback_under_lock_impl(
                     ));
                 }
                 return restore_manifest_only(&store, bm, vec![], true, dry_run);
+            }
+            if saved_nothing_new(&store, game_root)? {
+                if !dry_run {
+                    store.remove_all()?;
+                }
+                return Ok(RollbackReport {
+                    restored: 0,
+                    deleted: 0,
+                    baseline: None,
+                    messages: vec![
+                        "the install stopped before it changed the game — nothing to restore"
+                            .into(),
+                    ],
+                    aborted_edited: vec![],
+                    torn_deleted: vec![],
+                });
             }
             Err(LocustError::PatchBackupIncomplete(
                 "no backup found — factory pristine is unrecoverable".into(),

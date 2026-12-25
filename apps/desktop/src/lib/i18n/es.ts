@@ -1338,6 +1338,7 @@ export const es: Record<keyof typeof en, string> = {
   "patch.cancelling": "Cancelando…",
   "patch.toast.rollbackForce": "Reversión abortada: {count} archivo(s) editado(s) necesitan Forzar",
   "patch.toast.rollback": "Reversión: restaurados {restored}, eliminados {deleted}",
+  "patch.toast.rollbackLeft": "Estos scripts compilados siguen en el juego: {files}. Si la traducción todavía aparece, elimínelos, salvo que su copia del juego los trajera.",
   "patch.toast.rollbackFailed": "La reversión falló: {error}",
   "patch.toast.selectRecorded": "Seleccione la carpeta de juego registrada para empaquetar",
   "patch.toast.chooseOutput": "Elija una ruta de zip de salida",

@@ -525,6 +525,26 @@ test("a refused patch says why when files of the installed one changed", async (
   assert.equal(shown.includes(t("patch.stateUnknown")), false);
 });
 
+for (const locale of ["en", "es"] as const) test(`${locale} undo says when a compiled script stays`, async () => {
+  reset(locale);
+  report = { ...report, aborted_edited: [], messages: [
+    "restored to verified pristine",
+    "game/tl/es/a.rpyc is still there without its script. Delete it if the translation still shows, unless your copy of the game came with it.",
+    "could not remove game/tl/es/b.rpyc: denied",
+    "removed game/tl/es/c.rpyc, compiled by the game from the patch",
+  ] };
+  button(t("patch.rollback")).props.onClick();
+  await rollbackConfirm().props.onConfirm();
+  assert.deepEqual(h.toasts.map(([kind]) => kind), ["success", "warning"]);
+  assert.equal(h.toasts[1][1], t("patch.toast.rollbackLeft", { files: "game/tl/es/a.rpyc, game/tl/es/b.rpyc" }));
+  h.toasts = [];
+  report = { ...report, messages: ["a", "b", "c", "d", "e"].map(name => `${name}.rpyc is still there without its script. Delete it.`) };
+  button(t("patch.rollback")).props.onClick();
+  await rollbackConfirm().props.onConfirm();
+  assert.equal(h.toasts[1][1], t("patch.toast.rollbackLeft", { files: "a.rpyc, b.rpyc, c.rpyc (+2)" }));
+  setLocale("en");
+});
+
 function rollbackConfirm() {
   const dialog = nodes(render()).find(node => node.type === ConfirmDialog);
   assert.ok(dialog, "the rollback confirmation is rendered");

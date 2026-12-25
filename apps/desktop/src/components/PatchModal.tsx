@@ -58,6 +58,9 @@ interface PatchModalProps {
 	allowPack?: boolean;
 }
 
+/** Notes of an undo about scripts that Ren'Py compiled and that are still in the game. */
+const SCRIPT_LEFT = /^(?:(.+) is still there without its script\.|could not remove (.+?): )/;
+
 export default function PatchModal({
 	open,
 	onClose,
@@ -664,6 +667,9 @@ export default function PatchModal({
 						deleted: report.deleted,
 					}),
 				);
+				const left = (report.messages ?? []).flatMap((message) => SCRIPT_LEFT.exec(message)?.slice(1).find(Boolean) ?? []);
+				// The log has every name.
+				if (left.length > 0) addToast("warning", t("patch.toast.rollbackLeft", { files: left.slice(0, 3).join(", ") + (left.length > 3 ? ` (+${left.length - 3})` : "") }));
 			}
 			addLog(
 				"info",
