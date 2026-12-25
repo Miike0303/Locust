@@ -6,7 +6,7 @@
 //! It is request-only data: nothing here is persisted or written to a game.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::database::{Database, EntryFilter};
 use crate::models::{StringEntry, StringStatus};
@@ -133,14 +133,9 @@ pub(super) fn build(
     if previous_lines == 0 {
         return hints;
     }
-    let files: HashSet<_> = records
-        .iter()
-        .filter(|entry| has_tag(entry, DIALOGUE_TAG))
-        .map(|entry| entry.file_path.to_string_lossy().into_owned())
-        .collect();
-    for file in files {
+    for (file, records) in dialogue_by_file(records) {
         let filter = EntryFilter {
-            file_path: Some(file.clone()),
+            file_path: Some(file),
             ..Default::default()
         };
         // Context is an improvement, never a precondition of the run.
@@ -155,10 +150,6 @@ pub(super) fn build(
             .map(|(index, row)| (row.id.as_str(), index))
             .collect();
         for record in records {
-            if !has_tag(record, DIALOGUE_TAG) || record.file_path.to_string_lossy() != file.as_str()
-            {
-                continue;
-            }
             let Some(&position) = positions.get(record.id.as_str()) else {
                 continue;
             };
@@ -200,9 +191,39 @@ pub(super) fn build(
     hints
 }
 
+fn dialogue_by_file(records: &[StringEntry]) -> HashMap<String, Vec<&StringEntry>> {
+    let mut files: HashMap<_, Vec<_>> = HashMap::new();
+    for entry in records {
+        if has_tag(entry, DIALOGUE_TAG) {
+            let file = entry.file_path.to_string_lossy().into_owned();
+            files.entry(file).or_default().push(entry);
+        }
+    }
+    files
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_are_grouped_by_file_in_their_order() {
+        let row = |id: &str, file: &str, tag: &str| {
+            let mut entry = StringEntry::new(id, "text", file.into());
+            entry.tags.push(tag.to_string());
+            entry
+        };
+        let records = [
+            row("a1", "a.ks", DIALOGUE_TAG),
+            row("b1", "b.ks", DIALOGUE_TAG),
+            row("a2", "a.ks", DIALOGUE_TAG),
+            row("menu", "c.ks", "choice"),
+        ];
+        let files = dialogue_by_file(&records);
+        let ids = |file: &str| -> Vec<&str> { files[file].iter().map(|e| e.id.as_str()).collect() };
+        assert_eq!(files.len(), 2);
+        assert_eq!((ids("a.ks"), ids("b.ks")), (vec!["a1", "a2"], vec!["b1"]));
+    }
 
     #[test]
     fn digit_runs_compare_by_value() {
