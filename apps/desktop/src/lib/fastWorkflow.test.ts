@@ -1131,7 +1131,11 @@ const insideGame = "500: injection error: the output folder is inside the game; 
 const injectedGame = 'injection error: Replace copy refused: source file "game/script.rpy" is still owned by a Direct or unknown-mode injection. Restore the original backup first (locust backups, then locust restore-backup <id>), or use a fresh pristine game copy. To revise in place, use Direct with the project DB that recorded the injection. No new backup or output has been created.';
 const updatedGame = 'injection error: source_changed: previously injected file "game/script.rpy" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again';
 const unfinishedCopy = 'injection error: output copy is unfinished: "C:/game"; Locust was stopped while it made this copy; if you played it, keep its saved games, then rename or delete the folder and inject again';
+const busyGame = "500: patch error: game busy: another patch operation is using C:/game; wait for it to finish and retry";
+const unfinishedPatch = "injection error: an installed patch operation is unfinished; recover that patch before injecting";
+const changedMeanwhile = "injection error: game changed while staging injection: data/a.json; no output installed";
 for (const [label, respond, reason] of [
+  ["busy game", () => { throw new ApiError(busyGame); }, () => localizeApiError(busyGame)],
   ["reported", () => ({ mode: "replace", languages_processed: [], languages_failed: [["es", copyExists]], backup_id: "", reports: {} }), () => copyExists],
   ["full disk", () => { throw new ApiError(noSpace); }, () => localizeApiError(noSpace)],
   ["inside the game", () => { throw new ApiError(insideGame); }, () => localizeApiError(insideGame)],
@@ -1165,14 +1169,26 @@ test("starting again on the English project does not translate it to English onc
 });
 
 for (const mode of ["direct", "add"] as const) {
-  test(`the same refusal of a ${mode} injection stays uncertain`, async () => {
-    resetTransport();
-    const receipt = replaceReceipt();
-    receipt.options.injectMode = mode;
-    receipt.optionsHash = fastWorkflowOptionsHash(receipt.options);
-    transport.responses.inject = () => { throw new ApiError(noSpace); };
-    const { result } = await run(receipt, fastWorkflowAdapter);
-    assert.equal(hasUncertainWorkflowWrite(result), true);
+  test(`a refused ${mode} injection has not changed the game, another failure stays uncertain`, async () => {
+    for (const [respond, uncertain] of [
+      [() => { throw new ApiError(noSpace); }, false],
+      [() => { throw new ApiError(updatedGame); }, false],
+      [() => { throw new ApiError(busyGame); }, false],
+      [() => { throw new ApiError(unfinishedPatch); }, false],
+      [() => { throw new ApiError(changedMeanwhile); }, false],
+      [() => ({ mode, languages_processed: [], languages_failed: [["es", noSpace]], backup_id: "", reports: {} }), false],
+      [() => ({ mode, languages_processed: [], languages_failed: [["es", "injection error: failed"]], backup_id: "", reports: {} }), true],
+      [() => { throw new ApiError("500: database error: disk I/O error"); }, true],
+    ] as const) {
+      resetTransport();
+      const receipt = replaceReceipt();
+      receipt.options.injectMode = mode;
+      receipt.optionsHash = fastWorkflowOptionsHash(receipt.options);
+      transport.responses.inject = respond;
+      const { result } = await run(receipt, fastWorkflowAdapter);
+      assert.equal(result.status, "failed");
+      assert.equal(hasUncertainWorkflowWrite(result), uncertain, result.error);
+    }
   });
 }
 
@@ -1571,6 +1587,30 @@ test("actual validation blocks structural, unknown and inconsistent validation s
     assert.equal(result.error, "fastWorkflow.validationFailed");
     assert.equal(stage(result, "validate").status, "failed");
     assert.ok(!transport.calls.some(([name]) => name === "inject"));
+  }
+});
+
+test("an ignored issue lets the workflow go on, except a text that the injection cannot write", async () => {
+  const long = { entry_id: "a", kind: { ExceedsCharLimit: { limit: 4, actual: 9 } } };
+  const placeholder = { entry_id: "b", kind: { MissingPlaceholder: { placeholder: "{name}" } } };
+  const tooLong = { entry_id: "b", kind: { ExceedsBinarySlot: { encoding: "utf8", limit: 4, actual: 9 } } };
+  const same = { entry_id: "c", kind: "IdenticalToSource" };
+  for (const [issues, by_kind, ignored, open] of [
+    [[long, same], { ExceedsCharLimit: 1, IdenticalToSource: 1 }, [0], 1],
+    [[long, long], { ExceedsCharLimit: 2 }, [1], undefined],
+    [[placeholder], { MissingPlaceholder: 1 }, [0], undefined],
+    [[tooLong], { ExceedsBinarySlot: 1 }, [0], undefined],
+  ] as const) {
+    resetTransport();
+    transport.responses.validate = { validation: { issues_found: issues.length, by_kind, issues, ignored }, fonts: [], font_issues: [] };
+    const { result } = await run(directReceipt("validate"), fastWorkflowAdapter);
+    if (open === undefined) {
+      assert.equal(result.error, "fastWorkflow.validationFailed");
+      assert.ok(!transport.calls.some(([name]) => name === "inject"));
+    } else {
+      assert.equal(stage(result, "validate").status, "done", result.error);
+      assert.equal(stage(result, "validate").result?.validationIssues, open);
+    }
   }
 });
 
