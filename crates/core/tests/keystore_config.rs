@@ -240,16 +240,15 @@ fn p2_clear_with_failing_delete_reports_an_error_and_never_resurrects_silently()
     let cleared = config
         .patched(serde_json::json!({"providers": {"openai": {"api_key": null}}}))
         .unwrap();
-    let before = std::fs::read(&path).unwrap();
     assert!(
         cleared.save_with(&path, Some(&store)).is_err(),
         "a clear whose delete failed must not report success"
     );
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        before,
-        "file untouched on failure"
-    );
+    // The file says so: a restart does not bring the key back.
+    assert_eq!(file_json(&path)["providers"]["openai"]["api_key"], "");
+    let restarted = AppConfig::load_with(&path, Some(&store)).unwrap();
+    assert!(restarted.providers["openai"].api_key.is_none());
+    assert!(store.peek("openai").is_some());
     // Retry once the store works: the clear now succeeds and sticks.
     store.fail_deletes.store(false, SeqCst);
     cleared.save_with(&path, Some(&store)).unwrap();

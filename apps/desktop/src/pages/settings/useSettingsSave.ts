@@ -13,7 +13,8 @@ export default function useSettingsSave() {
       const saved = await updateConfig(partial);
       qc.setQueryData(["config"], saved);
       applyAppearance(saved.ui);
-      if (partial.providers) void qc.invalidateQueries({ queryKey: ["providers"] });
+      // Any save takes in what changed in config.json, providers too.
+      void qc.invalidateQueries({ queryKey: ["providers"] });
       return saved;
     } catch (error) {
       addToast("error", t("settings.saveFailed", { error: error instanceof Error ? error.message : String(error) }));

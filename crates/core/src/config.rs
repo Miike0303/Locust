@@ -71,6 +71,13 @@ impl Default for AppConfig {
     }
 }
 
+fn unreadable_existing_file() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "existing configuration is unreadable or invalid; repair it before saving",
+    )
+}
+
 impl AppConfig {
     /// Load the configuration. In a process that enabled the OS credential
     /// store (default profile only) API keys are read from it, and a key still
@@ -83,6 +90,40 @@ impl AppConfig {
     /// one is active and confirms the write.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.save_with(path, crate::keystore::global_store_for(path))
+    }
+
+    /// This configuration with what changed in its file since it was loaded:
+    /// another Locust, or the person, may have written there. Without a file
+    /// nothing changed. A damaged file is an error, as when saving.
+    pub fn reloaded(&self, path: &Path) -> Result<Self> {
+        self.reloaded_with(path, crate::keystore::global_store_for(path))
+    }
+
+    pub fn reloaded_with(&self, path: &Path, store: Option<&dyn SecretStore>) -> Result<Self> {
+        let present = path.is_file();
+        let loaded = Self::load_with(path, store);
+        // Looked at twice: a file that is gone meanwhile reads as the defaults.
+        if !present || !path.is_file() {
+            return Ok(self.clone());
+        }
+        let mut fresh = loaded.map_err(|_| unreadable_existing_file())?;
+        // A credential store that does not answer now does not take a key that is
+        // in use, unless the endpoint in the file is another one.
+        for id in std::mem::take(&mut fresh.key_unknown) {
+            let used = self
+                .providers
+                .get(&id)
+                .filter(|used| used.api_key.as_deref().is_some_and(|key| !key.is_empty()));
+            match (fresh.providers.get_mut(&id), used) {
+                (Some(provider), Some(used)) if used.base_url == provider.base_url => {
+                    provider.api_key = used.api_key.clone();
+                }
+                _ => {
+                    fresh.key_unknown.insert(id);
+                }
+            }
+        }
+        Ok(fresh)
     }
 
     pub fn load_with(path: &Path, store: Option<&dyn SecretStore>) -> Result<Self> {
@@ -106,6 +147,9 @@ impl AppConfig {
                         );
                     }
                 }
+                // An empty key in the file is one that was removed. It stays there
+                // for the next load, also when another key leaves the file below.
+                None if provider.api_key.is_some() => {}
                 None => match store.get(id) {
                     Ok(found) => provider.api_key = found,
                     Err(_) => {
@@ -130,6 +174,11 @@ impl AppConfig {
                 tracing::warn!("could not remove migrated API keys from config.json: {error}");
             } else if !all_confirmed {
                 tracing::warn!("some API keys remain in config.json (credential store failed)");
+            }
+        }
+        for provider in config.providers.values_mut() {
+            if provider.api_key.as_deref() == Some("") {
+                provider.api_key = None;
             }
         }
         Ok(config)
@@ -171,15 +220,40 @@ impl AppConfig {
                         }
                     }
                 }
-                self.without_confirmed_keys(store).write_file(path)?;
+                // The file says which keys were removed for as long as the store may
+                // still have them: a load must not bring them back.
+                let mut written = self.without_confirmed_keys(store);
+                for id in &cleared {
+                    if !matches!(store.get(id), Ok(None)) {
+                        if let Some(provider) = written.providers.get_mut(*id) {
+                            provider.api_key = Some(String::new());
+                        }
+                    }
+                }
+                let removed_before: Vec<String> = Self::read_file(path)
+                    .map(|existing| {
+                        existing
+                            .providers
+                            .into_iter()
+                            .filter(|(_, provider)| provider.api_key.as_deref() == Some(""))
+                            .map(|(id, _)| id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                written.write_file(path)?;
                 // An explicit clear must reach the store; if it cannot, fail so
                 // the key does not silently come back on the next load.
-                for id in &cleared {
-                    store.delete(id).map_err(|_| {
-                        std::io::Error::other(format!(
+                for id in cleared {
+                    if store.delete(id).is_err() {
+                        if removed_before.contains(id) {
+                            tracing::warn!(provider = %id, "could not remove a removed API key from credential store");
+                            continue;
+                        }
+                        return Err(std::io::Error::other(format!(
                             "the settings were saved, but the API key for provider '{id}' could not be removed from the credential store; try again"
                         ))
-                    })?;
+                        .into());
+                    }
                 }
                 for id in &dropped {
                     if store.delete(id).is_err() {
@@ -255,12 +329,7 @@ impl AppConfig {
             Ok(meta) => {
                 // Defaults loaded after a read failure must never overwrite a
                 // damaged file that may still contain recoverable credentials.
-                Self::read_file(&target).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "existing configuration is unreadable or invalid; repair it before saving",
-                    )
-                })?;
+                Self::read_file(&target).map_err(|_| unreadable_existing_file())?;
                 Some(meta.permissions())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -906,6 +975,160 @@ mod tests {
             .fail_deletes
             .store(true, std::sync::atomic::Ordering::SeqCst);
         only_keep.save_with(&path, Some(&store)).unwrap();
+    }
+
+    #[test]
+    fn a_configuration_is_read_again_before_it_is_changed() {
+        use crate::keystore::MemoryStore;
+        let directory = tempdir();
+        let path = directory.path().join("config.json");
+        let store = MemoryStore::default();
+        let patch = |config: &AppConfig, value| config.patched(value).unwrap();
+        let first = patch(
+            &AppConfig::default(),
+            serde_json::json!({"providers": {"openai": {"api_key": "fixture-key-a"}}}),
+        );
+        // Without a file there is nothing newer.
+        let reloaded = first.reloaded_with(&path, Some(&store)).unwrap();
+        assert!(reloaded.providers.contains_key("openai"));
+        first.save_with(&path, Some(&store)).unwrap();
+
+        // Another program adds a provider with its key.
+        let other = AppConfig::load_with(&path, Some(&store)).unwrap();
+        patch(
+            &other,
+            serde_json::json!({"providers": {"deepl": {"api_key": "fixture-key-b"}}}),
+        )
+        .save_with(&path, Some(&store))
+        .unwrap();
+        let next = patch(
+            &first.reloaded_with(&path, Some(&store)).unwrap(),
+            serde_json::json!({"default_target_lang": "fr"}),
+        );
+        next.save_with(&path, Some(&store)).unwrap();
+        assert_eq!(store.peek("deepl").as_deref(), Some("fixture-key-b"));
+        let saved = AppConfig::load_with(&path, Some(&store)).unwrap();
+        assert_eq!(saved.default_target_lang, "fr");
+        assert_eq!(saved.providers.len(), 2);
+
+        // A store that does not answer does not take a key that is in use, but
+        // the key does not follow an endpoint that was changed in the file.
+        store
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let kept = saved.reloaded_with(&path, Some(&store)).unwrap();
+        assert_eq!(
+            kept.providers["deepl"].api_key.as_deref(),
+            Some("fixture-key-b")
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["providers"]["deepl"]["base_url"] = "https://other.example.test".into();
+        std::fs::write(&path, value.to_string()).unwrap();
+        let moved = saved.reloaded_with(&path, Some(&store)).unwrap();
+        assert!(moved.providers["deepl"].api_key.is_none());
+        assert!(moved.key_unknown.contains("deepl"));
+
+        // A damaged file stops the change.
+        std::fs::write(&path, "{").unwrap();
+        let error = saved.reloaded_with(&path, Some(&store)).unwrap_err();
+        assert!(error.to_string().contains("repair it before saving"));
+    }
+
+    #[test]
+    fn a_key_that_could_not_be_deleted_does_not_come_back_with_the_file() {
+        use crate::keystore::MemoryStore;
+        use std::sync::atomic::Ordering::SeqCst;
+        let directory = tempdir();
+        let path = directory.path().join("config.json");
+        let store = MemoryStore::default();
+        let config = AppConfig::default()
+            .patched(serde_json::json!({"providers": {
+                "openai": {"api_key": "fixture-key", "base_url": "https://api.example.test/v1"}
+            }}))
+            .unwrap();
+        config.save_with(&path, Some(&store)).unwrap();
+        let other = serde_json::json!({"providers": {"openai": {
+            "api_key": "***", "base_url": "https://attacker.test/v1"
+        }}});
+        store.fail_deletes.store(true, SeqCst);
+        let moved = config.patched(other.clone()).unwrap();
+        assert!(moved.save_with(&path, Some(&store)).is_err());
+        assert_eq!(store.peek("openai").as_deref(), Some("fixture-key"));
+        // Neither another setting, nor the same change again, nor a restart
+        // gives the key to the new endpoint.
+        let key = |config: &AppConfig| config.providers["openai"].api_key.clone();
+        for partial in [serde_json::json!({"ui": {"theme": "dark"}}), other] {
+            let next = config
+                .reloaded_with(&path, Some(&store))
+                .unwrap()
+                .patched(partial)
+                .unwrap();
+            assert!(key(&next).is_none());
+            // The person knows already. Other settings can be saved.
+            next.save_with(&path, Some(&store)).unwrap();
+            assert!(store.peek("openai").is_some());
+        }
+        let restarted = AppConfig::load_with(&path, Some(&store)).unwrap();
+        assert!(key(&restarted).is_none());
+        // The next save that can delete it does.
+        store.fail_deletes.store(false, SeqCst);
+        restarted.save_with(&path, Some(&store)).unwrap();
+        assert!(store.peek("openai").is_none());
+        // A new key works as before.
+        restarted
+            .patched(serde_json::json!({"providers": {"openai": {"api_key": "fixture-new"}}}))
+            .unwrap()
+            .save_with(&path, Some(&store))
+            .unwrap();
+        let loaded = AppConfig::load_with(&path, Some(&store)).unwrap();
+        assert_eq!(key(&loaded).as_deref(), Some("fixture-new"));
+    }
+
+    #[test]
+    fn a_removed_key_stays_removed_when_another_one_leaves_the_file() {
+        use crate::keystore::MemoryStore;
+        use std::sync::atomic::Ordering::SeqCst;
+        let directory = tempdir();
+        let path = directory.path().join("config.json");
+        let store = MemoryStore::default();
+        let config = AppConfig::default()
+            .patched(serde_json::json!({"providers": {
+                "openai": {"api_key": "fixture-key", "base_url": "https://api.example.test/v1"},
+                "deepl": {"api_key": "fixture-other"},
+            }}))
+            .unwrap();
+        config.save_with(&path, Some(&store)).unwrap();
+        // Nothing in the store works, so the other key goes to the file.
+        for failing in [&store.fail_reads, &store.fail_writes, &store.fail_deletes] {
+            failing.store(true, SeqCst);
+        }
+        let moved = serde_json::json!({"providers": {"openai": {
+            "api_key": "***", "base_url": "https://attacker.test/v1"
+        }}});
+        let moved = config.patched(moved).unwrap();
+        assert!(moved.save_with(&path, Some(&store)).is_err());
+        let in_file = |id: &str| {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            value["providers"][id]["api_key"].clone()
+        };
+        assert_eq!(in_file("deepl"), "fixture-other");
+        assert_eq!(in_file("openai"), "");
+        for failing in [&store.fail_reads, &store.fail_writes, &store.fail_deletes] {
+            failing.store(false, SeqCst);
+        }
+        for _ in 0..2 {
+            // The first load writes the file again without the other key.
+            let loaded = AppConfig::load_with(&path, Some(&store)).unwrap();
+            assert!(loaded.providers["openai"].api_key.is_none());
+            assert_eq!(
+                loaded.providers["deepl"].api_key.as_deref(),
+                Some("fixture-other")
+            );
+            assert!(in_file("deepl").is_null());
+            assert_eq!(in_file("openai"), "");
+        }
     }
 
     #[test]
