@@ -187,7 +187,7 @@ fn moved_from(recordings: &[crate::database::InjectionRecording], path: &Path) -
     recordings
         .iter()
         .find(|recording| {
-            recording.root.is_absolute()
+            crate::database::is_absolute_anywhere(&recording.root)
                 && !recording.root.try_exists().unwrap_or(true)
                 && crate::injection_transaction::holds_recorded_injection(path, recording)
                     .unwrap_or(false)

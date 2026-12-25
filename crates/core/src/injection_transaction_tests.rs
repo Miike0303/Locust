@@ -2403,6 +2403,142 @@ fn a_moved_store_is_valid_until_one_record_names_another_path() {
     assert!(status(&moved).is_err(), "records must agree with the store");
 }
 
+/// A game that was injected on one system and copied to a computer with another.
+#[test]
+fn a_store_from_another_system_stays_usable() {
+    for foreign in [r"C:\Games\X", r"\\server\games\X", "/home/player/X"] {
+        let outer = fixture();
+        let root = outer.path().join("game");
+        run(&root, "fixture", Some("es"), || Ok(()), plugin, |_| Ok(())).unwrap();
+        for file in walkdir::WalkDir::new(root.join(STORE_DIR)) {
+            let file = file.unwrap();
+            if file.path().extension().is_none_or(|kind| kind != "json") {
+                continue;
+            }
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+            if let Some(recorded) = record.get_mut("game_root") {
+                *recorded = foreign.into();
+                fs::write(file.path(), serde_json::to_vec(&record).unwrap()).unwrap();
+            }
+        }
+        assert_eq!(store_root(&root).unwrap(), Some(PathBuf::from(foreign)));
+        assert_eq!(status(&root).unwrap().applied.len(), 1, "{foreign}");
+        let again = |work: &Path, _: &Path| {
+            fs::write(work.join("data/a.bin"), b"second translation")?;
+            Ok(InjectionReport {
+                skip_reasons: BTreeMap::new(),
+                files_modified: 1,
+                strings_written: 1,
+                strings_skipped: 0,
+                warnings: vec![],
+                files_written: vec![],
+            })
+        };
+        run(&root, "fixture", Some("es"), || Ok(()), again, |_| Ok(())).unwrap();
+        assert_eq!(status(&root).unwrap().applied.len(), 2, "{foreign}");
+    }
+}
+
+/// Windows writes undone files in lower case and without a Unix mode.
+#[test]
+fn undone_files_and_modes_from_another_system_are_understood() {
+    let known = |names: &[&str]| -> BTreeSet<PathBuf> {
+        names
+            .iter()
+            .map(|name| output_key(Path::new(name)))
+            .collect()
+    };
+    let one = known(&["www/data/Map001.json", "www/data/Map002.json"]);
+    for written in ["www/data/map001.json", "www/data/Map001.json"] {
+        assert_eq!(
+            this_system_key(Path::new(written), &one),
+            Some(output_key(Path::new("www/data/Map001.json")))
+        );
+    }
+    assert_eq!(
+        this_system_key(Path::new("www/data/map003.json"), &one),
+        None
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        this_system_key(Path::new("A.JSON"), &known(&["a.json", "A.json"])),
+        None
+    );
+
+    let file = |unix_mode| Fingerprint {
+        sha256: "a".into(),
+        size: 1,
+        readonly: unix_mode == Some(0o444),
+        unix_mode,
+    };
+    assert_eq!(file(None), file(Some(0o444)));
+    assert_ne!(file(Some(0o444)), file(Some(0o644)));
+    assert_eq!(file(None), file(Some(0o644)));
+    assert_eq!(file(Some(0o644)), file(Some(0o644)));
+    assert_ne!(file(Some(0o755)), file(Some(0o644)));
+}
+
+#[test]
+fn a_store_that_another_system_undid_stays_usable() {
+    let outer = fixture();
+    let root = outer.path().join("game");
+    fs::write(root.join("data/Map001.json"), b"[]").unwrap();
+    let translate = |work: &Path, _: &Path| {
+        fs::write(work.join("data/Map001.json"), b"[1]")?;
+        Ok(InjectionReport {
+            skip_reasons: BTreeMap::new(),
+            files_modified: 1,
+            strings_written: 1,
+            strings_skipped: 0,
+            warnings: vec![],
+            files_written: vec![],
+        })
+    };
+    run(
+        &root,
+        "fixture",
+        Some("es"),
+        || Ok(()),
+        translate,
+        |_| Ok(()),
+    )
+    .unwrap();
+    let id = status(&root).unwrap().applied[0].transaction_id.clone();
+    let operation = root.join(STORE_DIR).join("operations").join(id);
+    for written in ["data/map001.json", "data/Map001.json"] {
+        let paths = serde_json::to_vec(&[written]).unwrap();
+        fs::write(operation.join("restored.json"), paths).unwrap();
+        let lock = GameLock::acquire(&root).unwrap();
+        let generations = committed_generations(lock.root()).unwrap();
+        let key = output_key(Path::new("data/Map001.json"));
+        assert_eq!(generations[0].restored, BTreeSet::from([key]));
+    }
+}
+
+#[test]
+fn rows_of_a_project_from_another_system_follow_the_game() {
+    let here = tempfile::tempdir().unwrap();
+    for (old, file) in [
+        (r"C:\Games\X", r"C:\Games\X\www\Map001.json"),
+        (r"\\?\C:\Games\X", r"c:\games\x\www\Map001.json"),
+        ("/home/player/X", "/home/player/X/www/Map001.json"),
+    ] {
+        let db = crate::database::Database::open_in_memory().unwrap();
+        let outside = PathBuf::from(format!("{old}2/Map001.json"));
+        db.save_entries(&[
+            crate::models::StringEntry::new("in", "Hi", PathBuf::from(file)),
+            crate::models::StringEntry::new("out", "Hi", outside.clone()),
+        ])
+        .unwrap();
+        assert!(crate::database::is_absolute_anywhere(Path::new(old)));
+        db.relocate_game(Path::new(old), here.path()).unwrap();
+        let path = |id: &str| db.get_entry(id).unwrap().unwrap().file_path;
+        assert_eq!(path("in"), here.path().join("www").join("Map001.json"));
+        assert_eq!(path("out"), outside);
+    }
+}
+
 /// Nothing is installed yet when the plan is checked, so a refused plan does not
 /// need a recovery.
 #[test]

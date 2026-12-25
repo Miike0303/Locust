@@ -37,9 +37,9 @@ pub use types::{
     TRANSLATION_CONFLICT_MESSAGE,
 };
 
-pub(crate) use files::path_identity_key;
 #[cfg(test)]
 pub(crate) use files::SHA256_PATH_CALLS;
+pub(crate) use files::{is_absolute_anywhere, path_identity_key, rel_under_recorded_root};
 pub(crate) use types::TranslationSaveGuard;
 
 pub struct Database {
