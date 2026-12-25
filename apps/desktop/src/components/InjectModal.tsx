@@ -50,6 +50,7 @@ import {
 	MODAL_FOOTER_CLASS,
 	modalPanelClass,
 } from "../lib/modalA11y";
+import { localizeApiError } from "../lib/apiError";
 import { operationalShortcutTarget } from "../lib/settingsNav";
 import { readLastUsedTranslationPrefs } from "../lib/translationDefaults";
 import { useT, type TranslateFn, type TranslateKey } from "../lib/i18n";
@@ -372,7 +373,9 @@ export default function InjectModal({
 				outcome === "unchanged"
 					? t("inject.toast.unchanged")
 					: outcome === "empty"
-					? t("inject.toast.nothingWritten")
+					? report.languages_failed?.length
+						? t("inject.toast.failed", { error: localizeApiError(report.languages_failed[0][1]) })
+						: t("inject.toast.nothingWritten")
 					: outcome === "partial"
 						? t("inject.toast.partial", {
 								written,
@@ -825,7 +828,7 @@ export default function InjectModal({
 								<p className="font-medium text-danger">{t("inject.failedLanguages")}</p>
 								{result.languages_failed.map(([lang, err]) => (
 									<p key={lang} className="text-danger text-caption mt-1">
-										{lang}: {err}
+										{lang}: {localizeApiError(err)}
 									</p>
 								))}
 							</div>
