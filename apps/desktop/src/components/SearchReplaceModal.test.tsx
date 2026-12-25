@@ -154,6 +154,47 @@ for (const locale of ["en", "es"] as const) {
   });
 }
 
+for (const locale of ["en", "es"] as const) {
+  test(`${locale}: tags and variables are not replaced, and lost reviews are announced`, async () => {
+    reset(locale);
+    const inputs = nodes(render()).filter(n => n.type === "input" && n.props.type !== "checkbox");
+    inputs[0].props.onChange({ target: { value: "name" } });
+    inputs[1].props.onChange({ target: { value: "nombre" } });
+    const entry = (id: string, source: string, translation: string, status: StringEntry["status"] = "translated") => ({ ...row, id, source, translation, status });
+    h.entries = [
+      entry("plain", "Your name", "Tu name", "approved"),
+      entry("both", "[name], your name", "[name], tu name", "reviewed"),
+      entry("tag", "Hello [name]", "Hola [name]", "approved"),
+    ];
+    h.total = 3; h.report = { requested: 2, applied: 2, skipped: 0, conflicts: [] };
+    await click("replace.previewBtn");
+    const shown = nodes(render()).filter(n => n.type === "p").map(n => n.props.children);
+    assert.ok(shown.includes(t("replace.preview", { entries: 2, occurrences: 2 })));
+    assert.ok(shown.includes(t("replace.tagsKept", { count: 2 })));
+    assert.ok(shown.includes(t("replace.reviewsLost", { count: 2 })));
+    await click("replace.replaceAll");
+    assert.deepEqual(h.writes[0].updates.map((u: any) => [u.id, u.translation]), [["plain", "Tu nombre"], ["both", "[name], tu nombre"]]);
+    assert.deepEqual(h.toasts.map(([, text]) => text), [t("replace.toast.replaced", { applied: 2, occurrences: 2 }), t("replace.tagsKept", { count: 2 })]);
+
+    // Only tags have it: nothing is written, and the reason is shown.
+    h.entries = [entry("tag", "Hello [name]", "Hola [name]")]; h.total = 1; h.writes = []; h.toasts = [];
+    await click("replace.replaceAll");
+    assert.equal(h.writes.length, 0);
+    assert.deepEqual(h.toasts, [["info", t("replace.tagsKept", { count: 1 })]]);
+  });
+}
+
+test("a broken tag can be repaired", async () => {
+  reset();
+  const inputs = nodes(render()).filter(n => n.type === "input" && n.props.type !== "checkbox");
+  inputs[0].props.onChange({ target: { value: "[nombre]" } });
+  inputs[1].props.onChange({ target: { value: "[name]" } });
+  h.entries = [{ ...row, source: "Hello [name]", translation: "Hola [nombre]" }];
+  await click("replace.replaceAll");
+  assert.equal(h.writes[0].updates[0].translation, "Hola [name]");
+  assert.equal(h.toasts.length, 1);
+});
+
 const conflictMessages = {
   en: "Applied 1 of 2 translation(s). 1 row(s) changed meanwhile and were left untouched. Run the preview again before retrying.",
   es: "Se aplicaron 1 de 2 traducción(es). 1 fila(s) cambiaron mientras tanto y se dejaron intactas. Ejecute de nuevo la vista previa antes de reintentar.",

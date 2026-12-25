@@ -1,5 +1,5 @@
 use locust_core::database::Database;
-use locust_core::models::StringEntry;
+use locust_core::models::{StringEntry, StringStatus};
 use rusqlite::Connection;
 
 mod common;
@@ -58,6 +58,71 @@ fn replace_leaves_outdated_translations_for_review() {
         serde_json::to_value(db.get_entry("b").unwrap()).unwrap(),
         before
     );
+}
+
+#[test]
+fn replace_leaves_tags_and_variables_as_they_are() {
+    let (_dir, path, db, _conn) = fixture();
+    let row = |id: &str, source: &str, translation: &str, status| {
+        let mut row = StringEntry::new(id, source, "script.rpy".into());
+        row.translation = Some(translation.into());
+        row.status = status;
+        row
+    };
+    db.save_entries(&[
+        row("a", "Your name", "Tu name", StringStatus::Approved),
+        row(
+            "b",
+            "[name], your name",
+            "[name], tu name",
+            StringStatus::Reviewed,
+        ),
+        row("c", "Hello [name]", "Hola [name]", StringStatus::Approved),
+    ])
+    .unwrap();
+    let replace = |find: &str, with: &str, args: &[&str]| {
+        let assertion = locust()
+            .arg("replace")
+            .arg(&path)
+            .args(["--find", find, "--replace", with])
+            .args(args)
+            .assert()
+            .success();
+        String::from_utf8_lossy(&assertion.get_output().stdout).into_owned()
+    };
+    let output = replace("name", "nombre", &["--dry-run"]);
+    assert!(
+        output.contains("would update 2 string(s), 2 occurrence(s)"),
+        "{output}"
+    );
+    assert!(output.contains("2 reviewed or approved"), "{output}");
+    let output = replace("name", "nombre", &[]);
+    assert!(output.contains("tags or variables of 2"), "{output}");
+    let text = |id: &str| db.get_entry(id).unwrap().unwrap().translation.unwrap();
+    assert_eq!(text("a"), "Tu nombre");
+    assert_eq!(text("b"), "[name], tu nombre");
+    assert_eq!(text("c"), "Hola [name]");
+    assert_eq!(
+        db.get_entry("c").unwrap().unwrap().status,
+        StringStatus::Approved
+    );
+
+    // Neither does a replacement add a tag that the source lacks.
+    let output = replace("Hola", "{b}Hola{/b}", &[]);
+    assert!(output.contains("tags or variables of 1"), "{output}");
+    assert!(!output.contains("No matching"), "{output}");
+    assert_eq!(text("c"), "Hola [name]");
+
+    // A tag that is already broken can be repaired.
+    db.save_entries(&[row(
+        "c",
+        "Hello [name]",
+        "Hola [nombre]",
+        StringStatus::Translated,
+    )])
+    .unwrap();
+    replace("[nombre]", "[name]", &[]);
+    assert_eq!(text("c"), "Hola [name]");
 }
 
 #[test]

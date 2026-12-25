@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use comfy_table::{Cell, Table};
 use locust_core::database::{EntryFilter, TranslationBatchItem, TRANSLATION_CONFLICT_MESSAGE};
+use locust_core::models::{StringEntry, StringStatus};
+use locust_core::placeholder::PlaceholderProcessor;
 use locust_core::validation::Validator;
 
 use crate::util::{format_duration, format_observed_cost, open_existing_project};
@@ -105,6 +107,54 @@ fn replace_in_translation(
     (out, n)
 }
 
+/// Like [`replace_in_translation`], but a tag or a variable that would no longer be
+/// the one of the source stays as it is: it would stop the injection. The last value
+/// tells whether there was one.
+fn replace_keeping_tags(
+    entry: &StringEntry,
+    text: &str,
+    find: &str,
+    replace: &str,
+    case_sensitive: bool,
+) -> (String, usize, bool) {
+    let (all, count) = replace_in_translation(text, find, replace, case_sensitive);
+    if count == 0 {
+        return (all, count, false);
+    }
+    let mut changed = entry.clone();
+    // The same check as in the injection.
+    let mut broken = |text: &str| {
+        changed.translation = Some(text.to_string());
+        changed
+            .translation_control_mismatches()
+            .map_or(0, |m| m.len())
+    };
+    let already = broken(text);
+    if broken(&all) <= already {
+        return (all, count, false);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0;
+    let mut rest = text;
+    let mut replace_part = |part: &str, out: &mut String| {
+        let (part, hits) = replace_in_translation(part, find, replace, case_sensitive);
+        out.push_str(&part);
+        count += hits;
+    };
+    for tag in PlaceholderProcessor::extract_with_profile(text, entry.placeholder_profile()).1 {
+        if let Some((part, after)) = rest.split_once(tag.original.as_str()) {
+            replace_part(part, &mut out);
+            out.push_str(&tag.original);
+            rest = after;
+        }
+    }
+    replace_part(rest, &mut out);
+    if broken(&out) > already {
+        return (text.to_string(), 0, true);
+    }
+    (out, count, true)
+}
+
 pub(crate) async fn cmd_replace(
     project: PathBuf,
     find: String,
@@ -131,6 +181,8 @@ pub(crate) async fn cmd_replace(
     let mut updates = Vec::new();
     let mut occurrences = 0usize;
     let mut outdated = 0usize;
+    let mut tags_kept = 0usize;
+    let mut reviews_lost = 0usize;
     for e in &entries {
         let Some(ref t) = e.translation else {
             continue;
@@ -144,6 +196,13 @@ pub(crate) async fn cmd_replace(
             outdated += 1;
             continue;
         }
+        let (next, n, kept) = replace_keeping_tags(e, t, &find, &replace, case_sensitive);
+        tags_kept += usize::from(kept);
+        if next == *t {
+            continue;
+        }
+        let reviewed = matches!(e.status, StringStatus::Reviewed | StringStatus::Approved);
+        reviews_lost += usize::from(reviewed);
         occurrences += n;
         updates.push(TranslationBatchItem {
             id: e.id.clone(),
@@ -158,8 +217,16 @@ pub(crate) async fn cmd_replace(
              Translate or review them first (`locust validate` lists them)."
         );
     }
+    if tags_kept > 0 {
+        println!(
+            "Left the tags or variables of {tags_kept} translation(s) as they are, because the \
+             game needs them and the replacement would change them."
+        );
+    }
     if updates.is_empty() {
-        println!("No matching translations for {find:?}.");
+        if tags_kept == 0 {
+            println!("No matching translations for {find:?}.");
+        }
         return Ok(());
     }
 
@@ -169,6 +236,9 @@ pub(crate) async fn cmd_replace(
             updates.len(),
             occurrences
         );
+        if reviews_lost > 0 {
+            println!("{reviews_lost} reviewed or approved translation(s) would need review again.");
+        }
         for update in updates.iter().take(10) {
             println!(
                 "  {} → {}",
