@@ -721,7 +721,8 @@ impl FormatPlugin for NScripterPlugin {
                     for field in display_fields(line.as_bytes()) {
                         let id = format!("{}#{}:{}", selected.name, line_no, field_locator(&field));
                         let mut entry =
-                            StringEntry::new(id, &line[field.range.clone()], selected.path.clone());
+                            StringEntry::new(id, &line[field.range.clone()], selected.path.clone())
+                                .with_format_id("nscripter");
                         entry.tags = vec![field.command.into()];
                         entry
                             .metadata
@@ -731,7 +732,8 @@ impl FormatPlugin for NScripterPlugin {
                     continue;
                 }
                 let id = format!("{}#{}", selected.name, line_no);
-                let mut entry = StringEntry::new(id, line, selected.path.clone());
+                let mut entry =
+                    StringEntry::new(id, line, selected.path.clone()).with_format_id("nscripter");
                 entry.tags = vec!["dialogue".into()];
                 all.push(entry);
             }
@@ -1015,6 +1017,7 @@ impl FormatPlugin for NScripterPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use locust_core::{models::ValidationKind, validation::Validator};
     use std::fs;
 
     fn tempdir() -> tempfile::TempDir {
@@ -1607,6 +1610,15 @@ click"
         );
         for e in &entries {
             assert!(!e.metadata.contains_key("binary_slot"));
+            // Injection leaves out what Shift-JIS lacks, so validation says it before.
+            let refused = |translation: &str| {
+                let mut row = e.clone();
+                row.translation = Some(translation.into());
+                Validator::validate_entry(&row).iter().any(|issue| {
+                    matches!(issue.kind, ValidationKind::UnencodableTranslation { .. })
+                })
+            };
+            assert!(refused("¿Vamos?") && !refused("Vamos"), "{}", e.id);
         }
     }
 
