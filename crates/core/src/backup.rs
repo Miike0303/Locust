@@ -648,6 +648,15 @@ fn checked_absolute(path: &Path) -> Result<PathBuf> {
     Ok(absolute)
 }
 
+/// For names that are not UTF-8, as `unzip` leaves them when an archive has
+/// Japanese names in an old encoding.
+pub(crate) fn unreadable_name(path: &Path) -> String {
+    format!(
+        "the name of this file or folder is not valid text: {}. If the game came in an archive, unpack it again with the encoding of its file names",
+        path.display()
+    )
+}
+
 fn plain_relative(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() || !path.components().all(|c| matches!(c, Component::Normal(_)))
     {
@@ -658,7 +667,7 @@ fn plain_relative(path: &Path) -> Result<()> {
         let name = component
             .as_os_str()
             .to_str()
-            .ok_or_else(|| failure("non-UTF8 backup path"))?;
+            .ok_or_else(|| failure(unreadable_name(path)))?;
         if name.contains([':', '\\']) || name.ends_with(['.', ' ']) {
             return Err(failure(format!(
                 "Windows does not accept the name of this file or folder, so it cannot be in a backup: {}",
@@ -4714,6 +4723,23 @@ mod tests {
         let created = foreign.exists();
         let _ = fs::remove_dir_all(foreign);
         assert!(!created);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_text_is_shown() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"save\x83\x41.txt");
+        fs::write(game.join(name), b"text").unwrap();
+        let manager = BackupManager::new(temp.path().join("backups"));
+        let error = manager.create_backup(&game).unwrap_err().to_string();
+        assert!(
+            error.contains("save") && error.contains("unpack it again"),
+            "{error}"
+        );
     }
 
     /// A backup must be readable on every system, but the folder of the game is
