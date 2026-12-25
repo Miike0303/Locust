@@ -299,19 +299,15 @@ impl RenPyPlugin {
         };
 
         let mut strings_written = 0usize;
-        let mut strings_skipped = 0usize;
+        let mut skip_reasons = std::collections::BTreeMap::new();
         let mut body = String::new();
         for e in entries {
-            let Some(t) = e.translation.as_deref().filter(|t| !t.trim().is_empty()) else {
-                strings_skipped += 1;
-                continue;
-            };
-            if t == e.source {
-                // Intentionally not written (nothing would change at runtime), but
-                // still counted so written + skipped reconciles with total entries.
-                strings_skipped += 1;
+            // Not written, but counted: written + skipped is every row.
+            if let Some(reason) = nothing_to_write(e) {
+                *skip_reasons.entry(reason.to_string()).or_default() += 1;
                 continue;
             }
+            let t = e.translation.as_deref().unwrap_or_default();
             body.push_str(&format!(
                 "        \"{}\": \"{}\",\n",
                 python_escape(&e.source),
@@ -319,6 +315,7 @@ impl RenPyPlugin {
             ));
             strings_written += 1;
         }
+        let strings_skipped = skip_reasons.values().sum();
 
         // Nothing to translate: don't write a no-op filter file, since it would
         // still overwrite the game's own say_menu_text_filter hook for no gain.
@@ -354,7 +351,7 @@ impl RenPyPlugin {
                 }
             }
             return Ok(InjectionReport {
-                skip_reasons: Default::default(),
+                skip_reasons,
                 files_modified: if removed_stale { 1 } else { 0 },
                 strings_written,
                 strings_skipped,
@@ -408,7 +405,7 @@ impl RenPyPlugin {
         std::fs::write(&filter_path, file)?;
 
         Ok(InjectionReport {
-            skip_reasons: Default::default(),
+            skip_reasons,
             files_modified: 1,
             strings_written,
             strings_skipped,
@@ -5298,7 +5295,8 @@ impl FormatPlugin for RenPyPlugin {
         let mut tl_names: HashMap<String, String> = HashMap::new();
         let mut string_entries: Vec<&StringEntry> = Vec::new();
         let mut strings_written = 0;
-        let mut strings_skipped = 0;
+        let mut skip_reasons = std::collections::BTreeMap::new();
+        let mut skip = |reason: &str| *skip_reasons.entry(reason.to_string()).or_default() += 1;
         let mut files_written: Vec<PathBuf> = Vec::new();
 
         // Reserve IDs in script order before filtering translations. Otherwise
@@ -5371,15 +5369,18 @@ impl FormatPlugin for RenPyPlugin {
             dialogue_ids.insert(index, ids);
         }
 
+        // Files that can hold translations that are not here any more.
+        let mut without_text = std::collections::BTreeSet::<String>::new();
         for (index, entry) in entries.iter().enumerate() {
-            let translation = match &entry.translation {
-                Some(t) if t != &entry.source && !t.trim().is_empty() => t,
-                _ => {
-                    strings_skipped += 1;
-                    continue;
+            if let Some(reason) = nothing_to_write(entry) {
+                skip(reason);
+                if dialogue_ids.contains_key(&index) {
+                    without_text.extend(renpy_add_tl_file_name(entry));
+                } else {
+                    without_text.insert("locust_strings.rpy".into());
                 }
-            };
-            let _ = translation;
+                continue;
+            }
 
             // Dialogue entries (with known label) go into per-file translate blocks.
             if let Some(translation_ids) = dialogue_ids.remove(&index) {
@@ -5498,8 +5499,7 @@ impl FormatPlugin for RenPyPlugin {
             lines.push(format!("translate {} strings:", lang));
             lines.push(String::new());
 
-            let mut seen_sources: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
+            let mut seen_sources: HashMap<String, &str> = HashMap::new();
             for entry in &string_entries {
                 let translation = entry.translation.as_ref().unwrap();
                 // Rows from .rpy files keep their script escapes; compiled
@@ -5523,7 +5523,7 @@ impl FormatPlugin for RenPyPlugin {
                 if trailing_slashes % 2 == 1
                     || (!compiled && entry.source.contains(|c: char| c.is_control() && c != '\t'))
                 {
-                    strings_skipped += 1;
+                    skip("unsupported");
                     continue;
                 }
                 // Ren'Py keys the table on the string it reads back from this
@@ -5536,10 +5536,16 @@ impl FormatPlugin for RenPyPlugin {
                 } else {
                     decode_say_literal(&entry.source)
                 };
-                if !seen_sources.insert(key) {
-                    strings_skipped += 1;
+                if let Some(written) = seen_sources.get(&key) {
+                    // The first row translates this one too.
+                    if written == translation {
+                        strings_written += 1;
+                    } else {
+                        skip("duplicate");
+                    }
                     continue;
                 }
+                seen_sources.insert(key, translation);
                 let escaped_translation = if compiled {
                     renpy_quote_unicode(translation)
                 } else {
@@ -5555,6 +5561,15 @@ impl FormatPlugin for RenPyPlugin {
             std::fs::write(&tl_file, lines.join("\n"))?;
             files_written.push(tl_file);
         }
+
+        // `Story.rpy` and `story.rpy` can be one file.
+        let lower_name = |file: &PathBuf| {
+            let name = file.file_name().unwrap_or_default();
+            name.to_string_lossy().to_lowercase()
+        };
+        let written: Vec<String> = files_written.iter().map(lower_name).collect();
+        without_text
+            .retain(|name| !written.contains(&name.to_lowercase()) && tl_dir.join(name).exists());
 
         // Create locust_languages.rpy with an in-game language picker.
         let langs_file_content = build_language_picker_script(&game_dir, lang);
@@ -5578,6 +5593,20 @@ impl FormatPlugin for RenPyPlugin {
         if code != lang {
             retire_language_folder(&game_dir.join("tl").join(code), lang, &mut files_written)?;
         }
+        let old_files = (!without_text.is_empty()).then(|| {
+            let names: Vec<_> = without_text.iter().take(5).map(String::as_str).collect();
+            let more = if without_text.len() > names.len() {
+                ", …"
+            } else {
+                ""
+            };
+            format!(
+                "game/tl/{lang} has files of an earlier injection with lines that have no \
+                 translation in this project: {}{more}. The game still shows the old \
+                 translations. Restore the backup of that injection if you do not want them.",
+                names.join(", "),
+            )
+        });
         let warnings = unreadable_language_folders(&game_dir)
             .into_iter()
             .map(|name| {
@@ -5586,16 +5615,27 @@ impl FormatPlugin for RenPyPlugin {
                      If Locust added that language, inject it again with this version."
                 )
             })
+            .chain(old_files)
             .collect();
 
         Ok(InjectionReport {
-            skip_reasons: Default::default(),
             files_modified: by_file.len() + 1,
             strings_written,
-            strings_skipped,
+            strings_skipped: skip_reasons.values().sum(),
+            skip_reasons,
             warnings,
             files_written,
         })
+    }
+}
+
+/// Why a row has nothing to write.
+fn nothing_to_write(entry: &StringEntry) -> Option<&'static str> {
+    match entry.translation.as_deref() {
+        None => Some("untranslated"),
+        Some(text) if text.trim().is_empty() => Some("untranslated"),
+        Some(text) if text == entry.source => Some("unchanged"),
+        Some(_) => None,
     }
 }
 
@@ -11914,6 +11954,81 @@ label start:
                 second
             );
         }
+    }
+
+    #[test]
+    fn add_tells_why_rows_were_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let script = "label start:\n    \"One.\"\n    \"Two.\"\n    \"Three.\"\n";
+        fs::write(game.join("script.rpy"), script).unwrap();
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(dir.path()).unwrap();
+        entries[0].translation = Some("Uno.".into());
+        entries[1].translation = Some("Two.".into());
+        // The game has one translation for all the buttons with the same text.
+        for (id, translation) in [
+            ("a#1", Some("Empezar")),
+            ("b#1", Some("Empezar")),
+            ("c#1", Some("Comenzar")),
+            ("d#1", None),
+        ] {
+            let mut row = StringEntry::new(id, "Start", game.join("screens.rpy"));
+            row.tags = vec!["ui_label".into()];
+            row.translation = translation.map(str::to_string);
+            entries.push(row);
+        }
+        let report = plugin.inject_add(dir.path(), "es", &entries).unwrap();
+        assert_eq!((report.strings_written, report.strings_skipped), (3, 4));
+        let reasons = [("duplicate", 1), ("unchanged", 1), ("untranslated", 2)];
+        let reasons = reasons.map(|(reason, count)| (reason.to_string(), count));
+        assert_eq!(report.skip_reasons, reasons.into());
+
+        // The same words in a compiled script.
+        for row in &mut entries {
+            row.tags.push("rpyc".into());
+        }
+        let report = plugin.inject(dir.path(), &entries).unwrap();
+        assert_eq!(report.skip_reasons["unchanged"], 1);
+        assert_eq!(report.skip_reasons["untranslated"], 2);
+        assert_eq!(report.strings_skipped, 3);
+    }
+
+    #[test]
+    fn a_file_with_translations_that_are_not_here_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        for name in ["a", "b"] {
+            let script = format!("label {name}:\n    \"Hi.\"\n");
+            fs::write(game.join(name).with_extension("rpy"), script).unwrap();
+        }
+        let plugin = RenPyPlugin::new();
+        let mut entries = plugin.extract(dir.path()).unwrap();
+        let mut button = StringEntry::new("c#1", "Start", game.join("screens.rpy"));
+        button.tags = vec!["ui_label".into()];
+        entries.push(button);
+        let none = plugin.inject_add(dir.path(), "es", &entries).unwrap();
+        assert_eq!(none.warnings, [""; 0]);
+        for row in &mut entries {
+            row.translation = Some("Hola.".into());
+        }
+        plugin.inject_add(dir.path(), "es", &entries).unwrap();
+        let read = |name: &str| fs::read_to_string(game.join("tl/es").join(name)).unwrap();
+        let files = ["b.rpy", "locust_strings.rpy"];
+        let before = files.map(read);
+
+        // Cleared here, or translated in another project of the same game.
+        for row in &mut entries {
+            if !row.file_path.ends_with("a.rpy") {
+                row.translation = None;
+            }
+        }
+        let report = plugin.inject_add(dir.path(), "es", &entries).unwrap();
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains(": b.rpy, locust_strings.rpy. "));
+        assert_eq!(files.map(read), before);
     }
 
     #[test]
