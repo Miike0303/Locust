@@ -118,7 +118,8 @@ The Tauri app talks to the same core/server as the CLI. For a full in-app loop:
 
 ### RPG Maker MV / MZ — EASY
 - Text lives in plaintext `data/*.json` (`Map*.json`, `CommonEvents.json`, etc.).
-- Locust `crates/formats/rpgmaker_mv.rs` handles extract + inject directly.
+- Locust `crates/formats/src/rpgmaker_mv.rs` handles extract + inject directly.
+- An encrypted data file is wrapped as `{uid,bid,data}`; the plugin detects it (`is_encrypted()`).
 - Message-block extraction merges consecutive 401/405 command runs, pulls the speaker
   from the 101 command, and re-wraps by visible width to avoid dialogue-box overflow.
 - `locust extract <game>` → `locust translate` → `locust inject <game> -P <db> -l es
@@ -126,7 +127,7 @@ The Tauri app talks to the same core/server as the CLI. For a full in-app loop:
 
 ### RPG Maker VX Ace — MEDIUM
 - Scripts/data in `.rvdata2` (Ruby Marshal). Locust reads/writes Marshal.
-- Detect encryption wrapper `{uid,bid,data}`; `is_encrypted()` in the plugin.
+- An encrypted `Game.rgss3a` must be unpacked first; the plugin says so.
 
 ### KiriKiri (KAG, `.ks` text scripts) — MEDIUM  ✅ Locust Experimental + Ochiru external
 - Scripts are `.ks` text (UTF-16LE / UTF-8 / Shift-JIS; **FE FE** cipher header modes
@@ -159,7 +160,9 @@ The Tauri app talks to the same core/server as the CLI. For a full in-app loop:
 - **DO NOT translate `*labels` (jump targets — breaks the game) or `;comments` (not shown).**
   The extractor correctly skips them; residual Japanese in those lines is expected/harmless.
 
-### KiriKiriZ (compiled `.scn`) — HARD  ⛔ Motto (pending)
+### KiriKiriZ (compiled `.scn`) — HARD  ✅ loose files · ⛔ protected archives (Motto, pending)
+- **Locust reads and rewrites loose PSB `.scn` files** (plugin `kirikiri-scn`), also in `unencrypted/`:
+  messages and choices, not names. What follows is about archives that are still protected.
 - Modern KiriKiriZ compiles scenarios to `.scn` = **PSB** (M2 Packaged Struct Binary).
   Also `.psb`, `.psz`, `.mdf` (compressed PSB), `.pimg`.
 - Even after XP3 decryption the `.scn` are BINARY → a text-coherence check sees garbage.
@@ -221,7 +224,8 @@ The Tauri app talks to the same core/server as the CLI. For a full in-app loop:
 
 ### NScripter / ONScripter — MEDIUM  ✅ Locust Experimental
 - Engine read priority (ONScripter-compatible): **`0.txt` > `00.txt` > `nscr_sec.dat` >
-  `nscript.dat`**. Do **not** prefer a leftover `nscript.___` over real scripts.
+  `nscript.___` > `nscript.dat`**. Locust cannot read `nscript.___`: without one of the first
+  three it stops with an error, because the engine would ignore a changed `nscript.dat`.
 - Encodings: Shift-JIS dialogue lines (heuristic: lead byte ≥ 0x80 or backtick).
 - Containers:
   - Plaintext `0.txt` / `00.txt`
@@ -248,10 +252,11 @@ The Tauri app talks to the same core/server as the CLI. For a full in-app loop:
     `textmesh/<path_id>`.
   - Structural **GUIText** (class **132**): `m_Text` after the Behaviour base;
     ids `guitext/<path_id>`.
-  - Type-tree **blobs skipped** (object table still reachable); full type-tree field walk /
-    object-table rewrite: **not** yet.
-  - Inject structural: **same-or-shorter** in place (pad `0x20`); length-prefix u32 left
-    **byte-identical** (endian-safe). Longer → skip + length-aware retry / `ExceedsBinarySlot`.
+  - Type trees give **bounded field layouts** for the types above; any other schema stays opaque,
+    and the object table is not rewritten in general.
+  - Inject: a validated **TextAsset can grow** (up to 1 MiB). Other fields are **same-or-shorter** in
+    place (pad `0x20`), with the length prefix **byte-identical**. Longer → skip + length-aware
+    retry / `ExceedsBinarySlot`.
   - Parse fail falls back to pure heuristic scan.
 - **Heuristic** length-prefixed UTF-8 on the same files (skips structural object ranges).
   Supports LE/BE length prefixes (`metadata.length_endian`); inject ≤ source UTF-8 bytes.
