@@ -1291,6 +1291,45 @@ fn a_failed_injection_leaves_no_copies_of_the_game() {
     assert!(private_copies(&newest_operation(&root)).is_empty());
 }
 
+/// As on a disk that is full of the copy: no new phase can be written beside it.
+#[test]
+fn an_injection_that_fails_on_a_full_disk_does_not_stay_unfinished() {
+    let no_room = |root: &Path| {
+        let root = root.to_path_buf();
+        move |step| match step {
+            Step::Aborting if newest_operation(&root).join("work").exists() => {
+                Err(error("no space left"))
+            }
+            _ => Ok(()),
+        }
+    };
+    let outer = fixture();
+    let root = outer.path().join("game");
+    let before = snapshot(&root);
+    let result = run_with_hook(
+        &root,
+        "fixture",
+        None,
+        || Ok(()),
+        |_, _| Err(error("cannot write the archive")),
+        |_| Ok(()),
+        &mut no_room(&root),
+    );
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("cannot write the archive"), "{message}");
+    assert_eq!(snapshot(&root), before);
+    assert!(status(&root).unwrap().pending.is_none());
+    assert!(private_copies(&newest_operation(&root)).is_empty());
+
+    // The same when the program was closed and the copy stayed.
+    interrupted(&root, Step::Preparing);
+    fs::create_dir_all(newest_operation(&root).join("work/data")).unwrap();
+    let options = InjectionRecoveryOptions::default();
+    recover_with_hook(&root, options, &mut no_room(&root)).unwrap();
+    assert!(status(&root).unwrap().pending.is_none());
+    assert!(private_copies(&newest_operation(&root)).is_empty());
+}
+
 #[test]
 fn an_interrupted_copy_of_the_game_is_removed_without_following_links() {
     let outer = fixture();
