@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight, ShieldCheck, ShieldQuestion } from "lucide-react";
-import { getValidationIssues, getValidationSummary, setValidationIssueIgnored, validate, type ProjectInfo } from "../lib/api";
+import { getValidationIssues, getValidationSummary, setValidationIssueIgnored, setValidationKindIgnored, validate, type ProjectInfo } from "../lib/api";
 import { ApiError } from "../lib/apiError";
 import { useLocale, useT } from "../lib/i18n";
 import { buildQaSummary, qaHasBeenChecked, qaIsAdvisoryKind, qaKindBadgeClass, qaLastRunKey, qaPagination, qaRelativePath, QA_PAGE_SIZE } from "../lib/qaDashboard";
@@ -90,7 +90,8 @@ function ProjectQa({ project, projectKey }: { project: ProjectInfo | null; proje
     },
   });
   const ignore = useMutation({
-    mutationFn: ({ id, ignored }: { id: number; ignored: boolean }) => setValidationIssueIgnored(id, ignored),
+    mutationFn: ({ issue, ignored }: { issue: number | string; ignored: boolean }) =>
+      typeof issue === "number" ? setValidationIssueIgnored(issue, ignored) : setValidationKindIgnored(issue, ignored),
     onSuccess: refresh,
   });
   const data = issuesQuery.data;
@@ -105,6 +106,8 @@ function ProjectQa({ project, projectKey }: { project: ProjectInfo | null; proje
   const actionError = run.error ?? ignore.error;
   const busy = run.isPending || ignore.isPending;
   const summary = buildQaSummary(summaryQuery.data ?? {}, kind);
+  const chosen = summary.kinds.find(counts => counts.kind === kind);
+  const ignoreKind = (ignored: boolean) => { run.reset(); ignore.mutate({ issue: kind!, ignored }); };
   const neverChecked = !qaHasBeenChecked(summaryQuery.data ?? {}, lastCheckedAt) && !data?.total;
   const checkedEmpty = lastCheckedAt !== null && summary.open === 0 && (!includeIgnored || summary.kinds.every(counts => counts.ignored === 0));
   const runValidation = () => { ignore.reset(); run.mutate(); };
@@ -121,6 +124,8 @@ function ProjectQa({ project, projectKey }: { project: ProjectInfo | null; proje
           <button type="button" className={chipClass(kind === undefined)} aria-pressed={kind === undefined} onClick={() => { setKind(undefined); setOffset(0); }}>{t("qa.all")} ({summary.open})</button>
           {summary.kinds.map(counts => <button key={counts.kind} type="button" className={chipClass(kind === counts.kind, counts.kind)} title={validationKindHint(counts.kind, t)} aria-pressed={kind === counts.kind} onClick={() => { setKind(counts.kind); setOffset(0); }}>{validationBadgeLabel(counts.kind, t)} ({counts.open})</button>)}
           <label className="ml-2 inline-flex items-center gap-2 text-body"><input type="checkbox" className="focus:outline-none focus:ring-2 focus:ring-accent-fg" checked={includeIgnored} onChange={e => { setIncludeIgnored(e.target.checked); setOffset(0); }} />{t("qa.showIgnored")}</label>
+          {chosen && chosen.open > 0 ? <button type="button" className={ACTION} disabled={busy} onClick={() => ignoreKind(true)}>{t("qa.ignoreKind", { count: chosen.open })}</button>
+            : chosen && chosen.ignored > 0 && <button type="button" className={ACTION} disabled={busy} onClick={() => ignoreKind(false)}>{t("qa.restoreKind", { count: chosen.ignored })}</button>}
         </div>}
       </header>
       {actionError && <div role="alert" className="px-6 py-3 text-body text-danger">{t("qa.actionError")} {actionError.message}</div>}
@@ -149,7 +154,7 @@ function ProjectQa({ project, projectKey }: { project: ProjectInfo | null; proje
               <td className="px-4 py-2">{validationMessage(issue, t)}</td>
               <td className="px-4 py-2"><div className="flex flex-nowrap gap-2">
                 <button type="button" className={ACTION} disabled={issue.source === null} onClick={() => { startValidationWorklist([issue.entry_id]); navigate("/editor"); }}>{t("qa.openEditor")}</button>
-                <button type="button" className={ACTION} disabled={busy || issuesQuery.isFetching} onClick={() => { run.reset(); ignore.mutate({ id: issue.id, ignored: !issue.ignored }); }}>{t(issue.ignored ? "qa.restore" : "qa.ignore")}</button>
+                <button type="button" className={ACTION} disabled={busy || issuesQuery.isFetching} onClick={() => { run.reset(); ignore.mutate({ issue: issue.id, ignored: !issue.ignored }); }}>{t(issue.ignored ? "qa.restore" : "qa.ignore")}</button>
               </div></td>
             </tr>)}</tbody>
           </table>}

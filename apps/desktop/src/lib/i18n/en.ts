@@ -173,6 +173,8 @@ export const en = {
   "qa.openEditor": "Open in editor",
   "qa.ignore": "Ignore",
   "qa.restore": "Restore",
+  "qa.ignoreKind": "Ignore all of this kind ({count})",
+  "qa.restoreKind": "Restore all of this kind ({count})",
   "qa.ignored": "Ignored",
   "qa.unavailable": "Unavailable",
   "qa.noTranslation": "No translation",

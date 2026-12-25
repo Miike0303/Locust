@@ -39,7 +39,7 @@ const hooks = registerHooks({
   },
 });
 const { default: Qa } = await import("./Qa.tsx");
-const { getValidationIssues, getValidationSummary, setValidationIssueIgnored } = await import("../lib/api.ts");
+const { getValidationIssues, getValidationSummary, setValidationIssueIgnored, setValidationKindIgnored } = await import("../lib/api.ts");
 const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false, staleTime: Infinity, gcTime: Infinity } } });
 beforeEach(() => { useProjectStore.getState().clearProject(); client.clear(); h.project = null; setLocale("en"); h.runOptions = undefined; h.runObserver = undefined; h.validate = async () => clean; });
 after(() => { useProjectStore.getState().clearProject(); client.clear(); hooks.deregister(); Reflect.deleteProperty(globalThis, "__qaTest"); setLocale("en"); });
@@ -168,6 +168,26 @@ function assertPrimaryRun(html: string) {
   assert.ok(!classes.includes("bg-accent-muted"));
 }
 
+for (const locale of ["en", "es"] as const) {
+  test(`${locale}: a whole kind can be ignored or restored`, () => {
+    setLocale(locale);
+    const shown = (path: string, summary: ValidationSummary, issues = [issue]) => {
+      client.clear();
+      h.project = fixture;
+      render(path);
+      for (const query of client.getQueryCache().getAll().filter(q => q.queryKey[0] !== "validation-last-run")) {
+        client.setQueryData(query.queryKey, query.queryKey[0] === "validation-issues" ? { issues, total: issues.length, offset: 0, limit: 50 } : summary);
+      }
+      const html = render(path);
+      return [html.includes(t("qa.ignoreKind", { count: 2 })), html.includes(t("qa.restoreKind", { count: 3 }))];
+    };
+    const open = { EmptyTranslation: { open: 2, ignored: 3 } };
+    assert.deepEqual(shown("/qa?kind=EmptyTranslation", open), [true, false]);
+    assert.deepEqual(shown("/qa", open), [false, false], "a kind has to be chosen first");
+    assert.deepEqual(shown("/qa?kind=EmptyTranslation", { EmptyTranslation: { open: 0, ignored: 3 } }, []), [false, true]);
+  });
+}
+
 test("QA loading and failure states expose status, localized API error and retry", () => {
   h.project = fixture;
   assert.match(render(), /role="status"/);
@@ -213,6 +233,10 @@ test("QA clients use embedded HTTP, serialize filters, toggle ignored and forwar
     assert.equal(calls[2].init?.method, "PATCH");
     assert.deepEqual(JSON.parse(String(calls[2].init?.body)), { ignored: true });
     assert.deepEqual(JSON.parse(String(calls[3].init?.body)), { ignored: false });
+    await setValidationKindIgnored("IdenticalToSource", true);
+    assert.equal(calls[4].url, "http://localhost:7842/api/validation/issues");
+    assert.equal(calls[4].init?.method, "PATCH");
+    assert.deepEqual(JSON.parse(String(calls[4].init?.body)), { kind: "IdenticalToSource", ignored: true });
   } finally { globalThis.fetch = originalFetch; }
 });
 

@@ -175,6 +175,8 @@ export const es: Record<keyof typeof en, string> = {
   "qa.openEditor": "Abrir en el editor",
   "qa.ignore": "Ignorar",
   "qa.restore": "Restaurar",
+  "qa.ignoreKind": "Ignorar todos los de este tipo ({count})",
+  "qa.restoreKind": "Restaurar todos los de este tipo ({count})",
   "qa.ignored": "Ignorada",
   "qa.unavailable": "No disponible",
   "qa.noTranslation": "Sin traducción",

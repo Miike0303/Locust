@@ -66,4 +66,6 @@ test("next steps reuse workflow priorities and map review to Review, translate a
   assert.deepEqual(build({ stats: { ...stats, pending: 0 } }).nextStep, { step: "review", path: "/review" });
   assert.deepEqual(build({ stats: { ...stats, pending: 0 }, skipReview: true }).nextStep, { step: "check", path: "/editor" });
   assert.deepEqual(build({ stats: { ...stats, pending: 0, translated: 0, reviewed: 0 } }).nextStep, { step: "check", path: "/editor" });
+  assert.deepEqual(build({ stats: { ...stats, pending: 0, translated: 0, reviewed: 0 }, checkState: "issues" }).nextStep, { step: "check", path: "/editor" });
+  assert.deepEqual(build({ stats: { ...stats, pending: 0, translated: 0, reviewed: 0 }, checkState: "current" }).nextStep, { step: "write", path: "/editor" });
 });

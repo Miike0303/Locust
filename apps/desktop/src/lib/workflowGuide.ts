@@ -1,5 +1,5 @@
 import type { ValidationSummary } from "./api";
-import { buildQaSummary } from "./qaDashboard";
+import { qaIsAdvisoryKind } from "./qaDashboard";
 import { readStorageFlag, writeStorageFlag } from "./storage";
 
 export type WorkflowGuideStep = "translate" | "review" | "check" | "write";
@@ -29,7 +29,9 @@ export interface WorkflowCheckContext {
 export function resolveWorkflowCheckState({
 	summary, lastCheckedAt, latestEditAt, isChecking,
 }: WorkflowCheckContext): WorkflowGuideCheck {
-	const openIssues = buildQaSummary(summary ?? {}).open;
+	// Notices such as "same as the source" do no harm in the game.
+	const openIssues = Object.entries(summary ?? {})
+		.reduce((sum, [kind, counts]) => sum + (qaIsAdvisoryKind(kind) ? 0 : counts.open), 0);
 	let state: WorkflowCheckState;
 	if (isChecking) state = "checking";
 	else if (latestEditAt !== null && latestEditAt > (lastCheckedAt ?? 0)) state = "not-checked";

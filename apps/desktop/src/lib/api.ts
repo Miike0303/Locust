@@ -736,6 +736,9 @@ export const getValidationSummary = (signal?: AbortSignal): Promise<ValidationSu
 export const setValidationIssueIgnored = (id: number, ignored: boolean): Promise<void> =>
   request(`/validation/issues/${id}`, { method: "PATCH", body: JSON.stringify({ ignored }) });
 
+export const setValidationKindIgnored = (kind: string, ignored: boolean): Promise<void> =>
+  request("/validation/issues", { method: "PATCH", body: JSON.stringify({ kind, ignored }) });
+
 /** Embedded HTTP in desktop too; no translation IPC or background job. */
 export const estimateTranslation = (
   params: Pick<TranslationStartParams, "provider_id" | "options">,

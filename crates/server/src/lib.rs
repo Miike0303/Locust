@@ -44,7 +44,7 @@ pub use routes::io::{apply_catalog_preview, audit_project_fonts, preview_catalog
 use routes::io::{
     apply_import_preview, export_po, export_source_language, export_tmx, export_xliff, import_po,
     import_tmx, import_xliff, list_validation_issues, preview_import, set_validation_issue_ignored,
-    validate, validation_summary,
+    set_validation_kind_ignored, validate, validation_summary,
 };
 use routes::patch::{
     patch_apply, patch_cancel, patch_identity, patch_pack, patch_recordings, patch_rollback,
@@ -856,7 +856,10 @@ pub fn create_router_with_origins(state: Arc<AppState>, origins: OriginPolicy) -
         .route("/api/patch/font", post(font_patch::generate))
         .route("/api/patch/recordings", get(patch_recordings))
         .route("/api/validate", post(validate))
-        .route("/api/validation/issues", get(list_validation_issues))
+        .route(
+            "/api/validation/issues",
+            get(list_validation_issues).patch(set_validation_kind_ignored),
+        )
         .route("/api/validation/summary", get(validation_summary))
         .route(
             "/api/validation/issues/:id",

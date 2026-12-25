@@ -9,6 +9,7 @@ import { useT, getLocale } from "../lib/i18n";
 import { StatusBadge, statusStyles } from "../lib/statusStyles";
 import { buildProjectDashboard, formatDashboardCost } from "../lib/projectDashboard";
 import { formatObservedCost } from "../lib/translationCost";
+import { useWorkflowCheck } from "../lib/useWorkflowCheck";
 import { readSkipReviewPreference } from "../lib/workflowGuide";
 import { draftProjectKey } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
@@ -36,6 +37,7 @@ function ProjectDashboard({ projectKey, gamePath }: { projectKey: string; gamePa
   const filesQuery = useQuery({ queryKey: ["file-stats", projectKey], queryFn: projectScopedQueryFn(projectKey, () => getFileStats()), enabled: dataEnabled, staleTime: 10_000 });
   const runsQuery = useQuery({ queryKey: ["translation-runs", projectKey], queryFn: projectScopedQueryFn(projectKey, () => getTranslationRuns()), enabled: dataEnabled, staleTime: 10_000 });
   const injectionQuery = useQuery({ queryKey: ["injection-status", projectKey], queryFn: projectScopedQueryFn(projectKey, () => getInjectionStatus(gamePath!)), enabled: dataEnabled, staleTime: 10_000 });
+  const { state: checkState } = useWorkflowCheck(projectKey, dataEnabled);
   const queries = [projectQuery, statsQuery, filesQuery, runsQuery, injectionQuery];
   const failed = queries.find(query => query.isError);
   const noProject = !hasProject || queries.some(query => query.error instanceof ApiError && query.error.key === "api.error.noProjectOpen");
@@ -65,7 +67,7 @@ function ProjectDashboard({ projectKey, gamePath }: { projectKey: string; gamePa
     <div className="space-y-4 p-6 text-text">{heading}<p role="status" className="text-body text-text-muted">{t("common.loading")}</p></div>
   );
 
-  const model = buildProjectDashboard({ project, stats, files: filesQuery.data ?? [], skipReview });
+  const model = buildProjectDashboard({ project, stats, files: filesQuery.data ?? [], skipReview, checkState });
   const lastRun = runsQuery.data?.[0];
   const pendingInjection = injectionQuery.data?.pending;
   const attention = model.warnings.length > 0 || model.errorFiles.length > 0 || !!pendingInjection;

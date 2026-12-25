@@ -67,11 +67,11 @@ const hooks = registerHooks({
     if (context.parentURL?.endsWith("/lib/api.ts") && specifier === "./runtime") {
       return { shortCircuit: true, url: "data:text/javascript,export const IS_TAURI=true;" };
     }
-    if (/\/(pages\/Editor|components\/(DetailPanel|StringTable))\.tsx$/.test(context.parentURL ?? "")) {
+    if (/\/(pages\/Editor|components\/(DetailPanel|StringTable)|lib\/useWorkflowCheck)\.tsx?$/.test(context.parentURL ?? "")) {
       const stubs: Record<string, string> = {
         react: "export const useState=h.useState;export const useRef=h.useRef;export const useEffect=()=>{};export const useMemo=fn=>fn();export const useCallback=fn=>fn;",
         "react-router-dom": "export const useNavigate=()=>()=>{};",
-        "@tanstack/react-query": "export const useQuery=h.useQuery;export const useQueryClient=()=>h.client;export const useIsMutating=()=>0;",
+        "@tanstack/react-query": "export const skipToken=null;export const useQuery=h.useQuery;export const useQueryClient=()=>h.client;export const useIsMutating=()=>0;",
         "@tanstack/react-table": "export const useReactTable=options=>{h.columns=options.columns;return {getHeaderGroups:()=>[],getRowModel:()=>({rows:[]})};};export const getCoreRowModel=()=>{};export const getSortedRowModel=()=>{};export const flexRender=()=>null;",
         "../lib/i18n": "export const useT=()=>h.t;",
         "../lib/hotkeys": "export const useHotkey=()=>{};",
