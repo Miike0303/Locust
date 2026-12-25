@@ -30,11 +30,7 @@ impl RunLease {
     /// The run ended and recorded its own cost. A lease that is only dropped
     /// (the process is closing) leaves the note for the next opening.
     pub fn finish(self) {
-        let cleared = lock_connection(&self.db.conn).execute(
-            "DELETE FROM project_metadata WHERE key = ?1",
-            params![OPEN_RUN],
-        );
-        if let Err(error) = cleared {
+        if let Err(error) = self.db.forget_open_run() {
             tracing::warn!("could not close the translation run: {error}");
         }
     }
@@ -83,6 +79,15 @@ impl Database {
             ProjectLock::Busy => Ok(()),
             ProjectLock::Held(_lock) => self.record_interrupted_run(),
         }
+    }
+
+    /// The run ended, or it is of the project that this one was copied from.
+    pub(crate) fn forget_open_run(&self) -> Result<()> {
+        lock_connection(&self.conn).execute(
+            "DELETE FROM project_metadata WHERE key = ?1",
+            params![OPEN_RUN],
+        )?;
+        Ok(())
     }
 
     /// Without a lock file (no user data folder) the run goes on unprotected.

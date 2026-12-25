@@ -291,6 +291,8 @@ const DISK_SPACE = /^patch error: not enough free disk space for [^\r\n]+: ([0-9
 
 const INJECTED_FILE_CHANGED = /^injection error: source_changed: previously injected file "([^"\r\n]+)" no longer matches its recorded hash\/size; refusing to install new output until that file is restored\. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again$/;
 
+const COPY_OF_INJECTED = /^injection error: Replace copy refused: source file "([^"\r\n]+)" is still owned by a Direct or unknown-mode injection\. [^\r\n]+$/;
+
 /** Reasons to refuse a translated copy. Only the folder of the copy and the sizes are shown. */
 function mapCopyRefusal(body: string): string | null {
 	const unfinished = COPY_UNFINISHED.exec(body);
@@ -299,6 +301,8 @@ function mapCopyRefusal(body: string): string | null {
 	if (exists) return t("api.error.copyExists", { path: exists[1] });
 	const changed = INJECTED_FILE_CHANGED.exec(body);
 	if (changed?.[0] === body) return t("api.error.injectedFileChanged", { file: changed[1] });
+	const injected = COPY_OF_INJECTED.exec(body);
+	if (injected?.[0] === body) return t("api.error.copyOfInjected", { file: injected[1] });
 	const space = DISK_SPACE.exec(body);
 	if (space) {
 		const gigabytes = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
@@ -418,12 +422,16 @@ export class ApiError extends Error {
 			?? SPANISH_ONLY_EXACT[originalBody]
 			?? EXACT[parseApiError(raw.trim()).body]
 			?? (BINARY_SLOT_CAPACITY.test(originalBody) ? "api.error.binarySlotCapacity" : undefined)
-			?? (DISK_SPACE.test(originalBody) ? "api.error.diskSpace" : undefined);
+			?? (DISK_SPACE.test(originalBody) ? "api.error.diskSpace" : undefined)
+			?? (COPY_UNFINISHED.test(originalBody) ? "api.error.copyUnfinished" : undefined)
+			?? (COPY_OF_INJECTED.test(originalBody) ? "api.error.copyOfInjected" : undefined)
+			?? (INJECTED_FILE_CHANGED.test(originalBody) ? "api.error.injectedFileChanged" : undefined);
 	}
 }
 
 const COPY_REFUSALS: readonly (MessageKey | undefined)[] = [
 	"api.error.binarySlotCapacity", "api.error.copyInsideGame", "api.error.diskSpace", "api.error.replaceOutputContainment",
+	"api.error.copyUnfinished", "api.error.copyOfInjected", "api.error.injectedFileChanged",
 ];
 
 /** The backend refused a translated copy before it wrote anything. */

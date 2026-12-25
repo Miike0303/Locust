@@ -975,6 +975,7 @@ fn update_project_with(
             Some(parent) if path.is_file() => parent,
             _ => old,
         };
+        candidate.forget_open_run()?;
         candidate.relocate_rows(old, &std::path::absolute(game_folder(&path))?)
     };
     // Under a name of its own first, so a failed copy never touches another file.

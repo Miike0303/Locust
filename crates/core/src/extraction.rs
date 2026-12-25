@@ -624,7 +624,7 @@ fn prepare_direct_backup(
 /// like after it took the place of the old folder. Its files are the original of
 /// this injection. A translated copy never had a history, and its backup is of the
 /// game that it was made from.
-fn folder_was_replaced(
+pub(crate) fn folder_was_replaced(
     selection: &Path,
     root: &Path,
     recording: &crate::database::InjectionRecording,
@@ -743,15 +743,18 @@ pub(crate) fn verify_recorded_injection_member(
     }
     match crate::database::sha256_file(&absolute) {
         Ok((hash, size)) if hash == file.hash && size == file.size => Ok(absolute),
-        Ok(_) => Err(LocustError::InjectionError(format!(
-            "source_changed: previously injected file \"{}\" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again",
-            file.rel
-        ))),
+        Ok(_) => Err(injected_file_changed(&file.rel)),
         Err(error) => Err(LocustError::InjectionError(format!(
             "previously injected file \"{}\" cannot be verified ({error}); refusing to install new output",
             file.rel
         ))),
     }
+}
+
+pub(crate) fn injected_file_changed(rel: &str) -> LocustError {
+    LocustError::InjectionError(format!(
+        "source_changed: previously injected file \"{rel}\" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again"
+    ))
 }
 
 fn validate_recorded_pristine_backup(

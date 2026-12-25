@@ -180,9 +180,19 @@ fn a_new_version_is_not_read_from_a_copy_of_the_translated_game() {
     assert_eq!(left, ["game 2"]);
 
     fs::write(copy.join("story.txt"), "勇者").unwrap();
+    // A run that was cut belongs to the project of the version before.
+    let run = "open_translation_run";
+    Database::open(&fixture.database)
+        .unwrap()
+        .set_project_metadata(run, &serde_json::json!({}))
+        .unwrap();
     let outcome = fixture.update(&copy).unwrap();
     assert_eq!(outcome.stale_source_reset, 0);
     assert_ne!(outcome.database_path, fixture.database);
+    for (project, kept) in [(&fixture.database, true), (&outcome.database_path, false)] {
+        let project = Database::open(project).unwrap();
+        assert_eq!(project.get_project_metadata(run).unwrap().is_some(), kept);
+    }
 }
 
 fn change_json(path: &Path, change: impl FnOnce(&mut Value)) {

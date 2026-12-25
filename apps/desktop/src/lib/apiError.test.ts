@@ -829,6 +829,12 @@ for (const locale of ["en", "es"] as const) {
 		check("injection error: the output folder is inside the game; choose a folder outside it", inside);
 		check("patch error: not enough free disk space for the translated copy: 13958643712 bytes needed plus a 1073741824 byte reserve, but only 2684354560 bytes are free on the target volume", space);
 	});
+	test(`a copy of a game with a Direct injection is explained in ${locale}`, () => {
+		setLocale(locale);
+		check('injection error: Replace copy refused: source file "game/script.rpy" is still owned by a Direct or unknown-mode injection. Restore the original backup first (locust backups, then locust restore-backup <id>), or use a fresh pristine game copy. To revise in place, use Direct with the project DB that recorded the injection. No new backup or output has been created.', locale === "es"
+			? "Los archivos del juego ya tienen una inyección directa (por ejemplo, game/script.rpy), y una copia partiría del texto traducido. Para corregir la traducción, use Directo. Para crear una copia, restaure antes la copia de seguridad de esa inyección o abra una copia limpia del juego."
+			: "The files of the game already have a Direct injection (for example, game/script.rpy), and a copy would start from the translated text. To correct the translation, use Direct. To create a copy, first restore the backup of that injection or open a clean copy of the game.");
+	});
 	test(`provider timeout and connections give local-server guidance in ${locale}`, () => {
 		setLocale(locale);
 		check(providerTimeout, providerGuidance.network[locale]);
