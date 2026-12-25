@@ -506,12 +506,12 @@ fn saved_db_belongs_to_game(database_path: &Path, game_root: &Path) -> Result<bo
     }
     let read_identity = || -> Result<Option<serde_json::Value>> {
         let conn = Connection::open_with_flags(database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|_| not_a_locust_db(database_path))?;
+            .map_err(|error| cannot_read_project(database_path, error))?;
         conn.execute_batch("BEGIN DEFERRED TRANSACTION")?;
         let has_metadata: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_metadata')",
             [], |row| row.get(0),
-        ).map_err(|_| not_a_locust_db(database_path))?;
+        ).map_err(|error| cannot_read_project(database_path, error))?;
         if !has_metadata {
             return Ok(None);
         }
@@ -1075,6 +1075,18 @@ fn not_a_locust_db(path: &Path) -> LocustError {
     ))
 }
 
+/// SQLite says what is wrong with the file: only a file of another kind is not a
+/// project. One that is in use, offline or damaged can still have saved work.
+fn cannot_read_project(path: &Path, error: rusqlite::Error) -> LocustError {
+    match error.sqlite_error_code() {
+        None | Some(rusqlite::ErrorCode::NotADatabase) => not_a_locust_db(path),
+        Some(_) => LocustError::IoError(std::io::Error::other(format!(
+            "cannot read the project \"{}\": {error}",
+            path.display()
+        ))),
+    }
+}
+
 /// Read-only check that `path` is an existing Locust project database.
 /// Does not create, migrate, or write. Returns the `strings` row count.
 fn probe_locust_project_db(path: &Path) -> Result<usize> {
@@ -1086,7 +1098,7 @@ fn probe_locust_project_db(path: &Path) -> Result<usize> {
     }
 
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| not_a_locust_db(path))?;
+        .map_err(|error| cannot_read_project(path, error))?;
 
     let has_strings: i64 = conn
         .query_row(
@@ -1094,7 +1106,7 @@ fn probe_locust_project_db(path: &Path) -> Result<usize> {
             [],
             |row| row.get(0),
         )
-        .map_err(|_| not_a_locust_db(path))?;
+        .map_err(|error| cannot_read_project(path, error))?;
     if has_strings == 0 {
         return Err(not_a_locust_db(path));
     }
@@ -1106,14 +1118,14 @@ fn probe_locust_project_db(path: &Path) -> Result<usize> {
             [],
             |row| row.get(0),
         )
-        .map_err(|_| not_a_locust_db(path))?;
+        .map_err(|error| cannot_read_project(path, error))?;
     if cols < 5 {
         return Err(not_a_locust_db(path));
     }
 
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM strings", [], |row| row.get(0))
-        .map_err(|_| not_a_locust_db(path))?;
+        .map_err(|error| cannot_read_project(path, error))?;
     Ok(count as usize)
 }
 
@@ -1800,6 +1812,41 @@ mod tests {
             saved.get_project_metadata("game_root_identity").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_project_that_cannot_be_read_is_not_called_another_file() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("Game.locust.db");
+        let db = Database::open(&path).unwrap();
+        let rows: Vec<_> = (0..400)
+            .map(|row| StringEntry::new(format!("row {row}"), "Hello".repeat(20), "a.txt".into()))
+            .collect();
+        db.save_entries(&rows).unwrap();
+        drop(db);
+        assert_eq!(probe_locust_project_db(&path).unwrap(), 400);
+
+        // Another program holds it.
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE extra (id); COMMIT;",
+            )
+            .unwrap();
+        let busy = probe_locust_project_db(&path).unwrap_err().to_string();
+        assert!(busy.contains("cannot read the project"), "{busy}");
+        assert!(busy.contains("is locked"), "{busy}");
+        drop(other);
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[100..].fill(0xAA);
+        std::fs::write(&path, bytes).unwrap();
+        let damaged = probe_locust_project_db(&path).unwrap_err().to_string();
+        assert!(damaged.contains("malformed"), "{damaged}");
+
+        std::fs::write(&path, "a text file".repeat(100)).unwrap();
+        let wrong = probe_locust_project_db(&path).unwrap_err().to_string();
+        assert!(wrong.contains("not a Locust project database"), "{wrong}");
     }
 
     #[test]

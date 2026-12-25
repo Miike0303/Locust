@@ -489,7 +489,7 @@ impl std::fmt::Display for StartupError {
             ),
             Self::ProjectDatabase { path, source } => write!(
                 f,
-                "Cannot open project database '{}': {source}. Check its permissions and validity, or set LOCUST_DATA_DIR to a different writable directory. Locust has not moved or replaced the database.",
+                "Cannot open project database '{}': {source}. Check its permissions and validity, or set LOCUST_DATA_DIR to a different writable directory. Locust has not moved or replaced the database. Projects made with Locust 0.2 or later are in other files: if this one is damaged, rename it, do not delete it, and start Locust again.",
                 path.display()
             ),
             Self::GlobalMemory { path, source } => write!(

@@ -23,6 +23,9 @@ impl Database {
             }
         }
         let conn = Connection::open(path)?;
+        // Another program can merge a large game for longer than the usual 5 seconds,
+        // and a translation that cannot be saved is lost.
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
         init_schema(&conn)?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -220,6 +223,16 @@ mod tests {
         let moved = Database::open(&moved).unwrap();
         let rows = moved.get_entries(&EntryFilter::default()).unwrap();
         assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn a_project_waits_for_the_long_write_of_another_program() {
+        let dir = recording_tempdir();
+        let db = Database::open(&dir.path().join("a.db")).unwrap();
+        let wait: i64 = lock_connection(&db.conn)
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(wait, 30_000);
     }
 
     #[test]
