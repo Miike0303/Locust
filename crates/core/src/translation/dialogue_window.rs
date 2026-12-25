@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::database::{Database, EntryFilter};
-use crate::models::{StringEntry, StringStatus};
+use crate::models::{StringEntry, StringStatus, FORMAT_ID_METADATA_KEY};
 use crate::speakers::resolve_speaker;
 
 /// Lines before the record. Zero disables the window.
@@ -100,7 +100,47 @@ fn clip(text: &str) -> String {
     }
 }
 
-fn describe(row: &StringEntry, with_translation: bool) -> serde_json::Value {
+/// Lines of another event page of an RPG Maker map are another conversation. Its
+/// databases have no conversation at all.
+fn scene(row: &StringEntry) -> &str {
+    let format = row.metadata.get(FORMAT_ID_METADATA_KEY);
+    match row.id.find("#cmd_") {
+        Some(end) => &row.id[..end],
+        None if format
+            .and_then(|format| format.as_str())
+            .is_some_and(|format| format.starts_with("rpgmaker-")) =>
+        {
+            &row.id
+        }
+        None => "",
+    }
+}
+
+/// Who says the line: the name that its row carries, or the name row before it.
+fn speaker_of(rows: &[StringEntry], index: usize) -> Option<String> {
+    if let Some(speaker) = resolve_speaker(&rows[index], "") {
+        return Some(clip(&speaker.name));
+    }
+    index
+        .checked_sub(1)
+        .map(|previous| &rows[previous])
+        .filter(|previous| has_tag(previous, SPEAKER_TAG) && scene(previous) == scene(&rows[index]))
+        .map(|name| clip(&name.source))
+}
+
+fn describe(
+    row: &StringEntry,
+    speaker: Option<String>,
+    with_translation: bool,
+) -> serde_json::Value {
+    let mut line = describe_text(row, with_translation);
+    if let Some(speaker) = speaker {
+        line["speaker"] = speaker.into();
+    }
+    line
+}
+
+fn describe_text(row: &StringEntry, with_translation: bool) -> serde_json::Value {
     if has_tag(row, SPEAKER_TAG) {
         return serde_json::json!({ "speaker": clip(&row.source) });
     }
@@ -153,17 +193,31 @@ pub(super) fn build(
             let Some(&position) = positions.get(record.id.as_str()) else {
                 continue;
             };
-            let before = &rows[position.saturating_sub(previous_lines)..position];
-            let after: Vec<_> = rows[position + 1..]
-                .iter()
-                .filter(|row| has_tag(row, DIALOGUE_TAG))
+            let same_scene = |index: &usize| scene(&rows[*index]) == scene(record);
+            let is_name = |index: usize| has_tag(&rows[index], SPEAKER_TAG);
+            // Names are listed with their lines and do not count. A script can also
+            // store all its names in one place.
+            let mut first = position;
+            let mut lines = 0;
+            while let Some(index) = first.checked_sub(1).filter(same_scene) {
+                if position - first > 2 * previous_lines {
+                    break;
+                }
+                if !is_name(index) {
+                    if lines == previous_lines {
+                        break;
+                    }
+                    lines += 1;
+                }
+                first = index;
+            }
+            let before = first..position;
+            let after: Vec<_> = (position + 1..rows.len())
+                .take_while(same_scene)
+                .filter(|index| !is_name(*index))
                 .take(NEXT_LINES)
                 .collect();
-            let speaker = before
-                .last()
-                .filter(|row| has_tag(row, SPEAKER_TAG))
-                .map(|row| clip(&row.source))
-                .or_else(|| resolve_speaker(record, "").map(|speaker| speaker.name));
+            let speaker = speaker_of(&rows, position);
             if speaker.is_none() && before.is_empty() && after.is_empty() {
                 continue;
             }
@@ -172,11 +226,20 @@ pub(super) fn build(
                 window.insert("speaker".into(), speaker.into());
             }
             if !before.is_empty() {
-                let lines: Vec<_> = before.iter().map(|row| describe(row, true)).collect();
+                let lines: Vec<_> = before
+                    .map(|index| {
+                        let listed = index > first && is_name(index - 1) || is_name(index);
+                        let speaker = speaker_of(&rows, index).filter(|_| !listed);
+                        describe(&rows[index], speaker, true)
+                    })
+                    .collect();
                 window.insert("before".into(), lines.into());
             }
             if !after.is_empty() {
-                let lines: Vec<_> = after.iter().map(|row| describe(row, false)).collect();
+                let lines: Vec<_> = after
+                    .iter()
+                    .map(|&index| describe(&rows[index], speaker_of(&rows, index), false))
+                    .collect();
                 window.insert("after".into(), lines.into());
             }
             hints.insert(
@@ -233,6 +296,121 @@ mod tests {
             ids,
             ["a.ks#kag:2", "a.ks#kag:2:x", "a.ks#kag:02", "a.ks#kag:10"]
         );
+    }
+
+    /// The window of one row, as the provider gets it.
+    fn window(rows: &[StringEntry], id: &str) -> serde_json::Value {
+        let db = Database::open_in_memory().unwrap();
+        db.save_entries(rows).unwrap();
+        let hints = build(&db, rows, DEFAULT_PREVIOUS_LINES);
+        hints.get(id).map_or(serde_json::Value::Null, |hint| {
+            serde_json::from_str(hint.split_once("continuity): ").unwrap().1).unwrap()
+        })
+    }
+
+    fn row(id: &str, source: &str, tag: &str) -> StringEntry {
+        let file = id.split('#').next().unwrap();
+        let mut row = StringEntry::new(id, source, file.into());
+        row.tags = vec![tag.into()];
+        row
+    }
+
+    #[test]
+    fn name_rows_do_not_use_up_the_previous_lines() {
+        let mut rows = Vec::new();
+        for (line, (name, text)) in [
+            ("Ken", "Zero"),
+            ("Akane", "One"),
+            ("Ken", "Two"),
+            ("Akane", "Three"),
+            ("Ken", "Four"),
+            ("Akane", "Five"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            rows.push(row(
+                &format!("a.ks#kag:{line}:attr:0:text"),
+                name,
+                SPEAKER_TAG,
+            ));
+            rows.push(row(&format!("a.ks#kag:{line}"), text, DIALOGUE_TAG));
+        }
+        assert_eq!(
+            window(&rows, "a.ks#kag:4"),
+            serde_json::json!({
+                "speaker": "Ken",
+                "before": [
+                    {"speaker": "Akane"}, {"source": "One"},
+                    {"speaker": "Ken"}, {"source": "Two"},
+                    {"speaker": "Akane"}, {"source": "Three"},
+                    {"speaker": "Ken"},
+                ],
+                "after": [{"speaker": "Akane", "source": "Five"}],
+            })
+        );
+    }
+
+    #[test]
+    fn neighbours_name_the_speaker_of_their_own_row() {
+        let mut rows = ["One", "Two", "Three"].map(|text| {
+            let line = text.len(); // 3, 3, 5
+            row(&format!("a.scn#0:{line}:{text}"), text, DIALOGUE_TAG)
+        });
+        for (row, name) in rows.iter_mut().zip(["Runa", "", "Keigo"]) {
+            if !name.is_empty() {
+                row.metadata.insert("speaker".into(), name.into());
+            }
+        }
+        assert_eq!(
+            window(&rows, &rows[1].id),
+            serde_json::json!({
+                "before": [{"speaker": "Runa", "source": "One"}],
+                "after": [{"speaker": "Keigo", "source": "Three"}],
+            })
+        );
+    }
+
+    #[test]
+    fn a_window_stays_in_its_rpg_maker_event_page() {
+        let mut rows = vec![
+            row(
+                "Map001.json#0#event_1#page_0#cmd_1#msg",
+                "Girl",
+                DIALOGUE_TAG,
+            ),
+            row(
+                "Map001.json#0#event_2#page_0#cmd_0#msg",
+                "Guard",
+                DIALOGUE_TAG,
+            ),
+            row(
+                "Map001.json#0#event_2#page_0#cmd_4#msg",
+                "Halt",
+                DIALOGUE_TAG,
+            ),
+            row(
+                "Map001.json#0#event_2#page_1#cmd_0#msg",
+                "Pass",
+                DIALOGUE_TAG,
+            ),
+            row("Skills.json#1#message1", "attacks", DIALOGUE_TAG),
+            row("Skills.json#2#message1", "guards", DIALOGUE_TAG),
+        ];
+        for row in &mut rows {
+            *row = row.clone().with_format_id("rpgmaker-mv");
+        }
+        assert_eq!(
+            window(&rows, &rows[1].id),
+            serde_json::json!({ "after": [{"source": "Halt"}] })
+        );
+        assert_eq!(
+            window(&rows, &rows[2].id),
+            serde_json::json!({ "before": [{"source": "Guard"}] })
+        );
+        for alone in [0, 3, 4, 5] {
+            assert!(window(&rows, &rows[alone].id).is_null(), "{alone}");
+        }
     }
 
     #[test]
