@@ -22,8 +22,8 @@ for (const name of ["PatchModal", "InjectionRecoveryModal"]) {
   });
 }
 
-test("Welcome only mounts modal Suspense boundaries while open, preserving props and handlers", () => {
-  assert.match(source, /\{showPatchModal && \(\s*<Suspense fallback=\{null\}>\s*<PatchModal\s+open=\{showPatchModal\}\s+onClose=\{\(\) => setShowPatchModal\(false\)\}\s+allowPack=\{false\}\s*\/>\s*<\/Suspense>\s*\)\}/);
+test("Welcome mounts its dialogs when they are first needed, preserving props and handlers", () => {
+  assert.match(source, /\{showPatchModal !== null && \(\s*<Suspense fallback=\{null\}>\s*<PatchModal\s+open=\{showPatchModal\}\s+onClose=\{\(\) => setShowPatchModal\(false\)\}\s+allowPack=\{false\}\s*\/>\s*<\/Suspense>\s*\)\}/);
   assert.match(source, /\{recoveryPath !== null && \(\s*<Suspense fallback=\{null\}>\s*<InjectionRecoveryModal defaultGamePath=\{recoveryPath\} onClose=\{\(\) => setRecoveryPath\(null\)\} \/>\s*<\/Suspense>\s*\)\}/);
   assert.match(source, /onClick=\{\(\) => setShowPatchModal\(true\)\}/);
   assert.match(source, /setRecoveryPath\(path\)/);

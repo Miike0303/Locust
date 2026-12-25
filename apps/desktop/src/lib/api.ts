@@ -1140,6 +1140,8 @@ export interface PatchStatusResult {
   /** Optional for compatibility with older servers; ZIP status keeps its meaning. */
   injections?: AppliedInjection[];
   injection_pending?: boolean;
+  /** A patch job that writes to this game now. Its journal reads as "interrupted". */
+  active_job?: string;
   status: "not_patched" | "patched" | "interrupted" | "unknown";
   patch_id?: string;
   patch_version?: string;

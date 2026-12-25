@@ -929,8 +929,11 @@ pub(crate) async fn patch_rollback(
 }
 
 pub(crate) async fn patch_status(
+    State(state): State<Arc<AppState>>,
     Json(req): Json<PatchPathsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // Read it first: a job that ends meanwhile must not look like an interrupted one.
+    let active_job = crate::active_patch_job_for_game(&state, &req.game_path);
     let store = locust_core::patch::PatchStore::new(PathBuf::from(&req.game_path));
     let status = store.status().map_err(map_patch_err)?;
     let injections = store.injection_status().map_err(map_patch_err)?;
@@ -982,6 +985,9 @@ pub(crate) async fn patch_status(
             serde_json::json!({ "status": "unknown" })
         }
     };
+    if let Some(job) = active_job {
+        body["active_job"] = job.into();
+    }
     body["injections"] = serde_json::json!(injections.injections);
     body["injection_pending"] = serde_json::json!(injections.injection_pending);
     Ok(Json(body))

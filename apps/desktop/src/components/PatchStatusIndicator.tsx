@@ -24,6 +24,13 @@ function statusPresentation(
 	data: PatchStatusResult,
 	t: TranslateFn,
 ) {
+	if (data.active_job) {
+		return {
+			label: t("patch.applying"),
+			className: "bg-surface-muted text-text-muted border-border",
+			Icon: Package,
+		};
+	}
 	const injections = data.injections ?? [];
 	if (data.status !== "interrupted" && data.status !== "unknown") {
 		if (data.injection_pending) {
@@ -89,6 +96,7 @@ export default function PatchStatusIndicator({
 		queryFn: () => patchStatus({ game_path: trimmedPath }),
 		enabled: Boolean(trimmedPath),
 		staleTime: 30_000,
+		refetchInterval: (query) => query.state.status !== "error" && query.state.data?.active_job ? 2000 : false,
 		retry: false,
 	});
 

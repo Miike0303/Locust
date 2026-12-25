@@ -63,6 +63,9 @@ interface PatchModalProps {
 /** Notes of an undo about scripts that Ren'Py compiled and that are still in the game. */
 const SCRIPT_LEFT = /^(?:(.+) is still there without its script\.|could not remove (.+?): )/;
 
+/** The installs that run, by game. The dialog that shows one last also reports its end. */
+const installs = new Map<string, { jobId: string }>();
+
 export default function PatchModal({
 	open,
 	onClose,
@@ -130,8 +133,22 @@ export default function PatchModal({
 	const [confirmLegacy, setConfirmLegacy] = useState(false);
 	const [dryRun, setDryRun] = useState(false);
 	const [loading, setLoading] = useState(false);
-	const [verify, setVerify] = useState<PatchVerifyResult | null>(null);
-	const [applyResult, setApplyResult] = useState<PatchApplyResult | null>(null);
+	const [verifySnapshot, setVerifySnapshot] = useState<{
+		gamePath: string;
+		source: string;
+		report: PatchVerifyResult;
+	} | null>(null);
+	const setVerify = (report: PatchVerifyResult | null, source: object = {}) => {
+		setVerifySnapshot(report && { gamePath: gamePath.trim(), source: JSON.stringify(source), report });
+	};
+	const [applySnapshot, setApplySnapshot] = useState<{
+		gamePath: string;
+		report: PatchApplyResult;
+	} | null>(null);
+	const setApplyResult = (report: PatchApplyResult | null) => {
+		setApplySnapshot(report && { gamePath: gamePath.trim(), report });
+	};
+	const applyResult = applySnapshot?.gamePath === gamePath.trim() ? applySnapshot.report : null;
 	const [rollbackPreview, setRollbackPreview] = useState<{
 		gamePath: string;
 		force: boolean;
@@ -165,6 +182,7 @@ export default function PatchModal({
 	const applyJobIdRef = useRef<string | null>(null);
 	const applyFinishedRef = useRef(false);
 	const applyCancelRequestedRef = useRef(false);
+	const lostJobRef = useRef<string | null>(null);
 	const [confirmRollback, setConfirmRollback] = useState(false);
 	// The dialog owns Escape in every host (Home has no Escape hotkey); a nested
 	// confirmation is the topmost dialog and takes Escape first.
@@ -177,7 +195,7 @@ export default function PatchModal({
 	useEffect(() => {
 		if (!open) return;
 		if (applyJobIdRef.current) return;
-		if (packFieldsGame.current !== defaultGamePath) {
+		if (packFieldsGame.current !== defaultGamePath || !defaultGamePath) {
 			// These describe the previous game: its patch would be replaced.
 			packFieldsGame.current = defaultGamePath;
 			setOutputPath("");
@@ -254,8 +272,14 @@ export default function PatchModal({
 
 	// Nothing is unsubscribed when the page changes: a job that writes to the game
 	// goes on, and its result must still reach the user. Its handlers end it.
+	useEffect(() => {
+		const install = open && !applyJobIdRef.current && installs.get(gamePath.trim());
+		if (install) followApply(install.jobId, null);
+	}, [open, gamePath]);
 
 	const resolvedSource = resolvePatchSource(zipPath, zipUrl);
+	const verify = verifySnapshot?.gamePath === gamePath.trim() && verifySnapshot.source === JSON.stringify(resolvedSource)
+		? verifySnapshot.report : null;
 	const sourceOk = patchSourceReady(resolvedSource);
 	const canVerifyApply = Boolean(gamePath.trim()) && sourceOk;
 	// A plan is a snapshot for the exact game and Force choice that was previewed.
@@ -389,6 +413,10 @@ export default function PatchModal({
 			const report = await patchStatus({ game_path: requestedGamePath });
 			setStatusSnapshot({ gamePath: requestedGamePath, report });
 			onPatchStateChanged?.();
+			// This dialog was closed or its page was left, and the install goes on.
+			if (report.active_job && report.active_job !== lostJobRef.current && !applyJobIdRef.current) {
+				followApply(report.active_job, null);
+			}
 			return report;
 		} catch (err: any) {
 			setStatusSnapshot(null);
@@ -420,10 +448,14 @@ export default function PatchModal({
 				...resolvedSource,
 			});
 			rememberPatchSource(resolvedSource);
-			setVerify(report);
-			await refreshStatus();
+			setVerify(report, resolvedSource);
+			const now = await refreshStatus();
 			const display = patchVerificationSummary(report);
-			const summary = t(display.summaryKey, display.params);
+			let summary = t(display.summaryKey, display.params);
+			if (report.outcome === "AlreadyApplied" && now?.drift) {
+				display.severity = "warning";
+				summary = t("patch.drift", { id: now.patch_id ?? "", count: now.drift.changed.length + now.drift.missing.length });
+			}
 			addLog(
 				display.severity === "success" ? "info" : display.severity,
 				summary,
@@ -444,9 +476,9 @@ export default function PatchModal({
 
 	const finishApplyReport = async (
 		report: PatchApplyResult,
-		source: { zip_path: string } | { zip_url: string },
+		source: { zip_path: string } | { zip_url: string } | null,
 	) => {
-		rememberPatchSource(source);
+		if (source) rememberPatchSource(source);
 		setApplyResult(report);
 		await refreshStatus();
 		addLog(
@@ -475,11 +507,13 @@ export default function PatchModal({
 			// A refusal or lost stream does not prove writes occurred. The journal
 			// for the apply's game is the authority for recovery, even after selection changes.
 			const currentStatus = await refreshStatus();
-			const partial = currentStatus?.status === "interrupted";
+			const running = currentStatus?.active_job;
+			const partial = !running && currentStatus?.status === "interrupted";
 			// Files that changed after the patch are a known state, and no reason to hide the refusal.
-			const unknown = !currentStatus || (currentStatus.status === "unknown" && !currentStatus.drift);
+			const unknown = !running && (!currentStatus || (currentStatus.status === "unknown" && !currentStatus.drift));
 			const raw = opts.error ?? t("ws.patchJobStreamLost");
-			const message = unknown ? t("patch.stateUnknown") : opts.cancelled
+			const message = unknown ? t("patch.stateUnknown") : running && running === lostJobRef.current
+				? t("patch.stillInstalling") : opts.cancelled
 				? t(partial ? "patch.toast.applyCancelled" : "patch.toast.applyCancelledSafe")
 				: t(partial ? "patch.toast.applyFailedPartial" : "patch.toast.applyFailed", { error: localizeApiError(raw) });
 			setError(message, opts.error);
@@ -493,12 +527,85 @@ export default function PatchModal({
 			} else {
 				addLog("error", message, raw, "patch");
 			}
-			addToast(partial || opts.cancelled ? "warning" : "error", message);
+			addToast(partial || running || opts.cancelled ? "warning" : "error", message);
 		} finally {
-			setApplying(false);
-			setCancellingApply(false);
-			setApplyProgress(null);
+			// The status can have found an install that still runs.
+			if (!applyJobIdRef.current) {
+				setApplying(false);
+				setCancellingApply(false);
+				setApplyProgress(null);
+			}
 		}
+	};
+
+	/** Shows a job of this game until it ends. */
+	const followApply = (jobId: string, source: { zip_path: string } | { zip_url: string } | null) => {
+		setApplying(true);
+		setCancellingApply(false);
+		applyFinishedRef.current = false;
+		applyCancelRequestedRef.current = false;
+		const game = gamePath.trim();
+		const me = { jobId };
+		installs.set(game, me);
+		applyJobIdRef.current = jobId;
+		applyUnsubRef.current = subscribeToJob(
+			jobId,
+			{
+				onProgress: (e) => {
+					setApplyProgress({
+						current: e.current,
+						total: e.total,
+						path: e.path,
+						phase: e.phase,
+					});
+				},
+				onDone: (e) => {
+					if (applyFinishedRef.current) return;
+					applyFinishedRef.current = true;
+					const reported = installs.get(game) !== me;
+					applyUnsubRef.current?.();
+					applyUnsubRef.current = null;
+					applyJobIdRef.current = null;
+					if (reported) return;
+					installs.delete(game);
+					void finishApplyReport(e.report, source).finally(() => {
+						setApplying(false);
+						setCancellingApply(false);
+						setApplyProgress(null);
+					});
+				},
+				onError: (e) => {
+					if (applyFinishedRef.current) return;
+					applyFinishedRef.current = true;
+					const reported = installs.get(game) !== me;
+					applyUnsubRef.current?.();
+					applyUnsubRef.current = null;
+					applyJobIdRef.current = null;
+					if (reported) return;
+					installs.delete(game);
+					void finishApplyInterrupted(
+						applyCancelRequestedRef.current || /(^|: )cancelled$/.test(e.message)
+							? { cancelled: true }
+							: { cancelled: false, error: e.message },
+					);
+				},
+				onClosed: () => {
+					if (applyFinishedRef.current) return;
+					applyFinishedRef.current = true;
+					const reported = installs.get(game) !== me;
+					applyUnsubRef.current = null;
+					applyJobIdRef.current = null;
+					if (reported) return;
+					installs.delete(game);
+					lostJobRef.current = jobId;
+					void finishApplyInterrupted({
+						cancelled: applyCancelRequestedRef.current,
+						error: t("ws.patchJobStreamLost"),
+					});
+				},
+			},
+			"patch",
+		);
 	};
 
 	const handleApply = async () => {
@@ -520,9 +627,6 @@ export default function PatchModal({
 		setApplyProgress(null);
 		setStatusSnapshot(null);
 		setApplying(true);
-		setCancellingApply(false);
-		applyFinishedRef.current = false;
-		applyCancelRequestedRef.current = false;
 		applyUnsubRef.current?.();
 		applyUnsubRef.current = null;
 		try {
@@ -533,55 +637,7 @@ export default function PatchModal({
 				confirm_legacy: confirmLegacy,
 				dry_run: dryRun,
 			});
-			applyJobIdRef.current = started.job_id;
-			applyUnsubRef.current = subscribeToJob(
-				started.job_id,
-				{
-					onProgress: (e) => {
-						setApplyProgress({
-							current: e.current,
-							total: e.total,
-							path: e.path,
-							phase: e.phase,
-						});
-					},
-					onDone: (e) => {
-						if (applyFinishedRef.current) return;
-						applyFinishedRef.current = true;
-						applyUnsubRef.current?.();
-						applyUnsubRef.current = null;
-						applyJobIdRef.current = null;
-						void finishApplyReport(e.report, source).finally(() => {
-							setApplying(false);
-							setCancellingApply(false);
-							setApplyProgress(null);
-						});
-					},
-					onError: (e) => {
-						if (applyFinishedRef.current) return;
-						applyFinishedRef.current = true;
-						applyUnsubRef.current?.();
-						applyUnsubRef.current = null;
-						applyJobIdRef.current = null;
-						void finishApplyInterrupted(
-							applyCancelRequestedRef.current
-								? { cancelled: true }
-								: { cancelled: false, error: e.message },
-						);
-					},
-					onClosed: () => {
-						if (applyFinishedRef.current) return;
-						applyFinishedRef.current = true;
-						applyUnsubRef.current = null;
-						applyJobIdRef.current = null;
-						void finishApplyInterrupted({
-							cancelled: applyCancelRequestedRef.current,
-							error: t("ws.patchJobStreamLost"),
-						});
-					},
-				},
-				"patch",
-			);
+			followApply(started.job_id, source);
 		} catch (err: any) {
 			applyFinishedRef.current = true;
 			await finishApplyInterrupted({ cancelled: false, error: err instanceof ApiError ? err.raw : err.message });
@@ -664,7 +720,7 @@ export default function PatchModal({
 					t("patch.toast.rollbackForce", { count: report.aborted_edited.length }),
 				);
 			} else {
-				addToast(
+				if (report.baseline || report.restored || report.deleted) addToast(
 					"success",
 					t("patch.toast.rollback", {
 						restored: report.restored,
@@ -684,7 +740,11 @@ export default function PatchModal({
 			);
 			setApplyResult(null);
 			setVerify(null);
-			await refreshStatus();
+			const now = await refreshStatus();
+			if (!report.baseline && !report.restored && !report.deleted && !report.aborted_edited?.length) {
+				if (now?.injections?.length) addToast("warning", t("patch.toast.rollbackInjection"));
+				else addToast("info", t("patch.toast.rollbackNothing"));
+			}
 		} catch (err: any) {
 			setError(err.message);
 			addLog("error", t("activity.patch.rollbackFailed"), err.message, "patch");
@@ -756,7 +816,7 @@ export default function PatchModal({
 		}
 	};
 
-	const showPartialWarning = status?.status === "interrupted";
+	const showPartialWarning = status?.status === "interrupted" && !status.active_job;
 
 	const tabBtn = (id: Tab, label: string) => (
 		<button
@@ -802,7 +862,10 @@ export default function PatchModal({
 		handlePreviewRollback,
 		handleRollback: requestRollback,
 		showPartialWarning,
-		refreshStatus: async () => { await refreshStatus(); },
+		refreshStatus: async () => {
+			lostJobRef.current = null;
+			await refreshStatus();
+		},
 		applyProgress,
 		handleCancelApply,
 		cancellingApply,

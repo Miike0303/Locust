@@ -263,7 +263,7 @@ export default function PatchApplyTab({
 				</div>
 			)}
 
-			{status && (
+			{status && !status.active_job && (
 				<div className="p-3 bg-surface-muted rounded text-body space-y-1">
 					<div className="font-medium">{t("patch.status", { status: patchValue(status.status) })}</div>
 					{status.status === "patched" && (

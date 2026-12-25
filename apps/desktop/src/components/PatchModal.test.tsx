@@ -31,7 +31,7 @@ const h = {
       this.effects.push(fn);
     }
   },
-  jobHandlers: null as null | { onDone(event: any): void; onError(error: { message: string }): void; onClosed(): void },
+  jobHandlers: null as null | { onProgress(event: any): void; onDone(event: any): void; onError(error: { message: string }): void; onClosed(): void },
   state(initial: unknown) {
     const index = this.cursor++;
     if (!(index in this.values)) this.values[index] = typeof initial === "function" ? initial() : initial;
@@ -79,6 +79,8 @@ let deferRollback = false;
 let status = "interrupted";
 let statusFailed = false;
 let applyStartFailed = false;
+let activeJob: string | undefined;
+let injections: unknown[] = [];
 let statusDrift: null | { changed: string[]; missing: string[] } = null;
 let deferStatus = false;
 let deferredStatus: (() => void) | null = null;
@@ -115,7 +117,7 @@ globalThis.fetch = async (url, init) => {
   if (path.endsWith("/patch/status") && statusDrift) return new Response(JSON.stringify({ status: "unknown", patch_id: "first-patch", drift: statusDrift }));
   if (path.endsWith("/patch/status")) {
     if (statusConflict) return new Response("patch backup incomplete: invalid backup manifest", { status: 409 });
-    const response = new Response(statusFailed ? "status unavailable" : JSON.stringify({ status, patch_id: "test-patch" }), { status: statusFailed ? 500 : 200 });
+    const response = new Response(statusFailed ? "status unavailable" : JSON.stringify({ status, patch_id: "test-patch", active_job: activeJob, injections }), { status: statusFailed ? 500 : 200 });
     if (deferStatus) await new Promise<void>(resolve => { deferredStatus = resolve; });
     return response;
   }
@@ -500,6 +502,108 @@ test("apply interruption refreshes its original game and hides its recovery mess
   assertRecovery(true);
 });
 
+test("the result of a check belongs to its patch and its game", async () => {
+  reset("en"); selectSource();
+  await button(t("patch.verify")).props.onClick();
+  const shown = () => renderToStaticMarkup(render()).includes("verification retained");
+  assert.ok(shown());
+  selectGame("/other-game");
+  assert.ok(!shown());
+  selectGame("/game");
+  assert.ok(shown());
+  const zip = nodes(render()).find(node => node.type === "input" && node.props.placeholder === t("patch.zipPlaceholder"));
+  zip.props.onChange({ target: { value: "/another.zip" } });
+  assert.ok(!shown());
+});
+
+test("an install that still runs is shown again instead of offering a rollback", async () => {
+  reset("en"); selectSource();
+  activeJob = "live";
+  try {
+    await button(t("patch.refreshStatus")).props.onClick();
+    assertRecovery(false);
+    h.jobHandlers!.onProgress({ current: 3, total: 9, path: "data/a.json", phase: "" });
+    assert.ok(renderToStaticMarkup(render()).includes(t("patch.progress.counts", { current: 3, total: 9 })));
+    assert.ok(button(t("patch.cancelApply")));
+    // The stream is lost while the server goes on.
+    h.jobHandlers!.onClosed();
+    await settleApply();
+    assertRecovery(false);
+    assert.ok(renderToStaticMarkup(render()).includes(t("patch.stillInstalling")));
+    const lost = h.jobHandlers;
+    await button(t("patch.refreshStatus")).props.onClick();
+    assert.notEqual(h.jobHandlers, lost);
+    activeJob = undefined; status = "patched";
+    h.jobHandlers!.onDone({ report: {
+      patch_id: "late", patch_version: "1", replaced: 2, added: 1,
+      baseline: "Pristine", dry_run: false, forced: false, user_edits_overwritten: [], messages: [],
+    } });
+    await settleApply();
+    assert.ok(renderToStaticMarkup(render()).includes(t("patch.applied", { id: "late", version: "1" })));
+  } finally { activeJob = undefined; }
+});
+
+test("a page that is opened again shows the install, and its end is reported once", async () => {
+  reset("en"); selectSource();
+  await button(t("patch.applyBtn")).props.onClick();
+  const left = h.jobHandlers!;
+  h.values = []; h.runEffects = true; h.effectDeps = []; h.effects = [];
+  try {
+    await flushEffects();
+    assert.notEqual(h.jobHandlers, left);
+    assert.ok(button(t("patch.cancelApply")));
+    status = "not_patched";
+    for (const handlers of [left, h.jobHandlers!]) handlers.onError({ message: "patch apply interrupted — run rollback first: cancelled" });
+    await flushEffects();
+    assert.deepEqual(h.toasts, [["warning", t("patch.toast.applyCancelledSafe")]]);
+    assert.equal(h.logs.length, 1);
+  } finally { h.runEffects = false; h.effects = []; h.effectDeps = []; }
+});
+
+test("a lost connection during the first copies is no unknown state", async () => {
+  reset("en"); selectSource();
+  await button(t("patch.applyBtn")).props.onClick();
+  activeJob = "test-job"; status = "unknown";
+  h.jobHandlers!.onClosed();
+  await settleApply();
+  activeJob = undefined;
+  assert.deepEqual(h.toasts, [["warning", t("patch.stillInstalling")]]);
+});
+
+test("a second install is refused, and the first one is shown", async () => {
+  reset("en"); selectSource();
+  activeJob = "live"; applyStartFailed = true;
+  try {
+    await button(t("patch.applyBtn")).props.onClick();
+    assertRecovery(false);
+    assert.ok(button(t("patch.cancelApply")));
+  } finally { activeJob = undefined; }
+});
+
+test("a rollback without a patch says that nothing was undone", async () => {
+  for (const translated of [false, true]) {
+    reset("en");
+    status = "not_patched";
+    injections = translated ? [{ transaction_id: "one", mode: "direct" }] : [];
+    report = { restored: 0, deleted: 0, baseline: null as any, dry_run: false, messages: ["not patched"], aborted_edited: [], torn_deleted: [] };
+    button(t("patch.rollback")).props.onClick();
+    await rollbackConfirm().props.onConfirm();
+    assert.deepEqual(h.toasts, [translated
+      ? ["warning", t("patch.toast.rollbackInjection")] : ["info", t("patch.toast.rollbackNothing")]]);
+  }
+  injections = [];
+});
+
+test("a check of an installed patch warns when an update replaced its files", async () => {
+  reset("en"); selectSource();
+  statusDrift = { changed: ["data/a.json"], missing: [] };
+  verification = { outcome: "AlreadyApplied" as any };
+  try {
+    await button(t("patch.verify")).props.onClick();
+    assert.deepEqual(h.toasts, [["warning", t("patch.drift", { id: "first-patch", count: 1 })]]);
+  } finally { statusDrift = null; }
+});
+
 for (const locale of ["en", "es"] as const) test(`${locale} status names the files that changed after the patch was installed`, () => {
   setLocale(locale);
   const drift = { changed: ["data/a.json", "data/b.json"], missing: ["data/c.json"] };
@@ -644,6 +748,25 @@ async function flushEffects() {
     await new Promise(resolve => setTimeout(resolve, 0));
   }
 }
+
+test("the dialog without a project starts again each time it is opened", async () => {
+  reset("en");
+  h.values = []; h.runEffects = true; h.effectDeps = [];
+  renderOptions = { defaultGamePath: undefined };
+  const force = () => nodes(render()).find(node => node.type === "input" && node.props.type === "checkbox");
+  try {
+    await flushEffects();
+    force().props.onChange({ target: { checked: true } });
+    assert.equal(force().props.checked, true);
+    renderOptions = { defaultGamePath: undefined, open: false };
+    await flushEffects();
+    renderOptions = { defaultGamePath: undefined };
+    await flushEffects();
+    assert.equal(force().props.checked, false, "Force belonged to another game");
+  } finally {
+    h.runEffects = false; h.effects = []; h.effectDeps = []; renderOptions = {};
+  }
+});
 
 test("Pack starts empty for another game and keeps its fields for the same one", async () => {
   reset("en");

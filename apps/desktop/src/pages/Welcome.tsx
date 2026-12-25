@@ -201,7 +201,7 @@ export default function Welcome() {
 	} | null>(null);
 	const [selectedFormat, setSelectedFormat] = useState("auto");
 	const [opening, setOpening] = useState(false);
-	const [showPatchModal, setShowPatchModal] = useState(false);
+	const [showPatchModal, setShowPatchModal] = useState<boolean | null>(null);
 	const [recoveryPath, setRecoveryPath] = useState<string | null>(null);
 	const formatOverlayOpen = !!picker || !!openDbDraft;
 	const { dialogRef, dialogProps, titleProps } = useModalA11y({
@@ -748,7 +748,8 @@ export default function Welcome() {
 				<span>v{APP_VERSION}</span>
 			</footer>
 
-			{showPatchModal && (
+			{/* It stays after it is closed: an install in it goes on. */}
+			{showPatchModal !== null && (
 				<Suspense fallback={null}>
 					<PatchModal
 						open={showPatchModal}
