@@ -2104,7 +2104,10 @@ impl FormatPlugin for TyranoPlugin {
             // Prepare the archive and all unpacked payloads together. A later
             // installation failure must restore earlier payloads and header.
             if !replacements.is_empty() {
-                match tyrano_asar::rebuild_asar(&archive, &replacements) {
+                let rebuilt = tyrano_asar::rebuild_asar(&archive, &replacements);
+                // An open file cannot be replaced on every version of Windows.
+                drop(archive);
+                match rebuilt {
                     Ok(new_arch) => {
                         let mut outputs: Vec<(PathBuf, Vec<u8>)> = unpacked_writes
                             .into_iter()

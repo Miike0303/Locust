@@ -30,6 +30,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::util::PartReader;
+
 /// One file listed in the asar JSON tree.
 #[derive(Clone, Debug)]
 pub struct AsarEntry {
@@ -41,10 +43,11 @@ pub struct AsarEntry {
     pub unpacked: bool,
 }
 
-#[derive(Clone, Debug)]
+/// A member is only read when it is wanted: the archive can have gigabytes.
+#[derive(Debug)]
 pub struct AsarArchive {
     pub path: PathBuf,
-    pub data: Vec<u8>,
+    source: PartReader,
     /// Absolute file offset where payloads begin (`8 + header_pickle_size`).
     pub base_offset: u64,
     /// Parsed JSON header root object.
@@ -195,19 +198,31 @@ fn parse_offset(v: &Value, label: &str, path: &str) -> Result<u64, AsarError> {
 impl AsarArchive {
     pub fn open(path: &Path) -> Result<Self, AsarError> {
         let label = path.display().to_string();
-        let data = std::fs::read(path).map_err(|e| err(&label, format!("read failed: {e}")))?;
-        Self::from_bytes(path.to_path_buf(), data)
+        let file =
+            std::fs::File::open(path).map_err(|e| err(&label, format!("read failed: {e}")))?;
+        Self::from_reader(path.to_path_buf(), file)
     }
 
     pub fn from_bytes(path: PathBuf, data: Vec<u8>) -> Result<Self, AsarError> {
+        Self::from_reader(path, std::io::Cursor::new(data))
+    }
+
+    fn from_reader(
+        path: PathBuf,
+        reader: impl std::io::Read + std::io::Seek + Send + 'static,
+    ) -> Result<Self, AsarError> {
         let label = path.display().to_string();
-        if data.len() < 16 {
-            return Err(err(&label, "file too small for asar pickle header"));
-        }
-        let u0 = read_u32(&data, 0)?;
-        let header_pickle_size = read_u32(&data, 4)? as usize;
-        let _payload_size = read_u32(&data, 8)?;
-        let json_len = read_u32(&data, 12)? as usize;
+        let failed = |e: std::io::Error| err(&label, format!("read failed: {e}"));
+        let source = PartReader::new(reader).map_err(failed)?;
+        let size = source.size();
+        let head = source
+            .read(0, 16)
+            .map_err(failed)?
+            .ok_or_else(|| err(&label, "file too small for asar pickle header"))?;
+        let u0 = read_u32(&head, 0)?;
+        let header_pickle_size = read_u32(&head, 4)?;
+        let _payload_size = read_u32(&head, 8)?;
+        let json_len = read_u32(&head, 12)?;
 
         if u0 != 4 {
             return Err(err(
@@ -216,23 +231,19 @@ impl AsarArchive {
             ));
         }
 
-        let json_end = 16usize
-            .checked_add(json_len)
-            .ok_or_else(|| err(&label, "JSON length overflow"))?;
-        if json_end > data.len() {
-            return Err(err(&label, "JSON header truncated"));
-        }
-        let base_offset = 8usize
-            .checked_add(header_pickle_size)
-            .ok_or_else(|| err(&label, "base offset overflow"))?;
-        if base_offset > data.len() {
+        let json = source
+            .read(16, u64::from(json_len))
+            .map_err(failed)?
+            .ok_or_else(|| err(&label, "JSON header truncated"))?;
+        let base_offset = 8 + u64::from(header_pickle_size);
+        if base_offset > size {
             return Err(err(
                 &label,
                 format!("header pickle size {header_pickle_size} exceeds file"),
             ));
         }
 
-        let json_str = std::str::from_utf8(&data[16..json_end])
+        let json_str = std::str::from_utf8(&json)
             .map_err(|_| err(&label, "JSON header is not valid UTF-8"))?;
         let header: Value = serde_json::from_str(json_str)
             .map_err(|e| err(&label, format!("JSON parse failed: {e}")))?;
@@ -245,13 +256,13 @@ impl AsarArchive {
             if e.unpacked {
                 continue;
             }
-            let start = (base_offset as u64)
+            let start = base_offset
                 .checked_add(e.offset)
                 .ok_or_else(|| err(&label, format!("offset overflow for {}", e.path)))?;
             let end = start
                 .checked_add(e.size)
                 .ok_or_else(|| err(&label, format!("size overflow for {}", e.path)))?;
-            if end > data.len() as u64 {
+            if end > size {
                 return Err(err(
                     &label,
                     format!(
@@ -264,8 +275,8 @@ impl AsarArchive {
 
         Ok(Self {
             path,
-            data,
-            base_offset: base_offset as u64,
+            source,
+            base_offset,
             header,
             entries,
         })
@@ -322,12 +333,11 @@ impl AsarArchive {
         let start = self
             .base_offset
             .checked_add(entry.offset)
-            .ok_or_else(|| err(&label, "offset overflow"))? as usize;
-        let end = start
-            .checked_add(entry.size as usize)
-            .filter(|e| *e <= self.data.len())
-            .ok_or_else(|| err(&label, format!("payload OOB for {}", entry.path)))?;
-        Ok(self.data[start..end].to_vec())
+            .ok_or_else(|| err(&label, "offset overflow"))?;
+        self.source
+            .read(start, entry.size)
+            .map_err(|e| err(&label, format!("read failed: {}: {e}", entry.path)))?
+            .ok_or_else(|| err(&label, format!("payload OOB for {}", entry.path)))
     }
 
     pub fn scenario_ks_entries(&self) -> impl Iterator<Item = &AsarEntry> {
@@ -488,6 +498,11 @@ fn insert_file_node_map(
     go(files, &parts, offset, size, unpacked)
 }
 
+enum Payload<'a> {
+    New(&'a [u8]),
+    Original(&'a AsarEntry),
+}
+
 /// Rebuild asar: replace listed payloads (inner path → bytes). Untouched packed
 /// payloads are copied byte-identically. Modified nodes drop `"integrity"`.
 /// Unpacked replacements are written to disk by the caller (this only rebuilds
@@ -505,7 +520,12 @@ pub fn rebuild_asar(
 
     // Assign new offsets and sizes for packed files; copy or replace payloads.
     let mut cursor: u64 = 0;
-    let mut blobs: Vec<Vec<u8>> = Vec::new();
+    let mut payloads: Vec<Payload> = Vec::new();
+    let entries: HashMap<&str, &AsarEntry> = original
+        .entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
     for p in &mut plan {
         if p.unpacked {
             if let Some(new) = replacements.get(&p.path) {
@@ -516,23 +536,24 @@ pub fn rebuild_asar(
         }
         let payload = if let Some(new) = replacements.get(&p.path) {
             p.modified = true;
-            p.new_size = Some(new.len() as u64);
-            new.clone()
+            Payload::New(new)
         } else {
             // Byte-identical copy from original archive.
-            let e = original
-                .entries
-                .iter()
-                .find(|e| e.path == p.path)
+            let entry = entries
+                .get(p.path.as_str())
                 .ok_or_else(|| err(&label, format!("missing original entry {}", p.path)))?;
-            original.read_entry(e)?
+            Payload::Original(entry)
+        };
+        let size = match payload {
+            Payload::New(new) => new.len() as u64,
+            Payload::Original(entry) => entry.size,
         };
         p.new_offset = Some(cursor);
-        p.new_size = Some(payload.len() as u64);
+        p.new_size = Some(size);
         cursor = cursor
-            .checked_add(payload.len() as u64)
+            .checked_add(size)
             .ok_or_else(|| err(&label, "payload offset overflow"))?;
-        blobs.push(payload);
+        payloads.push(payload);
     }
 
     // Patch JSON tree
@@ -543,11 +564,19 @@ pub fn rebuild_asar(
     let header_pickle = pickle_write_string(&json);
     let size_pickle = pickle_write_u32(header_pickle.len() as u32);
 
-    let mut out = Vec::with_capacity(size_pickle.len() + header_pickle.len() + cursor as usize);
+    let mut out = Vec::new();
+    usize::try_from(cursor)
+        .ok()
+        .and_then(|size| size.checked_add(size_pickle.len() + header_pickle.len()))
+        .and_then(|size| out.try_reserve_exact(size).ok())
+        .ok_or_else(|| err(&label, "not enough memory for the new archive"))?;
     out.extend_from_slice(&size_pickle);
     out.extend_from_slice(&header_pickle);
-    for b in blobs {
-        out.extend_from_slice(&b);
+    for payload in payloads {
+        match payload {
+            Payload::New(new) => out.extend_from_slice(new),
+            Payload::Original(entry) => out.extend_from_slice(&original.read_entry(entry)?),
+        }
     }
     Ok(out)
 }
@@ -660,6 +689,24 @@ mod tests {
         let mut bytes = pickle_write_u32(pickle.len() as u32);
         bytes.extend(pickle);
         bytes
+    }
+
+    #[test]
+    fn only_the_header_and_the_wanted_member_are_read() {
+        let files = [
+            ("data/bgm/long.ogg".to_string(), vec![7u8; 4 << 20]),
+            ("data/scenario/first.ks".to_string(), b"hello".to_vec()),
+        ];
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = crate::util::CountingReader {
+            bytes: std::io::Cursor::new(write_asar(&files).unwrap()),
+            read: read.clone(),
+        };
+        let archive = AsarArchive::from_reader(PathBuf::from("app.asar"), source).unwrap();
+        let script = archive.scenario_ks_entries().next().unwrap();
+        assert_eq!(archive.read_entry(script).unwrap(), b"hello");
+        let small = read.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(small < 4096, "{small} bytes were read");
     }
 
     #[test]
