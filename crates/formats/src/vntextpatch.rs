@@ -232,6 +232,11 @@ impl FormatPlugin for VnTextPatchPlugin {
                     entry.tags = vec![if key == "name" { "name" } else { "dialogue" }.to_string()];
                     if key == "message" {
                         entry.context = speaker.map(|s| s.to_string());
+                        if let Some(name) = speaker.filter(|name| !name.trim().is_empty()) {
+                            entry
+                                .metadata
+                                .insert("speaker".into(), serde_json::json!(name));
+                        }
                     }
                     entries.push(entry);
                 }
