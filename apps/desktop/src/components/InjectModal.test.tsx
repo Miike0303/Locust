@@ -745,6 +745,16 @@ for (const locale of ["en", "es"] as const) {
   });
 }
 
+test("a copy that was cut short is explained apart from a finished one", async () => {
+  reset("en", "replace");
+  const reason = 'injection error: output copy is unfinished: "/out/Game-es"; Locust was stopped while it made this copy; if you played it, keep its saved games, then rename or delete the folder and inject again';
+  injectExtra = { languages_processed: [], languages_failed: [["es", reason]], reports: {}, backup_id: "" };
+  await runInject("replace");
+  const message = t("api.error.copyUnfinished" as never, { path: "/out/Game-es" });
+  assert.match(message, /Game-es/);
+  assert.ok(text(render()).includes(message));
+});
+
 for (const mode of ["direct", "add", "replace"] as const) {
   test(`es: ${mode} inject activity details and result mode use the Spanish catalog`, async () => {
     reset("es", mode);

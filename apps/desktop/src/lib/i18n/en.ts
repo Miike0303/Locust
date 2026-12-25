@@ -1693,6 +1693,7 @@ export const en = {
   "api.error.fontPatchNoTranslations": "The current project has no translated text. Translate entries before generating a font patch.",
   "api.error.fontPatchPatchedGame": "Select a clean game copy or roll back its installed patch before generating a font patch.",
   "api.error.outputPathExists": "The output file already exists. Choose a new file name.",
+  "api.error.copyUnfinished": "The translated copy \"{path}\" is incomplete because Locust was stopped while creating it. If you played it, keep its saved games first. Then rename or delete that folder and inject again.",
   "api.error.copyExists": "The translated copy \"{path}\" already exists. It may contain your saved games, so Locust does not replace it. Rename or delete it, or choose another output folder.",
   "api.error.injectedFileChanged": "The file {file} changed after the last injection, so nothing was written. If you updated the game, move its whole folder away, put the new version in its place, open it again and inject. Otherwise restore the backup of that injection first.",
   "api.error.copyInsideGame": "The output folder is inside the game. Choose a folder outside it, for example the one that contains the game.",

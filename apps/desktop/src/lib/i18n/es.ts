@@ -1664,6 +1664,7 @@ export const es: Record<keyof typeof en, string> = {
   "api.error.fontPatchNoTranslations": "El proyecto actual no tiene texto traducido. Traduzca entradas antes de generar un parche de fuentes.",
   "api.error.fontPatchPatchedGame": "Seleccione una copia limpia del juego o revierta su parche instalado antes de generar un parche de fuentes.",
   "api.error.outputPathExists": "El archivo de salida ya existe. Elija un nombre de archivo nuevo.",
+  "api.error.copyUnfinished": "La copia traducida \"{path}\" está incompleta: Locust se detuvo mientras la creaba. Si jugó con ella, guarde antes sus partidas. Después cambie el nombre de esa carpeta o elimínela y vuelva a inyectar.",
   "api.error.copyExists": "La copia traducida \"{path}\" ya existe. Puede contener sus partidas guardadas, por eso Locust no la reemplaza. Cámbiele el nombre, elimínela o elija otra carpeta de salida.",
   "api.error.injectedFileChanged": "El archivo {file} cambió después de la última inyección, así que no se escribió nada. Si actualizó el juego, mueva toda su carpeta a otro lugar, ponga la versión nueva en su sitio, ábrala de nuevo e inyecte. Si no, restaure antes la copia de seguridad de esa inyección.",
   "api.error.copyInsideGame": "La carpeta de salida está dentro del juego. Elija una carpeta fuera de él, por ejemplo la que contiene el juego.",
