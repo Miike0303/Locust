@@ -36,12 +36,14 @@ function ProjectTranslationMemory({ projectScope }: { projectScope: string | nul
     queryKey: ["tm-stats", projectScope],
     queryFn: ({ signal }) => getTranslationMemoryStats(signal),
     enabled: projectScope !== null,
+    refetchOnMount: "always",
   });
 
   const langPairsQuery = useQuery({
     queryKey: ["tm-lang-pairs", projectScope],
     queryFn: ({ signal }) => getTranslationMemoryLangPairs(signal),
     enabled: projectScope !== null,
+    refetchOnMount: "always",
   });
 
   const entriesQuery = useQuery({

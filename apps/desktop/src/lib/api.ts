@@ -1,4 +1,4 @@
-import { trackTranslationWrite } from "./translationWrites";
+import { trackTranslationWrite, trackValidation } from "./translationWrites";
 import { IS_TAURI } from "./runtime";
 import { refreshGameState } from "./queryClient";
 import { invoke } from "@tauri-apps/api/core";
@@ -792,10 +792,14 @@ export const registerLang = (params: RegisterLangParams): Promise<RegisterLangRe
     ? tauriInvoke("register_lang", { params })
     : request("/register-lang", { method: "POST", body: JSON.stringify(params) });
 
-export const validate = (): Promise<ValidationResponse> =>
-  IS_TAURI
-    ? tauriInvoke("run_validation")
-    : request("/validate", { method: "POST" });
+export const validate = async (): Promise<ValidationResponse> => {
+  const checked = trackValidation();
+  const report = await (IS_TAURI
+    ? tauriInvoke<ValidationResponse>("run_validation")
+    : request<ValidationResponse>("/validate", { method: "POST" }));
+  await checked();
+  return report;
+};
 
 export const getGlossary = (langPair: string): Promise<GlossaryEntry[]> =>
   IS_TAURI

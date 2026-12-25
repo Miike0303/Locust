@@ -83,7 +83,7 @@ test("project invalidation scopes all editor and dashboard data by the complete 
   const keys = (key: string) => [
     ["strings", {}, key], ["strings", { offset: 50 }, key], ["string", "row", key],
     ...["stats", "file-stats", "current-project", "translation-runs", "injection-status",
-      "validation-issues", "validation-summary", "string-history"].map(family => [family, key]),
+      "validation-issues", "validation-summary", "string-history", "speakers"].map(family => [family, key]),
   ];
   const own = keys(scope);
   const untouched = [
@@ -185,7 +185,7 @@ for (const status of ["fetching", "paused"] as const) {
     const scope = '["/game.db","/game","renpy"]';
     const keys = [["strings", {}, scope], ["string", "row", scope],
       ...["stats", "file-stats", "current-project", "translation-runs", "injection-status",
-        "validation-issues", "validation-summary", "string-history"].map(family => [family, scope])];
+        "validation-issues", "validation-summary", "string-history", "speakers"].map(family => [family, scope])];
     const other = ["validation-summary", "other project"];
     const unsubscribes: (() => void)[] = [];
     const pending: Promise<unknown>[] = [];

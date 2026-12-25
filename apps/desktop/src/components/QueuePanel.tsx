@@ -335,7 +335,8 @@ export default function QueuePanel() {
 							<button
 								type="button"
 								onClick={clearCompleted}
-								className="text-caption text-text-muted hover:text-text focus:outline-none focus:ring-2 focus:ring-accent-fg rounded px-1"
+								disabled={isRunning}
+								className="text-caption text-text-muted hover:text-text disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-accent-fg rounded px-1"
 							>
 								{t("queue.clearCompleted", { count: doneCount })}
 							</button>
@@ -767,12 +768,12 @@ function QueueItemRow({
 					</div>
 				)}
 			</div>
-			{!disabled && item.status === "pending" && (
+			{item.status === "pending" && (
 				<div className="flex items-center gap-0.5 shrink-0">
 					<button
 						type="button"
 						onClick={onMoveUp}
-						disabled={index === 0}
+						disabled={disabled || index === 0}
 						aria-label={`${t("queue.moveUp")}: ${item.projectName}`}
 						className="p-1 text-text-muted hover:text-text disabled:opacity-30 focus:outline-none focus:ring-2 focus:ring-accent-fg rounded"
 					>
@@ -781,7 +782,7 @@ function QueueItemRow({
 					<button
 						type="button"
 						onClick={onMoveDown}
-						disabled={index === total - 1}
+						disabled={disabled || index === total - 1}
 						aria-label={`${t("queue.moveDown")}: ${item.projectName}`}
 						className="p-1 text-text-muted hover:text-text disabled:opacity-30 focus:outline-none focus:ring-2 focus:ring-accent-fg rounded"
 					>

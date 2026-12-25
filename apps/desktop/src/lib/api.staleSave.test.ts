@@ -91,6 +91,23 @@ for (const tauri of [true, false]) {
       assert.equal(queryClient.getQueryCache().find({ queryKey: editKey })?.gcTime, Infinity);
     } finally { Date.now = now; queryClient.clear(); }
   });
+  test(`${transport}: every check counts for the project that was open when it began`, async () => {
+    h.setTauri(tauri); h.reject = false; h.response = { validation: { issues_found: 0 } };
+    useProjectStore.getState().setProject(project);
+    queryClient.clear();
+    const old = [["validation-issues", projectKey, null, false, 0], ["validation-summary", projectKey]];
+    for (const key of old) queryClient.setQueryData(key, "from before");
+    const running = api.validate();
+    useProjectStore.getState().setProject({ ...project, database_path: "/other.db" });
+    await running;
+    assert.ok(queryClient.getQueryData<number>(qaLastRunKey(projectKey))! > 0);
+    for (const key of old) assert.equal(queryClient.getQueryData(key), undefined, "never shown as the result of this check");
+    assert.equal(queryClient.getQueryData(qaLastRunKey(draftProjectKey(useProjectStore.getState().project!))), undefined);
+    queryClient.clear();
+    h.reject = true;
+    await assert.rejects(api.validate());
+    assert.equal(queryClient.getQueryData(qaLastRunKey(projectKey)), undefined);
+  });
   test(`${transport}: failed writes and status-only approval leave validation current`, async () => {
     h.setTauri(tauri); h.reject = true; h.response = undefined;
     useProjectStore.getState().setProject(project);
