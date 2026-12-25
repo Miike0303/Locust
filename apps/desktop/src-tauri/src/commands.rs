@@ -665,8 +665,10 @@ async fn apply_export_translations(
     if entries.is_empty() {
         return Err("no entries to export".into());
     }
-    let source = if format == "tmx" {
-        source_lang.ok_or("missing field `source_lang`")?
+    let source = if let Some(source) = source_lang.filter(|_| format != "po") {
+        source
+    } else if format == "tmx" {
+        return Err("missing field `source_lang`".into());
     } else {
         let default_source = s.config.read().await.default_source_lang.clone();
         s.db.resolve_export_source_lang(&lang, &default_source)
@@ -2264,6 +2266,38 @@ mod tests {
         drop(reopened);
         std::fs::remove_file(&project).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_xliff_names_the_source_language_that_the_user_chose() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = locust_server::create_test_state_with_db(&dir.path().join("project.locust.db"));
+        *state.current_project.write().await = Some(ProjectInfo::default());
+        state.config.write().await.default_source_lang = "auto".into();
+        state
+            .db
+            .save_entries(&[translated_entry("hello", "Hello", "Hola")])
+            .unwrap();
+        for (chosen, source) in [(None, "auto"), (Some("en"), "en")] {
+            let output = dir.path().join(format!("{source}.xliff"));
+            apply_export_translations(
+                &state,
+                "xliff".into(),
+                "es".into(),
+                output.to_string_lossy().into_owned(),
+                None,
+                None,
+                chosen.map(str::to_string),
+                None,
+            )
+            .await
+            .unwrap();
+            let catalog = std::fs::read_to_string(&output).unwrap();
+            assert!(
+                catalog.contains(&format!("source-language=\"{source}\"")),
+                "{catalog}"
+            );
+        }
     }
 
     #[tokio::test]

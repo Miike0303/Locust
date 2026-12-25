@@ -237,7 +237,7 @@ pub(crate) struct ExportLanguageQuery {
     lang: String,
 }
 
-/// A suggested project language for the TMX selector, never an implicit TMX input.
+/// A suggested project language for the selector, never an implicit TMX input.
 pub(crate) async fn export_source_language(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ExportLanguageQuery>,
@@ -381,11 +381,16 @@ pub(crate) async fn export_xliff(
     if entries.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "no entries to export"));
     }
-    let config = state.config.read().await;
-    let source = state
-        .db
-        .resolve_export_source_lang(&q.lang, &config.default_source_lang)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let source = match q.source_lang {
+        Some(source) => source,
+        None => {
+            let config = state.config.read().await;
+            state
+                .db
+                .resolve_export_source_lang(&q.lang, &config.default_source_lang)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        }
+    };
     let xliff = export::export_xliff(&entries, &source, &q.lang);
     Ok((
         StatusCode::OK,

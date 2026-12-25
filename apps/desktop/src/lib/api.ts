@@ -841,7 +841,8 @@ function exportQuery(lang: string, scope: ExportScope, sourceLang?: string, expe
 }
 
 export const exportPo = (lang: string, scope: ExportScope = {}, expectedDatabase?: string) => requestText(`/export/po?${exportQuery(lang, scope, undefined, expectedDatabase)}`);
-export const exportXliff = (lang: string, scope: ExportScope = {}, expectedDatabase?: string) => requestText(`/export/xliff?${exportQuery(lang, scope, undefined, expectedDatabase)}`);
+export const exportXliff = (lang: string, scope: ExportScope = {}, expectedDatabase?: string, sourceLang?: string) =>
+  requestText(`/export/xliff?${exportQuery(lang, scope, sourceLang, expectedDatabase)}`);
 export const exportTmx = (sourceLang: string, lang: string, scope: ExportScope = {}, expectedDatabase?: string) =>
   requestText(`/export/tmx?${exportQuery(lang, scope, sourceLang, expectedDatabase)}`);
 export const getExportSourceLanguage = (lang: string) =>
@@ -965,12 +966,12 @@ export async function exportTranslations(
   if (IS_TAURI) {
     if (!path) throw new Error("path required for Tauri export");
     return tauriInvoke<ExportResult>("export_translations", {
-      format, lang, path, ...scope, ...(format === "tmx" ? { sourceLang } : {}),
+      format, lang, path, ...scope, ...(format === "po" || sourceLang === undefined ? {} : { sourceLang }),
       ...(expectedDatabase === undefined ? {} : { expectedDatabase }),
     });
   }
   const text = format === "po" ? await exportPo(lang, scope, expectedDatabase)
-    : format === "tmx" ? await exportTmx(sourceLang!, lang, scope, expectedDatabase) : await exportXliff(lang, scope, expectedDatabase);
+    : format === "tmx" ? await exportTmx(sourceLang!, lang, scope, expectedDatabase) : await exportXliff(lang, scope, expectedDatabase, sourceLang);
   const filename = path?.split(/[/\\]/).pop() || `translation_${lang}.${format}`;
   const blob = new Blob([text], {
     type: format === "po" ? "text/plain;charset=utf-8" : "application/xml;charset=utf-8",
