@@ -975,6 +975,15 @@ impl Database {
                 params![status_str, entry_id, expected_translation.is_some(), expected_translation.flatten()],
             )?;
             let outcome = if n > 0 {
+                if status == StringStatus::Pending {
+                    // The user wants another text: the memory must not offer this one.
+                    let (source, rejected): (String, Option<String>) = tx.query_row(
+                        "SELECT source, translation FROM strings WHERE id = ?1",
+                        [&entry_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    correct_memory(&tx, &source, rejected.as_deref(), "")?;
+                }
                 TranslationSaveOutcome::Updated
             } else if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM strings WHERE id = ?1)",
