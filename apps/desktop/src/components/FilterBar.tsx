@@ -69,12 +69,13 @@ export default function FilterBar({ total, showing }: FilterBarProps) {
 	const commitFilePath = () => {
 		const patch = filePathFilterPatch(filePathDraft);
 		setFilePathDraft(patch.file_path || "");
-		setFilter(patch);
+		// Tab passes through the field: only a new value goes back to the first page.
+		if (patch.file_path !== filter.file_path) setFilter(patch);
 	};
 	const commitTag = () => {
 		const patch = tagFilterPatch(tagDraft);
 		setTagDraft(patch.tag || "");
-		setFilter(patch);
+		if (patch.tag !== filter.tag) setFilter(patch);
 	};
 	const handleFacetKeyDown = (
 		event: KeyboardEvent<HTMLInputElement>,

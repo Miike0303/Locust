@@ -333,6 +333,37 @@ for (const locale of ["en", "es"] as const) {
   });
 }
 
+test("Escape keeps a translation that arrived while the cell was open", () => {
+  const draftKey = drafts.draftEntryKey(projectKey, entries[1].id);
+  const draft = () => drafts.useDraftStore.getState().drafts[draftKey];
+  const original = entries[1].translation;
+  try {
+    for (const typed of ["never", "before", "after"]) {
+      entries[1].translation = original;
+      const view = inlineHarness();
+      view.click();
+      view.input();
+      if (typed === "before") view.change("Typed");
+      entries[1].translation = "Arrived";
+      view.input();
+      if (typed === "after") view.change("Typed");
+      view.press("Escape");
+      assert.equal(draft(), undefined, typed);
+      assert.equal(view.input(), undefined);
+    }
+    // An earlier draft of the user is still what Escape returns to.
+    drafts.editDraft(draftKey, "Earlier draft", "Arrived");
+    const view = inlineHarness();
+    view.click();
+    view.change("Typed");
+    view.press("Escape");
+    assert.equal(draft().text, "Earlier draft");
+    assert.deepEqual(h.writes, []);
+  } finally {
+    entries[1].translation = original;
+  }
+});
+
 test("pointer inline entry stays independent of row selection; cancelling a fresh edit clears its draft", () => {
   const view = inlineHarness();
   view.click();
