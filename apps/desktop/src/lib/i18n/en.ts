@@ -1209,7 +1209,7 @@ export const en = {
   "inject.warnings": "Warnings",
   "inject.lettersWithoutFont": "None of the font files in the game folder has these characters: {letters}. The game may show squares, or another font. In Editor → Validate you can check the fonts.",
   "inject.recoveryOriginals": "Recovery originals retained",
-  "inject.recoveryOriginalsHint": "Injection completed. Verified original files remain in this folder.",
+  "inject.recoveryOriginalsHint": "Injection completed. The verified files that it replaced stay in this folder, at least until the next injection.",
   "inject.recordingIssues": "Patch recording",
   "inject.recordingNothing": "{lang}: nothing was recorded — packing a patch will refuse until an inject writes files.",
   "inject.recordingKept": "{lang}: kept the previous recording from {at} (this run wrote no files).",

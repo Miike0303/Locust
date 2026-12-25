@@ -1390,6 +1390,52 @@ fn an_injection_reports_its_steps() {
 }
 
 #[test]
+fn only_replaced_outputs_of_locust_are_not_kept() {
+    let outer = fixture();
+    let root = outer.path().join("game");
+    let inject = |text: &'static [u8]| {
+        run(
+            &root,
+            "fixture",
+            None,
+            || Ok(()),
+            |work, selected| {
+                let report = plugin(work, selected)?;
+                fs::write(work.join("data/a.bin"), text)?;
+                Ok(report)
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        // The next one creates these again.
+        fs::remove_dir_all(root.join("new")).unwrap();
+        fs::remove_dir(root.join("empty")).unwrap();
+        newest_operation(&root)
+    };
+    let kept = |directory: &Path| -> Vec<Vec<u8>> {
+        let mut files: Vec<_> = fs::read_dir(directory.join("originals"))
+            .unwrap()
+            .map(|file| fs::read(file.unwrap().path()).unwrap())
+            .collect();
+        files.sort();
+        files
+    };
+    let first = inject(b"first");
+    let originals = kept(&first);
+    assert!(originals.contains(&b"original payload".to_vec()));
+    let second = inject(b"second");
+    assert_eq!(kept(&second), [b"first"]);
+    // The user changes the file between two injections.
+    fs::write(root.join("data/a.bin"), b"my own edit").unwrap();
+    let third = inject(b"third");
+    assert_eq!(kept(&third), [b"my own edit"]);
+    inject(b"fourth");
+    assert_eq!(kept(&first), originals);
+    assert!(kept(&second).is_empty());
+    assert_eq!(kept(&third), [b"my own edit"]);
+}
+
+#[test]
 fn a_changed_file_is_moved_out_of_the_working_copy() {
     let outer = fixture();
     let root = outer.path().join("game");

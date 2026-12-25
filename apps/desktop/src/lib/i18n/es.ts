@@ -1189,7 +1189,7 @@ export const es: Record<keyof typeof en, string> = {
   "inject.warnings": "Advertencias",
   "inject.lettersWithoutFont": "Ninguno de los archivos de fuente de la carpeta del juego tiene estos caracteres: {letters}. El juego puede mostrar cuadros u otra fuente. En Editor → Validar puede revisar las fuentes.",
   "inject.recoveryOriginals": "Originales de recuperación conservados",
-  "inject.recoveryOriginalsHint": "La inyección terminó. Se conservan los archivos originales verificados en esta carpeta.",
+  "inject.recoveryOriginalsHint": "La inyección terminó. Los archivos verificados que reemplazó se conservan en esta carpeta, al menos hasta la próxima inyección.",
   "inject.recordingIssues": "Registro para parche",
   "inject.recordingNothing": "{lang}: no se registró nada — empaquetar un parche fallará hasta que una inyección escriba archivos.",
   "inject.recordingKept": "{lang}: se conservó el registro anterior de {at} (esta ejecución no escribió archivos).",

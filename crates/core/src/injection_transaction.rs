@@ -1812,7 +1812,40 @@ fn remove_earlier_copies(root: &Path) -> Result<()> {
             tracing::warn!("copies of an earlier injection stay in {operation:?}: {e}");
         }
     }
+    // What an injection replaced is often the output of the one before. Each
+    // correction of a translation would keep another copy of a large archive.
+    let mut outputs = BTreeSet::new();
+    for generation in committed_generations(root)? {
+        // Histories of older versions have no dates, so their order is not known.
+        if generation.plan.prepared_at.is_none() {
+            continue;
+        }
+        for (index, change) in generation.plan.files.iter().enumerate() {
+            let key = output_key(&safe_game_rel(&change.path)?);
+            if let Some(original) = &change.original {
+                if outputs.contains(&(key, original.sha256.clone(), original.size)) {
+                    if let Err(e) = remove_original(&generation.directory, index) {
+                        let operation = &generation.directory;
+                        tracing::warn!("a replaced output stays in {operation:?}: {e}");
+                    }
+                }
+            }
+        }
+        for change in &generation.plan.files {
+            let key = output_key(&safe_game_rel(&change.path)?);
+            outputs.insert((key, change.result.sha256.clone(), change.result.size));
+        }
+    }
     Ok(())
+}
+
+fn remove_original(directory: &Path, index: usize) -> Result<()> {
+    let relative = Path::new("originals").join(index.to_string());
+    ensure_no_links(directory, &relative)?;
+    match fs::remove_file(directory.join(relative)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
