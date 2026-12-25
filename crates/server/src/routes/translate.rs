@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, mpsc};
 use super::jobs::{cancel_job, upgrade_job_ws};
 use crate::{
     err, publish_sequenced_job_event as publish_job_event, try_project_operation, ApiError,
-    AppState, JobKind, JobState, PROJECT_BUSY_MESSAGE, TRANSLATION_IN_FLIGHT_MESSAGE,
+    AppState, JobKind, JobState, ProjectRead, PROJECT_BUSY_MESSAGE, TRANSLATION_IN_FLIGHT_MESSAGE,
 };
 
 #[derive(Deserialize)]
@@ -51,7 +51,7 @@ pub(crate) async fn translate_estimate(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TranslateEstimateRequest>,
 ) -> Result<Json<TranslateEstimateResponse>, ApiError> {
-    let _exclusive = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
+    let read = ProjectRead::begin(&state)?;
     if state.current_project.read().await.is_none() {
         return Err(err(StatusCode::BAD_REQUEST, "no project open"));
     }
@@ -83,7 +83,7 @@ pub(crate) async fn translate_estimate(
         .estimate_cost(source_bytes, &options.target_lang)
         .await
         .filter(|cost| cost.is_finite() && *cost >= 0.0);
-    Ok(Json(TranslateEstimateResponse {
+    let estimate = TranslateEstimateResponse {
         provider_id: req.provider_id,
         effective_model: provider.effective_model().map(str::to_owned),
         context_window: policy.and_then(|p| p.context_window).map(|n| n.to_string()),
@@ -95,7 +95,8 @@ pub(crate) async fn translate_estimate(
         estimated_cost_usd,
         cost_known: estimated_cost_usd.is_some(),
         approximate: true,
-    }))
+    };
+    read.finish(&state, Json(estimate))
 }
 
 #[derive(Serialize)]
@@ -1007,8 +1008,8 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            try_project_operation(&state).is_err(),
-            "estimate owns the reservation while awaiting provider cost"
+            try_project_operation(&state).is_ok(),
+            "a row can be saved while the provider calculates the cost"
         );
         // Closing a dialog does not guarantee its HTTP estimate has finished.
         // Memory must remain readable both during and after that request.
@@ -1019,10 +1020,7 @@ mod tests {
             .unwrap();
         release.notify_one();
         assert_eq!(request.await.unwrap().status(), StatusCode::OK);
-        assert!(
-            try_project_operation(&state).is_ok(),
-            "estimate releases its reservation"
-        );
+        assert!(try_project_operation(&state).is_ok());
         assert!(
             state.active_jobs.is_empty(),
             "dialog reads do not start background jobs"
@@ -1042,7 +1040,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn estimate_http_temporary_reservation_and_empty_project() {
+    async fn estimate_http_reserves_nothing_and_accepts_an_empty_project() {
         let (url, _server, state) = setup_with_state().await;
         mark_project_open(&state).await;
         let before = estimate_snapshot(&url, &state).await;
@@ -1065,7 +1063,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
-        // The async estimator holds only the project reservation, never the registry lock.
+        // The async estimator holds neither the project nor the registry lock.
         let registry = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             state.provider_registry.write(),
@@ -1073,13 +1071,7 @@ mod tests {
         .await
         .unwrap();
         drop(registry);
-        let blocked = client()
-            .post(format!("{url}/api/translate/start"))
-            .json(&serde_json::json!({"provider_id":"mock", "options":estimate_options()}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        assert!(try_project_operation(&state).is_ok());
         assert_eq!(estimate_snapshot(&url, &state).await, before);
         release.notify_one();
         let response = request.await.unwrap();
@@ -1090,6 +1082,32 @@ mod tests {
         assert_eq!(*provider.calls.lock().unwrap(), [(0, "es".into())]);
         assert_eq!(estimate_snapshot(&url, &state).await, before);
         assert!(try_project_operation(&state).is_ok());
+    }
+
+    #[tokio::test]
+    async fn estimate_http_refuses_a_result_of_a_project_that_was_replaced() {
+        let (url, _server, state) = setup_with_state().await;
+        mark_project_open(&state).await;
+        let provider = Arc::new(EstimateProvider {
+            model: None,
+            policy: None,
+            cost: None,
+            calls: Default::default(),
+            gate: Some(Default::default()),
+        });
+        let mut registry = state.provider_registry.write().await;
+        registry.register(provider.clone());
+        drop(registry);
+        let request = tokio::spawn(async move { estimate_post(&url, estimate_options()).await });
+        let (entered, release) = provider.gate.as_ref().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let _close_db = CloseDbOnDrop(state.clone());
+        state.db.reopen(&other.path().join("other.db")).unwrap();
+        release.notify_one();
+        assert_eq!(request.await.unwrap().status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

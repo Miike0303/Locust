@@ -788,7 +788,7 @@ async fn guard_local_client(
 // ─── Router ────────────────────────────────────────────────────────────────
 
 /// Request body cap for catalog imports (PO/XLIFF/TMX text sent by the browser UI)
-/// and for bulk row edits. A whole project outgrows axum's 2 MB default; every
+/// and for lists of rows (bulk edits, scoped translations). A whole project outgrows axum's 2 MB default; every
 /// other route keeps it.
 pub const IMPORT_BODY_LIMIT: usize = 64 << 20;
 
@@ -830,8 +830,14 @@ pub fn create_router_with_origins(state: Arc<AppState>, origins: OriginPolicy) -
         .route("/api/stats/files", get(get_file_stats))
         .route("/api/runs", get(list_translation_runs))
         .route("/api/jobs/active", get(routes::jobs::active_jobs))
-        .route("/api/translate/start", post(translate_start))
-        .route("/api/translate/estimate", post(translate_estimate))
+        .route(
+            "/api/translate/start",
+            post(translate_start).layer(import_body_limit()),
+        )
+        .route(
+            "/api/translate/estimate",
+            post(translate_estimate).layer(import_body_limit()),
+        )
         .route("/api/translate/cancel/:job_id", post(translate_cancel))
         .route("/api/translate/ws/:job_id", get(translate_ws))
         .route("/api/inject", post(inject))
@@ -1328,11 +1334,15 @@ mod tests {
             .send()
             .await;
         assert!(!too_large(raw), "/api/import/po");
-        // Search and replace sends every changed row at once.
-        assert!(
-            !too_large(post("/api/strings/batch", 3 << 20).await),
-            "/api/strings/batch"
-        );
+        // Search and replace sends every changed row at once, and a translation of
+        // selected or failed rows sends all their ids.
+        for path in [
+            "/api/strings/batch",
+            "/api/translate/start",
+            "/api/translate/estimate",
+        ] {
+            assert!(!too_large(post(path, 3 << 20).await), "{path}");
+        }
         // The import limit itself still applies.
         assert!(too_large(
             post("/api/import/po/preview", IMPORT_BODY_LIMIT + 1).await

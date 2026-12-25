@@ -410,8 +410,30 @@ impl Database {
             )));
         }
 
+        if let Some(folder) = output.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        // Claims the name: only a file that this pivot created may be removed.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)?;
+        let written = self.write_pivot(output, &pivoted);
+        if written.is_err() {
+            // The next try refuses a file that exists, and half a project opens as one.
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(super::connection::sqlite_sidecar(output, suffix));
+            }
+        }
+        Ok(PivotResult {
+            database_path: output.to_string_lossy().into_owned(),
+            entries: written?,
+        })
+    }
+
+    fn write_pivot(&self, output: &Path, pivoted: &[StringEntry]) -> Result<usize> {
         let out_db = Database::open(output)?;
-        let count = out_db.save_entries(&pivoted)?;
+        let count = out_db.save_entries(pivoted)?;
         {
             let conn = lock_connection(&self.conn);
             let mut stmt = conn.prepare("SELECT key, value FROM project_metadata")?;
@@ -423,10 +445,7 @@ impl Database {
                 out_db.set_project_metadata(&key, &serde_json::from_str(&value)?)?;
             }
         }
-        Ok(PivotResult {
-            database_path: output.to_string_lossy().into_owned(),
-            entries: count,
-        })
+        Ok(count)
     }
 
     /// Count packable translations without materializing entries or originals.
