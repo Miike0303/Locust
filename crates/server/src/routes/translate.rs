@@ -75,12 +75,12 @@ pub(crate) async fn translate_estimate(
     let entries = options
         .pending_entries(&state.db)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let (entry_count, source_bytes) = entries.iter().fold((0, 0), |(count, bytes), entry| {
-        (count + 1, bytes + entry.source.len())
-    });
-    // Match the manager's existing len()-based estimator input (UTF-8 bytes).
+    let entry_count = entries.len();
+    let source_bytes = entries.iter().map(|entry| entry.source.len()).sum();
+    // Providers charge a Japanese letter as one, not as its three bytes.
+    let source_chars = entries.iter().map(|e| e.source.chars().count()).sum();
     let estimated_cost_usd = provider
-        .estimate_cost(source_bytes, &options.target_lang)
+        .estimate_cost(source_chars, &options.target_lang)
         .await
         .filter(|cost| cost.is_finite() && *cost >= 0.0);
     let estimate = TranslateEstimateResponse {
@@ -586,8 +586,8 @@ mod tests {
         async fn health_check(&self) -> locust_core::Result<()> {
             panic!("estimate must not check health")
         }
-        async fn estimate_cost(&self, bytes: usize, target: &str) -> Option<f64> {
-            self.calls.lock().unwrap().push((bytes, target.into()));
+        async fn estimate_cost(&self, chars: usize, target: &str) -> Option<f64> {
+            self.calls.lock().unwrap().push((chars, target.into()));
             if let Some((entered, release)) = &self.gate {
                 entered.notify_one();
                 release.notified().await;
@@ -643,7 +643,7 @@ mod tests {
         assert_eq!(body["source_bytes"], "日本語".len());
         assert_eq!(
             *provider.calls.lock().unwrap(),
-            [("日本語".len(), "es".into())]
+            [("日本語".chars().count(), "es".into())]
         );
         options["entry_ids"] = serde_json::json!([]);
         let body: serde_json::Value = estimate_post(&url, options).await.json().await.unwrap();
@@ -886,7 +886,7 @@ mod tests {
             );
             assert_eq!(
                 *provider.calls.lock().unwrap(),
-                [(11, "es".into())],
+                [(4, "es".into())],
                 "{label}"
             );
             assert_eq!(estimate_snapshot(&url, &state).await, before, "{label}");
