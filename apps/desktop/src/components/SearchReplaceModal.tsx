@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import clsx from "clsx";
 import { X, Replace, AlertCircle } from "lucide-react";
 import { batchPatchStrings, getStrings, type StringEntry } from "../lib/api";
@@ -76,9 +76,11 @@ export default function SearchReplaceModal({
 		outdated: number;
 		samples: { id: string; before: string; after: string }[];
 	} | null>(null);
+	const findRef = useRef<HTMLInputElement>(null);
 	const { dialogRef, dialogProps, titleProps } = useModalA11y({
 		open,
 		ownEscape: false,
+		initialFocusRef: findRef,
 	});
 
 	if (!open) return null;
@@ -232,6 +234,8 @@ export default function SearchReplaceModal({
 						<Replace size={18} /> {t("replace.title")}
 					</h2>
 					<button
+						type="button"
+						aria-label={t("common.close")}
 						onClick={onClose}
 						className="text-text-muted hover:text-text"
 					>
@@ -241,8 +245,10 @@ export default function SearchReplaceModal({
 
 				<div className="flex-1 min-h-0 overflow-y-auto p-6 space-y-3">
 					<div>
-						<label className="text-body font-medium">{t("replace.find")}</label>
+						<label htmlFor="replace-find" className="text-body font-medium">{t("replace.find")}</label>
 						<input
+							id="replace-find"
+							ref={findRef}
 							value={find}
 							onChange={(e) => {
 								setFind(e.target.value);
@@ -250,12 +256,12 @@ export default function SearchReplaceModal({
 							}}
 							className="mt-1 w-full p-2 border border-border rounded bg-surface text-body text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg font-mono"
 							placeholder={t("replace.findPlaceholder")}
-							autoFocus
 						/>
 					</div>
 					<div>
-						<label className="text-body font-medium">{t("replace.replaceWith")}</label>
+						<label htmlFor="replace-with" className="text-body font-medium">{t("replace.replaceWith")}</label>
 						<input
+							id="replace-with"
 							value={replace}
 							onChange={(e) => {
 								setReplace(e.target.value);

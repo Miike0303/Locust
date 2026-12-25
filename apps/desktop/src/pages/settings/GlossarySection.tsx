@@ -211,8 +211,9 @@ export default function GlossarySection() {
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end border border-border bg-surface rounded-xl p-5">
         <div>
-          <label className="text-body font-medium">{t("settings.glossary.langPair")}</label>
+          <label htmlFor="glossary-pair" className="text-body font-medium">{t("settings.glossary.langPair")}</label>
           <input
+            id="glossary-pair"
             value={langPairOverride ?? configPair}
             onChange={(e) => setLangPairOverride(e.target.value)}
             placeholder="ja-en"
@@ -220,10 +221,11 @@ export default function GlossarySection() {
           />
         </div>
         <div className="sm:col-span-2 relative">
-          <label className="text-body font-medium">{t("settings.glossary.filter")}</label>
+          <label htmlFor="glossary-filter" className="text-body font-medium">{t("settings.glossary.filter")}</label>
           <div className="relative mt-1">
             <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-text-muted" />
             <input
+              id="glossary-filter"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               placeholder={t("settings.glossary.filterPlaceholder")}

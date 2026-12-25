@@ -95,9 +95,10 @@ export default function PatchPackTab({
 	return (
 		<>
 			<div>
-				<label className="text-body font-medium">{t("patch.outputZip")}</label>
+				<label htmlFor="patch-output" className="text-body font-medium">{t("patch.outputZip")}</label>
 				<div className="flex gap-2 mt-1">
 					<input
+						id="patch-output"
 						value={outputPath}
 						onChange={(e) => setOutputPath(e.target.value)}
 						placeholder={t("patch.outputPlaceholder")}
@@ -114,8 +115,9 @@ export default function PatchPackTab({
 			</div>
 
 			<div>
-				<label className="text-body font-medium">{t("patch.languages")}</label>
+				<label htmlFor="patch-languages" className="text-body font-medium">{t("patch.languages")}</label>
 				<input
+					id="patch-languages"
 					value={languages}
 					onChange={(e) => setLanguages(e.target.value)}
 					placeholder={t("patch.languagesPlaceholder")}
@@ -196,10 +198,11 @@ export default function PatchPackTab({
 			</label>
 
 			<div>
-			<label className="text-body font-medium">{t("patch.pristinePath")}</label>
+			<label htmlFor="patch-pristine" className="text-body font-medium">{t("patch.pristinePath")}</label>
 			{pristine && (pristineRecordings.some(lang => isPackLangSelected(languages, lang)) || (initialBackupId && gamePath.trim() === defaultGamePath?.trim())) && !pristinePath.trim() && <p className="mt-1 text-caption text-success">{t("patch.injectionBackup")}</p>}
 				<div className="flex gap-2 mt-1">
 					<input
+						id="patch-pristine"
 						value={pristinePath}
 						onChange={(e) => {
 							const value = e.target.value;

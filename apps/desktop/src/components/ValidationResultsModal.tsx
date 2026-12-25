@@ -221,6 +221,8 @@ export default function ValidationResultsModal({
 						</h2>
 					</div>
 					<button
+						type="button"
+						aria-label={t("common.close")}
 						onClick={onClose}
 						className="text-text-muted hover:text-text"
 					>
