@@ -226,6 +226,10 @@ assert.equal(
 	"No se pudo detectar el formato del juego.",
 );
 assert.equal(
+	localizeApiError("422: the texts of this game are inside its encrypted archive; unpack it into the game folder and move the archive out"),
+	"Los textos de este juego están dentro de su archivo cifrado (Game.rgss3a, .rgss2a o .rgssad). Desempaquételo en la carpeta del juego con otra herramienta, saque el archivo de la carpeta y vuelva a abrir el juego.",
+);
+assert.equal(
 	localizeApiError("format not found: wolf-rpg"),
 	"Formato no encontrado: wolf-rpg",
 );
@@ -585,6 +589,12 @@ const batch3Errors: readonly {
 		body: "unsupported format: format not detected",
 		es: "No se pudo detectar el formato del juego. Compruebe la carpeta o el archivo seleccionado, o seleccione el formato manualmente.",
 		nearMiss: "unsupported format: format not detected for this file",
+	},
+	{
+		name: "encrypted RPG Maker archive",
+		body: "unsupported format: the texts of this game are inside its encrypted archive; unpack it into the game folder and move the archive out",
+		es: "Los textos de este juego están dentro de su archivo cifrado (Game.rgss3a, .rgss2a o .rgssad). Desempaquételo en la carpeta del juego con otra herramienta, saque el archivo de la carpeta y vuelva a abrir el juego.",
+		nearMiss: "unsupported format: the texts of this game are inside its encrypted archive",
 	},
 	{
 		name: "existing pivot output",

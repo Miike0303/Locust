@@ -1797,6 +1797,51 @@ fn strip_marshal_ext(filename: &str) -> &str {
         .unwrap_or(filename)
 }
 
+/// The encrypted archive of the game. While it is there, the engine reads the data
+/// inside it and not the files of `Data`.
+fn encrypted_archive(game: &Path) -> Option<String> {
+    let names = std::fs::read_dir(game).ok()?.flatten();
+    names
+        .filter(|entry| {
+            entry.path().extension().is_some_and(|extension| {
+                ["rgss3a", "rgss2a", "rgssad"]
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            })
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .min()
+}
+
+fn archive_warning(game: &Path) -> Option<String> {
+    encrypted_archive(game).map(|name| {
+        format!(
+            "{name} was in the game folder when Locust read it. While it is there, RPG \
+             Maker shows its original texts and not the translation: move it out."
+        )
+    })
+}
+
+/// The error of a game whose texts are only in its archive.
+fn refuse_packed_game(game: &Path) -> Result<()> {
+    let has_data = find_capital_data_dir(game).is_some_and(|data| has_marshal_files(&data));
+    if has_data || encrypted_archive(game).is_none() {
+        return Ok(());
+    }
+    // The app recognizes this text (`apiError.ts`).
+    Err(LocustError::UnsupportedFormat(
+        "the texts of this game are inside its encrypted archive; unpack it into the game folder and move the archive out".into(),
+    ))
+}
+
+fn has_marshal_files(data_dir: &Path) -> bool {
+    std::fs::read_dir(data_dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(is_marshal_ext))
+    })
+}
+
 impl FormatPlugin for RpgMakerVxaPlugin {
     fn id(&self) -> &str {
         "rpgmaker-vxa"
@@ -1820,16 +1865,9 @@ impl FormatPlugin for RpgMakerVxaPlugin {
 
     fn detect(&self, path: &Path) -> bool {
         if path.is_dir() {
-            if let Some(data_dir) = find_capital_data_dir(path) {
-                return std::fs::read_dir(&data_dir)
-                    .map(|entries| {
-                        entries
-                            .filter_map(|e| e.ok())
-                            .any(|e| e.path().extension().is_some_and(is_marshal_ext))
-                    })
-                    .unwrap_or(false);
-            }
-            return false;
+            // A packed game is detected, so that `extract` tells what to do with it.
+            return find_capital_data_dir(path).is_some_and(|data| has_marshal_files(&data))
+                || encrypted_archive(path).is_some();
         }
         if path.is_file() {
             return path.extension().is_some_and(is_marshal_ext);
@@ -1853,6 +1891,7 @@ impl FormatPlugin for RpgMakerVxaPlugin {
             return Ok(Self::extract_root(&filename, &root, path));
         }
 
+        refuse_packed_game(path)?;
         let data_dir = find_capital_data_dir(path).ok_or_else(|| LocustError::ParseError {
             file: path.display().to_string(),
             message: "could not find Data directory".to_string(),
@@ -1886,8 +1925,10 @@ impl FormatPlugin for RpgMakerVxaPlugin {
                 }
             }
         }
+        let complete = warnings.is_empty();
+        warnings.extend(archive_warning(path));
         Ok(Extraction {
-            complete: warnings.is_empty(),
+            complete,
             entries: all,
             warnings,
         })
@@ -1920,6 +1961,8 @@ impl RpgMakerVxaPlugin {
         let mut files_written: Vec<PathBuf> = Vec::new();
         let mut skip_reasons = std::collections::BTreeMap::new();
         let mut warnings = Vec::new();
+        refuse_packed_game(path)?;
+        warnings.extend(archive_warning(path));
 
         let mut by_file: HashMap<String, Vec<&StringEntry>> = HashMap::new();
         for entry in entries {
@@ -3297,6 +3340,41 @@ mod tests {
             .find(|e| e.id == "Actors.rvdata2#1#@name")
             .unwrap();
         assert_eq!(hero.source, "TranslatedHero");
+    }
+
+    #[test]
+    fn an_encrypted_archive_beside_the_data_is_reported() {
+        let plugin = RpgMakerVxaPlugin::new();
+        for name in ["Game.rgss3a", "GAME.RGSS2A", "Game.rgssad"] {
+            let guard = create_vxa_fixture();
+            let game = guard.path();
+            assert!(plugin.extract_with_diagnostics(game).unwrap().complete);
+            fs::write(game.join(name), b"RGSSAD").unwrap();
+            // The rows are all there, with a warning.
+            let extraction = plugin.extract_with_diagnostics(game).unwrap();
+            assert!(extraction.complete);
+            assert!(extraction.warnings.iter().any(|text| text.contains(name)));
+            let mut entries = extraction.entries;
+            entries[0].translation = Some("Otro".into());
+            let report = plugin.inject(game, &entries).unwrap();
+            assert_eq!(report.strings_written, 1);
+            assert!(report.warnings.iter().any(|text| text.contains(name)));
+
+            // Without the data, the message tells what to do.
+            fs::remove_dir_all(game.join("Data")).unwrap();
+            for data in [false, true] {
+                if data {
+                    fs::create_dir(game.join("Data")).unwrap();
+                }
+                assert!(plugin.detect(game));
+                let error = plugin.extract(game).unwrap_err().to_string();
+                assert!(error.contains("encrypted archive"), "{error}");
+                let refused = plugin.inject(game, &entries).unwrap_err().to_string();
+                assert_eq!(refused, error);
+            }
+            fs::remove_file(game.join(name)).unwrap();
+            assert!(!plugin.detect(game));
+        }
     }
 
     #[test]

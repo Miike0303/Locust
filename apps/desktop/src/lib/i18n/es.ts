@@ -1625,6 +1625,7 @@ export const es: Record<keyof typeof en, string> = {
   "api.error.noStrings": "Este proyecto no tiene cadenas — abra un juego y extraiga primero.",
   "api.error.importEmpty": "El archivo de importación está vacío.",
   "api.error.gameFormatUndetected": "No se pudo detectar el formato del juego. Compruebe la carpeta o el archivo seleccionado, o seleccione el formato manualmente.",
+  "api.error.encryptedArchive": "Los textos de este juego están dentro de su archivo cifrado (Game.rgss3a, .rgss2a o .rgssad). Desempaquételo en la carpeta del juego con otra herramienta, saque el archivo de la carpeta y vuelva a abrir el juego.",
   "api.error.pivotOutputExists": "Ya existe un archivo en el destino del proyecto puente. Elija otro nombre o ubicación para guardar la nueva base de datos.",
   "api.error.invalidProjectDatabase": "El archivo seleccionado no es una base de datos de proyecto de Locust válida. Seleccione el archivo .locust.db del proyecto.",
   "api.error.patchManifestCorrupt": "El manifiesto del parche está dañado o no es válido. Vuelva a descargar el parche o solicite una copia válida a su autor.",
