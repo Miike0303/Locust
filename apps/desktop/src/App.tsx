@@ -7,6 +7,7 @@ import GameSourceDialog from "./components/GameSourceDialog";
 import { ResumeProjectDialogHost } from "./components/ResumeProjectDialog";
 import { getConfig, getCurrentProject } from "./lib/api";
 import { restoreBootAppearance } from "./lib/appBoot";
+import { resumeRunningTranslation } from "./lib/resumeTranslation";
 import { useProjectStore } from "./stores/projectStore";
 
 const Welcome = lazy(() => import("./pages/Welcome"));
@@ -29,6 +30,7 @@ export default function App() {
           if (p && !useProjectStore.getState().project) {
             useProjectStore.getState().setProject(p);
           }
+          return resumeRunningTranslation();
         })
         .catch(() => { /* no server or no open project — stay on Welcome */ });
     }
