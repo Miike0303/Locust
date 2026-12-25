@@ -155,6 +155,7 @@ export default function PatchModal({
 		phase: string;
 	} | null>(null);
 	const applyUnsubRef = useRef<(() => void) | null>(null);
+	const packFieldsGame = useRef(defaultGamePath);
 	const applyJobIdRef = useRef<string | null>(null);
 	const applyFinishedRef = useRef(false);
 	const applyCancelRequestedRef = useRef(false);
@@ -170,6 +171,21 @@ export default function PatchModal({
 	useEffect(() => {
 		if (!open) return;
 		if (applyJobIdRef.current) return;
+		if (packFieldsGame.current !== defaultGamePath) {
+			// These describe the previous game: its patch would be replaced.
+			packFieldsGame.current = defaultGamePath;
+			setOutputPath("");
+			setEntryPathOverride(null);
+			rjEdited.current = false;
+			setRjCode("");
+			setGameVersion("");
+			setPackResult(null);
+			setForce(false);
+			setConfirmLegacy(false);
+			setDryRun(false);
+			setVerify(null);
+			setApplyResult(null);
+		}
 		setPackGamePath(defaultGamePath ?? "");
 		setApplyGamePath(defaultGamePathIsFile ? "" : defaultGamePath ?? "");
 		setRecordings([]);
@@ -229,13 +245,8 @@ export default function PatchModal({
 		if (!allowPack && tab === "pack") setTab("apply");
 	}, [allowPack, tab]);
 
-	useEffect(
-		() => () => {
-			applyUnsubRef.current?.();
-			applyUnsubRef.current = null;
-		},
-		[],
-	);
+	// Nothing is unsubscribed when the page changes: a job that writes to the game
+	// goes on, and its result must still reach the user. Its handlers end it.
 
 	const resolvedSource = resolvePatchSource(zipPath, zipUrl);
 	const sourceOk = patchSourceReady(resolvedSource);
