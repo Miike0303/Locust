@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use locust_formats::{kirikiri_xp3, tyrano_nw::NwArchive, yuris_ypf};
 
 // Exercise the private shared implementation without expanding the public API.
+#[allow(dead_code)]
 #[path = "../src/util.rs"]
 mod util;
 

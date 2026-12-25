@@ -11,12 +11,13 @@
 //! CxDec / Hxv4 / name-stripped archives; rewriting base archives (inject writes
 //! `patch.xp3` only).
 
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 use tracing::warn;
 
 pub use crate::util::adler32;
-use crate::util::{inflate_zlib_bounded, read_bounded, MAX_ENTRY_DECODED};
+use crate::util::{inflate_zlib_bounded, read_bounded, PartReader, MAX_ENTRY_DECODED};
 
 /// XP3 magic: `XP3\r\n \n\x1a\x8b\x67\x01`
 pub const XP3_MAGIC: &[u8; 11] = &[
@@ -27,6 +28,7 @@ pub const XP3_MAGIC: &[u8; 11] = &[
 /// and the real index offset is stored at absolute file offset 0x20.
 const V2_INDEX_MARKER: u64 = 0x17;
 const V2_REAL_INDEX_OFFSET_POS: usize = 0x20;
+const HEADER_SIZE: usize = V2_REAL_INDEX_OFFSET_POS + 8;
 
 // Chunk type tags as little-endian u32 of ASCII "File", "info", "segm", "adlr"
 const TAG_FILE: u32 = 0x656C_6946; // "File"
@@ -66,12 +68,12 @@ impl Xp3Segment {
     }
 }
 
-/// Parsed archive with index entries; holds the raw bytes for segment reads.
-#[derive(Clone, Debug)]
+/// Parsed archive with index entries. A member is only read when it is wanted.
+#[derive(Debug)]
 pub struct Xp3Archive {
     pub path: PathBuf,
-    pub data: Vec<u8>,
     pub entries: Vec<Xp3Entry>,
+    source: PartReader,
 }
 
 #[derive(Debug)]
@@ -141,6 +143,11 @@ fn push_u64(out: &mut Vec<u8>, v: u64) {
 /// the first field is `0x17`. A small v1 archive can also have its index there: then
 /// that place has an index flag, 0 or 1, where v2 has `0x80`.
 pub fn resolve_index_offset(data: &[u8], label: &str) -> Result<u64, Xp3Error> {
+    index_offset(data, data.len() as u64, label)
+}
+
+/// `data` has at least the first [`HEADER_SIZE`] bytes of an archive of `size` bytes.
+fn index_offset(data: &[u8], size: u64, label: &str) -> Result<u64, Xp3Error> {
     if data.len() < XP3_MAGIC.len() + 8 {
         return Err(err(label, "file too small for XP3 header"));
     }
@@ -157,7 +164,7 @@ pub fn resolve_index_offset(data: &[u8], label: &str) -> Result<u64, Xp3Error> {
             ));
         }
         let real = read_u64(data, V2_REAL_INDEX_OFFSET_POS)?;
-        if real < data.len() as u64 && real > V2_REAL_INDEX_OFFSET_POS as u64 {
+        if real < size && real > V2_REAL_INDEX_OFFSET_POS as u64 {
             return Ok(real);
         }
         return Err(err(
@@ -165,7 +172,7 @@ pub fn resolve_index_offset(data: &[u8], label: &str) -> Result<u64, Xp3Error> {
             format!("XP3 v2 real index offset out of range: {real}"),
         ));
     }
-    if first as usize >= data.len() {
+    if first >= size {
         return Err(err(
             label,
             format!("XP3 index offset out of range: {first}"),
@@ -174,38 +181,32 @@ pub fn resolve_index_offset(data: &[u8], label: &str) -> Result<u64, Xp3Error> {
     Ok(first)
 }
 
-/// Decode the index blob starting at `index_offset` (flag + sizes + payload).
-pub fn decode_index_blob(data: &[u8], index_offset: u64, label: &str) -> Result<Vec<u8>, Xp3Error> {
-    let off = index_offset as usize;
-    if off >= data.len() {
-        return Err(err(label, "index offset past EOF"));
-    }
-    let flag = data[off];
+/// Decode the index blob starting at `off` (flag + sizes + payload).
+fn read_index(source: &PartReader, off: u64, label: &str) -> Result<Vec<u8>, Xp3Error> {
+    let read = |offset, size, missing: &str| match source.read(offset, size) {
+        Ok(bytes) => bytes.ok_or_else(|| err(label, missing)),
+        Err(e) => Err(err(label, format!("read failed: {e}"))),
+    };
+    let flag = read(off, 1, "index offset past EOF")?[0];
     match flag {
         0 => {
             // raw: u64 size + bytes
-            let size = read_u64(data, off + 1)?;
+            let size = read_u64(&read(off + 1, 8, "truncated u64")?, 0)?;
             if size > MAX_ENTRY_DECODED {
                 return Err(err(label, "raw index exceeds decoded limit"));
             }
-            let size = usize::try_from(size).map_err(|_| err(label, "index size overflow"))?;
-            let start = off + 1 + 8;
-            let end = start
-                .checked_add(size)
-                .filter(|&e| e <= data.len())
-                .ok_or_else(|| err(label, "raw index size exceeds file"))?;
-            Ok(data[start..end].to_vec())
+            read(off + 1 + 8, size, "raw index size exceeds file")
         }
         1 => {
             // zlib: u64 compressed + u64 uncompressed + stream
-            let comp_size = read_u64(data, off + 1)? as usize;
-            let uncomp_size = read_u64(data, off + 1 + 8)?;
-            let start = off + 1 + 16;
-            if start.checked_add(comp_size).is_none_or(|e| e > data.len()) {
-                return Err(err(label, "zlib index size exceeds file"));
+            let sizes = read(off + 1, 16, "truncated u64")?;
+            let comp_size = read_u64(&sizes, 0)?;
+            let uncomp_size = read_u64(&sizes, 8)?;
+            if comp_size > MAX_ENTRY_DECODED {
+                return Err(err(label, "zlib index exceeds limit"));
             }
-            let compressed = &data[start..start + comp_size];
-            let plain = inflate_zlib_bounded(compressed, None, MAX_ENTRY_DECODED)
+            let compressed = read(off + 1 + 16, comp_size, "zlib index size exceeds file")?;
+            let plain = inflate_zlib_bounded(&compressed, None, MAX_ENTRY_DECODED)
                 .map_err(|e| err(label, format!("failed to inflate zlib index: {e}")))?;
             if uncomp_size != 0 && plain.len() as u64 != uncomp_size {
                 warn!(
@@ -335,27 +336,44 @@ fn parse_file_chunk(body: &[u8], label: &str) -> Result<Xp3Entry, Xp3Error> {
 
 impl Xp3Archive {
     pub fn open(path: &Path) -> Result<Self, Xp3Error> {
-        let label = path.display().to_string();
-        let data = std::fs::read(path).map_err(|e| err(&label, format!("read failed: {e}")))?;
-        Self::from_bytes(path.to_path_buf(), data)
+        let file = std::fs::File::open(path)
+            .map_err(|e| err(&path.display().to_string(), format!("read failed: {e}")))?;
+        Self::from_reader(path.to_path_buf(), file)
     }
 
     pub fn from_bytes(path: PathBuf, data: Vec<u8>) -> Result<Self, Xp3Error> {
+        Self::from_reader(path, std::io::Cursor::new(data))
+    }
+
+    fn from_reader(
+        path: PathBuf,
+        reader: impl Read + Seek + Send + 'static,
+    ) -> Result<Self, Xp3Error> {
         let label = path.display().to_string();
-        let index_off = resolve_index_offset(&data, &label)?;
-        let index = decode_index_blob(&data, index_off, &label)?;
+        let failed = |e: std::io::Error| err(&label, format!("read failed: {e}"));
+        let source = PartReader::new(reader).map_err(failed)?;
+        let size = source.size();
+        let header = source
+            .read(0, size.min(HEADER_SIZE as u64))
+            .map_err(failed)?
+            .unwrap_or_default();
+        let offset = index_offset(&header, size, &label)?;
+        let index = read_index(&source, offset, &label)?;
         let entries = parse_index_entries(&index, &label)?;
         Ok(Self {
             path,
-            data,
             entries,
+            source,
         })
     }
 
     /// Read and concatenate all segments for an entry. Adler mismatch → warn only.
     pub fn read_entry(&self, entry: &Xp3Entry) -> Result<Vec<u8>, Xp3Error> {
         let label = self.path.display().to_string();
+        // Many segments can name the same bytes, so what is read has a limit too.
+        let packed = |total: u64, seg: &Xp3Segment| total.saturating_add(seg.packed_size);
         if entry.orig_size > MAX_ENTRY_DECODED
+            || entry.segments.iter().fold(0, packed) > MAX_ENTRY_DECODED
             || entry
                 .segments
                 .iter()
@@ -365,23 +383,16 @@ impl Xp3Archive {
         }
         let mut out = Vec::new();
         for seg in &entry.segments {
-            let start = seg.offset as usize;
-            let packed = seg.packed_size as usize;
-            if start
-                .checked_add(packed)
-                .is_none_or(|e| e > self.data.len())
-            {
-                return Err(err(
-                    &label,
-                    format!("segment for {} out of range", entry.name),
-                ));
-            }
-            let slice = &self.data[start..start + packed];
+            let packed = self
+                .source
+                .read(seg.offset, seg.packed_size)
+                .map_err(|e| err(&label, format!("read failed: {}: {e}", entry.name)))?
+                .ok_or_else(|| err(&label, format!("segment for {} out of range", entry.name)))?;
             let remaining = MAX_ENTRY_DECODED - out.len() as u64;
             let plain = if seg.is_zlib() {
-                inflate_zlib_bounded(slice, None, remaining)
+                inflate_zlib_bounded(&packed, None, remaining)
             } else {
-                read_bounded(slice, None, remaining)
+                read_bounded(packed.as_slice(), None, remaining)
             }
             .map_err(|e| err(&label, format!("decode segment for {}: {e}", entry.name)))?;
             if plain.len() as u64 != seg.orig_size {
@@ -772,6 +783,52 @@ mod tests {
         assert_eq!(adler32(b""), 1);
         // zlib adler32("Wikipedia") == 0x11E60398
         assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+    }
+
+    #[test]
+    fn only_the_index_and_the_wanted_member_are_read() {
+        let files = vec![
+            ("voice.bin".to_string(), vec![7u8; 4 << 20], false),
+            ("first.ks".to_string(), b"hello".to_vec(), false),
+        ];
+        let bytes = write_xp3_custom(&files).unwrap();
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = crate::util::CountingReader {
+            bytes: std::io::Cursor::new(bytes),
+            read: read.clone(),
+        };
+        let archive = Xp3Archive::from_reader(PathBuf::from("big.xp3"), source).unwrap();
+        assert_eq!(archive.read_entry(&archive.entries[1]).unwrap(), b"hello");
+        let small = read.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(small < 4096, "{small} bytes were read");
+        assert_eq!(
+            archive.read_entry(&archive.entries[0]).unwrap().len(),
+            4 << 20
+        );
+    }
+
+    #[test]
+    fn a_file_that_became_shorter_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data.xp3");
+        let files = vec![("first.ks".to_string(), vec![b'a'; 100], false)];
+        let bytes = write_xp3_custom(&files).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let archive = Xp3Archive::open(&path).unwrap();
+        std::fs::write(&path, &bytes[..50]).unwrap();
+        let error = archive.read_entry(&archive.entries[0]).unwrap_err();
+        assert!(error.message.contains("read failed"), "{error}");
+    }
+
+    #[test]
+    fn segments_that_name_more_than_the_limit_together_are_not_read() {
+        let bytes = write_xp3(&[("a.ks".into(), b"text".to_vec())]).unwrap();
+        let archive = Xp3Archive::from_bytes("a.xp3".into(), bytes).unwrap();
+        let mut entry = archive.entries[0].clone();
+        entry.segments[0].packed_size = MAX_ENTRY_DECODED / 2;
+        entry.segments = vec![entry.segments[0].clone(); 3];
+        let error = archive.read_entry(&entry).unwrap_err().to_string();
+        assert!(error.contains("exceeds decoded limit"), "{error}");
     }
 
     #[test]
