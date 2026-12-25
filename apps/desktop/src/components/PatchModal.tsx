@@ -50,6 +50,8 @@ interface PatchModalProps {
 	initialZipPath?: string;
 	/** Exact pre-injection backup, scoped to defaultGamePath. */
 	initialBackupId?: string;
+	/** The language that was just injected. */
+	initialLanguage?: string;
 	/** Open on Apply or Pack (e.g. after direct inject). */
 	initialTab?: Tab;
 	/** Called after apply/rollback refresh so ambient indicators can update. */
@@ -68,6 +70,7 @@ export default function PatchModal({
 	defaultGamePathIsFile = false,
 	initialZipPath,
 	initialBackupId,
+	initialLanguage,
 	initialTab = "apply",
 	onPatchStateChanged,
 	allowPack = true,
@@ -182,6 +185,7 @@ export default function PatchModal({
 			rjEdited.current = false;
 			setRjCode("");
 			setGameVersion("");
+			setDetectId(true);
 			setPackResult(null);
 			setForce(false);
 			setConfirmLegacy(false);
@@ -214,7 +218,7 @@ export default function PatchModal({
 				setRecordingRoots(rec.roots ?? {});
 				setPristineRecordings(rec.pristine_languages ?? []);
 				setLanguages((prev) =>
-					preferredPackLang(rec.languages, cfg.default_target_lang, prev),
+					preferredPackLang(rec.languages, cfg.default_target_lang, prev, initialLanguage),
 				);
 			})
 			.catch(() => {
@@ -223,7 +227,7 @@ export default function PatchModal({
 				setPristineRecordings([]);
 			});
 		return () => { cancelled = true; };
-	}, [open, defaultGamePath, defaultGamePathIsFile, initialZipPath, initialBackupId, initialTab, allowPack]);
+	}, [open, defaultGamePath, defaultGamePathIsFile, initialZipPath, initialBackupId, initialLanguage, initialTab, allowPack]);
 
 	useEffect(() => {
 		const root = recordingRoots[languages.trim()];

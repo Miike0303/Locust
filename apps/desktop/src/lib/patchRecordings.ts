@@ -31,7 +31,9 @@ export function preferredPackLang(
 	recordings: RecordedLang[],
 	configTarget: string | undefined,
 	current: string,
+	injected?: string,
 ): string {
+	if (injected && recordings.includes(injected)) return injected;
 	if (current.trim()) return current;
 	if (configTarget && recordings.some((r) => r === configTarget)) {
 		return configTarget;

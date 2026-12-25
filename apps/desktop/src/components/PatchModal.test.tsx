@@ -8,6 +8,7 @@ import { after, test } from "node:test";
 import { registerHooks } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { setLocale, t } from "../lib/i18n/index.ts";
+import { localizeApiError } from "../lib/apiError.ts";
 import * as a11y from "../lib/modalA11y.ts";
 import type { PatchVerifyResult } from "../lib/api.ts";
 
@@ -724,6 +725,42 @@ test("a patch job that is still running reports its end after the dialog is gone
   } finally {
     h.runEffects = false; h.effects = []; h.effectDeps = []; renderOptions = {};
   }
+});
+
+test("Pack does not detect a DLsite code that the user removed", async () => {
+  reset("en");
+  try {
+    h.values = []; h.runEffects = true; h.effectDeps = [];
+    renderOptions = { defaultGamePath: "/game", initialTab: "pack", allowPack: true };
+    await flushEffects();
+    const field = (placeholder: string) => nodes(render()).find(node => node.type === "input" && node.props.placeholder === placeholder);
+    field(t("patch.outputPlaceholder")).props.onChange({ target: { value: "/patch.zip" } });
+    const pack = async () => {
+      await button(t("patch.packBtn"), 1).props.onClick();
+      return [...calls].reverse().find(call => call.url.endsWith("/patch/pack"))!.body;
+    };
+    assert.equal((await pack()).detect_id, true);
+    const code = nodes(nodes(render()).find(node => node.type === "label" && text(node).startsWith(t("patch.publish.rjCode")))).find(node => node.type === "input");
+    code.props.onChange({ target: { value: "" } });
+    const { detect_id, rj_code } = await pack();
+    assert.deepEqual([detect_id, rj_code], [false, undefined]);
+  } finally {
+    h.runEffects = false; h.effects = []; h.effectDeps = []; renderOptions = {};
+  }
+});
+
+test("a refused patch names the box that allows it", () => {
+  for (const [raw, key] of [
+    ["legacy patch requires explicit confirmation: zip has no locust-patch.json — pass --confirm-legacy to apply", "patch.verify.unconfirmedLegacy"],
+    ["legacy patch requires explicit confirmation: structural-tier patch (no original hashes) requires --confirm-legacy or --force", "patch.verify.unconfirmed"],
+    ["patch verification failed: dry-run cannot preview a patch transition that requires rollback; no files changed. Run verify to inspect the incoming version, or apply without dry-run when ready to replace the installed patch.", "api.error.patchDryRunReplaces"],
+  ] as const) {
+    for (const locale of ["en", "es"] as const) {
+      setLocale(locale);
+      assert.equal(localizeApiError(raw), t(key));
+    }
+  }
+  setLocale("en");
 });
 
 test("Pack includes the original hashes by default only when their backup is recorded", async () => {

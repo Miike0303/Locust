@@ -42,5 +42,8 @@ assert.equal(preferredPackLang(["es", "fr"], "fr", ""), "fr");
 assert.equal(preferredPackLang(["es", "fr"], "de", ""), "");
 assert.equal(preferredPackLang(["es"], "fr", "kept"), "kept");
 assert.equal(preferredPackLang([null], undefined, ""), "");
+// The language that was just injected wins, if it is recorded.
+assert.equal(preferredPackLang(["es", "es-MX"], "es", "es", "es-MX"), "es-MX");
+assert.equal(preferredPackLang(["es"], "es", "", "es-MX"), "es");
 
 console.log("patchRecordings.test.ts: ok");

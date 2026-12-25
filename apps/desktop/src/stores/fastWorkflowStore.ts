@@ -4,7 +4,7 @@ import {
   openProjectDb, patchPack, patchStatus, patchVerify, runPivot, startTranslation, validate, validationKindLabel,
   type ProjectInfo, type ProgressEventCompleted,
 } from "../lib/api";
-import { isCopyRefusal } from "../lib/apiError";
+import { isCopyRefusal, isPackRefusal } from "../lib/apiError";
 import {
   canResumeFastWorkflow, createFastWorkflowReceipt, readFastWorkflowReceipt,
   hasUncertainWorkflowWrite, runFastWorkflow, writeFastWorkflowReceipt,
@@ -287,13 +287,13 @@ async function translateStage(
   return { jobId: ownedJobId, providerCompleted: true, spentUsd };
 }
 
-async function recordingRoot(receipt: FastWorkflowReceipt): Promise<string> {
+async function recordingOf(receipt: FastWorkflowReceipt): Promise<{ root: string; originals: boolean }> {
   assertScope(receipt);
   const recordings = await getPatchRecordings();
   assertScope(receipt);
   const root = recordings.roots?.[receipt.options.targetLang];
   if (!recordings.languages.includes(receipt.options.targetLang) || !root) throw failure("reconcileBlocked");
-  return root;
+  return { root, originals: !!recordings.pristine_languages?.includes(receipt.options.targetLang) };
 }
 
 /** Adapts the pure stage runner to the existing desktop HTTP/Tauri endpoints. */
@@ -385,12 +385,12 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
         throw new Error(refused[1]);
       }
       if (classifyInjectReport(report) !== "success") throw failure("injectionFailed");
-      const root = await recordingRoot(receipt);
+      const { root } = await recordingOf(receipt);
       if (reportedRoot && !samePath(reportedRoot, root)) throw failure("reconcileBlocked");
       return { injectedRoot: root, backupId };
     }
     context.checkpoint({ writeStarted: false });
-    const root = await recordingRoot(receipt);
+    const { root, originals } = await recordingOf(receipt);
     const injection = stageResult(receipt, "inject");
     if (!injection?.injectedRoot || !samePath(root, injection.injectedRoot)) throw failure("reconcileBlocked");
     assertNotCancelled(context);
@@ -400,7 +400,12 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
       game_path: root, output_path: options.patchOutputPath, languages: [options.targetLang],
       compression: options.compression,
       ...(options.injectMode === "direct" && injection.backupId
-        ? { pristine: true, pristine_backup_id: injection.backupId } : {}),
+        ? { pristine: true, pristine_backup_id: injection.backupId }
+        // Without the hashes of the originals a clean game refuses the patch.
+        : originals ? { pristine: true } : {}),
+    }).catch((error: unknown) => {
+      if (isPackRefusal(error)) context.checkpoint({ writeStarted: false });
+      throw error;
     });
     context.checkpoint({ outputPath: report.output_path, patchId: report.patch_id });
     assertScope(receipt);
@@ -425,7 +430,7 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
     if (injectionStatus.pending || status.injection_pending || status.status === "interrupted" || status.status === "unknown") {
       return { outcome: "blocked" };
     }
-    const recordedRoot = await recordingRoot(receipt);
+    const { root: recordedRoot } = await recordingOf(receipt);
     if (stage === "inject") {
       // Replace has no committed transaction journal. Its interrupted output
       // cannot be attributed safely, so retain it for inspection.

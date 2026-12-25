@@ -233,7 +233,12 @@ export default function PatchPackTab({
 				<div className="mt-3 space-y-3">
 					<label className="block text-body">
 						{t("patch.publish.rjCode")}
-						<input value={rjCode} onChange={(e) => { rjEdited.current = true; setRjCode(e.target.value); }} className="block w-full mt-1 p-2 border border-border rounded bg-surface text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg" />
+						<input value={rjCode} onChange={(e) => {
+							rjEdited.current = true;
+							setRjCode(e.target.value);
+							// A code that the user removes was wrong: do not detect it again.
+							if (!e.target.value.trim()) setDetectId(false);
+						}} className="block w-full mt-1 p-2 border border-border rounded bg-surface text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg" />
 					</label>
 					<label className="flex items-center gap-2 text-body cursor-pointer">
 						<input type="checkbox" checked={!detectId} onChange={(e) => setDetectId(!e.target.checked)} />
