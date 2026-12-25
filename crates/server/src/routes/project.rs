@@ -287,17 +287,21 @@ pub(crate) async fn pivot_project(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PivotRequest>,
 ) -> Result<Json<PivotResult>, ApiError> {
-    let _exclusive = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
+    let exclusive = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
     if state.current_project.read().await.is_none() {
         return Err(err(StatusCode::BAD_REQUEST, "no project open"));
     }
-    // Pivot reads every translated row from the live DB — open must not reopen under it.
-    let output = PathBuf::from(&req.output_path);
-    let result = if req.require_complete {
-        state.db.pivot_to_complete(&output)
-    } else {
-        state.db.pivot_to(&output)
-    };
+    let result = blocking(move || {
+        // Pivot reads every translated row from the live DB — open must not reopen under it.
+        let _exclusive = exclusive;
+        let output = PathBuf::from(&req.output_path);
+        if req.require_complete {
+            state.db.pivot_to_complete(&output)
+        } else {
+            state.db.pivot_to(&output)
+        }
+    })
+    .await?;
     result.map(Json).map_err(|e| {
         let msg = e.to_string();
         let status = match &e {
@@ -580,6 +584,12 @@ mod tests {
             .unwrap();
         let dir = dir_guard.path().to_path_buf();
         state.test_temp_dirs.lock().unwrap().push(dir_guard);
+        let request = PivotRequest {
+            output_path: dir.join("free.locust.db").to_string_lossy().into(),
+            require_complete: false,
+        };
+        let pivot = pivot_project(State(state.clone()), Json(request));
+        assert!(leaves_the_runtime_free(pivot).await);
         let out = dir.join("exists.locust.db");
         std::fs::write(&out, b"keep-me").unwrap();
 

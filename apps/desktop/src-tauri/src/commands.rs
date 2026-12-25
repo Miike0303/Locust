@@ -370,17 +370,22 @@ async fn apply_run_pivot(
     output_path: String,
     require_complete: Option<bool>,
 ) -> Result<PivotResult, String> {
-    let _exclusive = try_project_operation(s)?;
+    let exclusive = try_project_operation(s)?;
     if s.current_project.read().await.is_none() {
         return Err("no project open".into());
     }
-    let output = PathBuf::from(output_path);
-    let result = if require_complete.unwrap_or(false) {
-        s.db.pivot_to_complete(&output)
-    } else {
-        s.db.pivot_to(&output)
-    };
-    result.map_err(|e| e.to_string())
+    let db = s.db.clone();
+    run_blocking(move || {
+        let _exclusive = exclusive;
+        let output = PathBuf::from(output_path);
+        if require_complete.unwrap_or(false) {
+            db.pivot_to_complete(&output)
+        } else {
+            db.pivot_to(&output)
+        }
+    })
+    .await?
+    .map_err(|e| e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -863,8 +868,10 @@ async fn apply_run_inject(
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
         let languages = params.languages.clone();
-        let report = injector
-            .inject_with_options(
+        // Backing up, copying and writing a game takes minutes without an await.
+        let runtime = tokio::runtime::Handle::current();
+        let report = run_blocking(move || {
+            runtime.block_on(injector.inject_with_options(
                 &PathBuf::from(&params.project_path),
                 &params.format_id,
                 locust_core::extraction::MultiLangInjectionOptions {
@@ -874,9 +881,10 @@ async fn apply_run_inject(
                 params.languages,
                 params.output_dir.map(PathBuf::from),
                 tx,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            ))
+        })
+        .await?
+        .map_err(|e| e.to_string())?;
 
         // Persist what each language's injection wrote — `locust patch` packs
         // exclusively from this recording, so an inject seam that skips it
@@ -1186,6 +1194,7 @@ mod tests {
             path: &Path,
             _: &[StringEntry],
         ) -> locust_core::error::Result<locust_core::extraction::InjectionReport> {
+            assert!(!SERVES_COMMANDS.get(), "writes a game on a runtime thread");
             let file = path.join("story.bin");
             std::fs::write(&file, b"partial output")?;
             Ok(locust_core::extraction::InjectionReport {
@@ -2055,6 +2064,43 @@ mod tests {
         e.translation = Some(translation.into());
         e.status = StringStatus::Translated;
         e
+    }
+
+    thread_local! {
+        static SERVES_COMMANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    // `#[tokio::test]` has one thread, so work that holds it lets nothing else run.
+    #[tokio::test]
+    async fn copying_a_game_and_a_pivot_leave_the_runtime_free() {
+        let mut state = locust_server::create_test_state();
+        let root = state.config_path.parent().unwrap().to_path_buf();
+        let game = root.join("game");
+        std::fs::create_dir(&game).unwrap();
+        std::fs::write(game.join("story.bin"), b"original").unwrap();
+        let mut registry = locust_core::extraction::FormatRegistry::new();
+        registry.register(Box::new(CapacitySentinel));
+        let mutable = Arc::get_mut(&mut state).unwrap();
+        mutable.format_registry = Arc::new(registry);
+        let backups = locust_core::backup::BackupManager::new(root.join("backups"));
+        mutable.backup_manager = Arc::new(backups);
+        pivot_project(&state).await;
+        let mut row = StringEntry::new("slot", "abc", "story.bin".into());
+        row.translation = Some("fit".into());
+        row.status = StringStatus::Translated;
+        state.db.save_entries(&[row]).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "project_path": game, "format_id": "capacity-sentinel",
+            "languages": ["es"], "output_dir": root.join("copies"),
+        }))
+        .unwrap();
+        SERVES_COMMANDS.set(true);
+        apply_run_inject(request, &state).await.unwrap();
+        SERVES_COMMANDS.set(false);
+        let output = root.join("pivot.locust.db").to_string_lossy().into_owned();
+        let other = tokio::spawn(async {});
+        apply_run_pivot(&state, output, None).await.unwrap();
+        assert!(other.is_finished(), "pivot");
     }
 
     #[tokio::test]
