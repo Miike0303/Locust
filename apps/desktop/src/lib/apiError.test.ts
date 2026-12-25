@@ -1355,6 +1355,22 @@ test("an undo that an update of the game stops says what to do in EN and ES", ()
 	assert.notEqual(localizeApiError(`${body}\nmore`), localizeApiError(body));
 });
 
+test("a Direct injection into changed files says what to do in EN and ES", () => {
+	const body = 'injection error: source_changed: previously injected file "www/data/Map001.json" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again';
+	setLocale("en");
+	assert.equal(
+		localizeApiError(`409: ${body}`),
+		"The file www/data/Map001.json changed after the last injection, so nothing was written. If you updated the game, move its whole folder away, put the new version in its place, open it again and inject. Otherwise restore the backup of that injection first.",
+	);
+	setLocale("es");
+	assert.equal(
+		localizeApiError(body),
+		"El archivo www/data/Map001.json cambió después de la última inyección, así que no se escribió nada. Si actualizó el juego, mueva toda su carpeta a otro lugar, ponga la versión nueva en su sitio, ábrala de nuevo e inyecte. Si no, restaure antes la copia de seguridad de esa inyección.",
+	);
+	setLocale("en");
+	assert.notEqual(localizeApiError(`${body}\nmore`), localizeApiError(body));
+});
+
 test("owned refusal near misses keep the unknown-error fallback", () => {
 	for (const locale of ["en", "es"] as const) {
 		setLocale(locale);

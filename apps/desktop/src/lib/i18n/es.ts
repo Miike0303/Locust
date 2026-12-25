@@ -1622,6 +1622,7 @@ export const es: Record<keyof typeof en, string> = {
   "api.error.fontPatchPatchedGame": "Seleccione una copia limpia del juego o revierta su parche instalado antes de generar un parche de fuentes.",
   "api.error.outputPathExists": "El archivo de salida ya existe. Elija un nombre de archivo nuevo.",
   "api.error.copyExists": "La copia traducida \"{path}\" ya existe. Puede contener sus partidas guardadas, por eso Locust no la reemplaza. Cámbiele el nombre, elimínela o elija otra carpeta de salida.",
+  "api.error.injectedFileChanged": "El archivo {file} cambió después de la última inyección, así que no se escribió nada. Si actualizó el juego, mueva toda su carpeta a otro lugar, ponga la versión nueva en su sitio, ábrala de nuevo e inyecte. Si no, restaure antes la copia de seguridad de esa inyección.",
   "api.error.copyInsideGame": "La carpeta de salida está dentro del juego. Elija una carpeta fuera de él, por ejemplo la que contiene el juego.",
   "api.error.patchFilesChanged": "{count} archivo(s) cambiaron después de instalar el parche, como ocurre al actualizar el juego: {files}. No se modificó nada. Forzar devuelve los archivos anteriores al parche. Si el juego se actualizó, pida después a su tienda que verifique los archivos o instale de nuevo la versión nueva.",
   "api.error.diskSpace": "No hay suficiente espacio libre en el disco: se necesitan {needed} GB y hay {free} GB libres.",

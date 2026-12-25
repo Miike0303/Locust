@@ -261,10 +261,14 @@ function mapRecoveryDetails(body: string): string | null {
 const COPY_EXISTS = /^injection error: output copy already exists: "([^"\r\n]+)"; choose a new output folder to preserve existing files$/;
 const DISK_SPACE = /^patch error: not enough free disk space for [^\r\n]+: ([0-9]+) bytes needed plus a ([0-9]+) byte reserve, but only ([0-9]+) bytes are free on the target volume$/;
 
+const INJECTED_FILE_CHANGED = /^injection error: source_changed: previously injected file "([^"\r\n]+)" no longer matches its recorded hash\/size; refusing to install new output until that file is restored\. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again$/;
+
 /** Reasons to refuse a translated copy. Only the folder of the copy and the sizes are shown. */
 function mapCopyRefusal(body: string): string | null {
 	const exists = COPY_EXISTS.exec(body);
 	if (exists) return t("api.error.copyExists", { path: exists[1] });
+	const changed = INJECTED_FILE_CHANGED.exec(body);
+	if (changed?.[0] === body) return t("api.error.injectedFileChanged", { file: changed[1] });
 	const space = DISK_SPACE.exec(body);
 	if (space) {
 		const gigabytes = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
