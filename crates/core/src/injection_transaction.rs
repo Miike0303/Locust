@@ -951,8 +951,60 @@ pub(crate) fn verify_saved_direct_recordings(
         ));
     }
     let generations = committed_generations_with(&root, true)?;
-    let owners = committed_owners(&generations)?;
-    if owners.is_empty() && recordings.is_empty() {
+    let identities = generations
+        .iter()
+        .map(|generation| committed_identity(generation, active.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut owners = committed_owners(&generations)?;
+    // Files that Add created are next to the game's own, whose text is untouched.
+    let chains = output_chains(&generations)?;
+    let mut created_by_add = BTreeSet::new();
+    owners.retain(|key, (index, _)| {
+        let by_add = |index: usize| {
+            identities[index].as_ref().and_then(|id| id.mode) == Some(InjectionMode::Add)
+        };
+        let added = by_add(*index)
+            && chains.get(key).is_some_and(|chain| {
+                chain.iter().all(|(index, _)| by_add(*index))
+                    && chain
+                        .first()
+                        .is_some_and(|(_, first)| first.original.is_none())
+            });
+        if added {
+            created_by_add.insert(key.clone());
+        }
+        !added
+    });
+    // A translated copy has its own folder, and says nothing about this one, unless
+    // its files are here, as in a copy of the folder without its history.
+    let mut in_this_game = Vec::new();
+    for recording in recordings {
+        if !crate::database::paths_identical(&recording.root, &root) {
+            let mut files = recording.files.iter();
+            if !recording.files.is_empty()
+                && files.all(|file| {
+                    crate::extraction::verify_recorded_injection_member(&root, file).is_ok()
+                })
+            {
+                return Err(error(
+                    "saved injection recording belongs to a different game root",
+                ));
+            }
+            continue;
+        }
+        let mut recording = recording.clone();
+        let mut files = Vec::new();
+        for file in recording.files {
+            if !created_by_add.contains(&output_key(&safe_game_rel(&file.rel)?)) {
+                files.push(file);
+            }
+        }
+        recording.files = files;
+        if !recording.files.is_empty() {
+            in_this_game.push(recording);
+        }
+    }
+    if owners.is_empty() && in_this_game.is_empty() {
         return Ok(None);
     }
     // Undated or simultaneous competing writers cannot prove which generation
@@ -973,18 +1025,9 @@ pub(crate) fn verify_saved_direct_recordings(
             }
         }
     }
-    let identities = generations
-        .iter()
-        .map(|generation| committed_identity(generation, active.as_ref()))
-        .collect::<Result<Vec<_>>>()?;
     let mut seen = BTreeSet::new();
     let mut format = None;
-    for recording in recordings {
-        if !crate::database::paths_identical(&recording.root, &root) {
-            return Err(error(
-                "saved injection recording belongs to a different game root",
-            ));
-        }
+    for recording in &in_this_game {
         crate::extraction::refuse_incompatible_direct_scope(selection, recording)?;
         for file in &recording.files {
             let key = output_key(&safe_game_rel(&file.rel)?);
