@@ -391,6 +391,12 @@ export const es: Record<keyof typeof en, string> = {
   "inject.skip.unsafe_controls": "Cambiaría los códigos de control del juego",
   "inject.skip.invalid_translation": "La traducción rompería la sintaxis del script",
   "inject.skip.not_encodable": "Caracteres que la codificación del juego no admite",
+  "inject.skip.shared_text": "Comparte su texto en el juego con una fila que tiene otra traducción",
+  "inject.skip.text_before_variable": "En este motor, una línea con una variable debe empezar con ella, seguida de un espacio y una palabra",
+  "inject.skip.line_break": "La traducción debe estar en una sola línea",
+  "inject.skip.menu_delimiter": "Los dos puntos de la traducción dividirían la opción del menú",
+  "inject.skip.loose_file": "El juego carga un script suelto en lugar del archivado que tiene este texto",
+  "inject.skip.patch_archives": "Los archivos de parche del juego no dejan un lugar seguro para la traducción (consulte las advertencias)",
   "inject.skip.other": "Otro ({reason})",
 
   "api.error.invalidCostLimit": "Introduzca un límite de coste mayor o igual a cero, o déjelo vacío para no limitarlo.",
