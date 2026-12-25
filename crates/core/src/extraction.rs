@@ -1227,9 +1227,7 @@ impl MultiLangInjector {
         let source_lock = crate::patch::GameLock::acquire(source_root)?;
         crate::injection_transaction::ensure_no_pending_under_lock(&source_lock)?;
         crate::injection_transaction::refuse_direct_copy_source(&selected)?;
-        if std::fs::symlink_metadata(source_root.join(UNFINISHED_COPY)).is_ok() {
-            return Err(copy_unfinished(source_root));
-        }
+        refuse_unfinished_copy(source_root)?;
         let backup = self.backup_manager.create_backup(&selected).map_err(|e| {
             without_backup(
                 e,
@@ -1283,7 +1281,6 @@ impl MultiLangInjector {
             });
             match crate::backup::progress::settle(injected) {
                 Ok(mut report) => {
-                    report.warnings.extend(copy.keep());
                     discard_previous_archives(&mut report, staging);
                     report.classify_remaining_skips();
                     #[cfg(test)]
@@ -1301,6 +1298,8 @@ impl MultiLangInjector {
                         Some(&backup_id),
                         Some(&provenance),
                     )?;
+                    // Not before: a copy that the project does not know cannot be packed.
+                    report.warnings.extend(copy.keep());
                     recording_outcomes.insert(lang.clone(), outcome);
                     reports.insert(lang.clone(), report);
                     injected_roots.insert(lang.clone(), dest.clone());
@@ -1902,6 +1901,14 @@ fn copy_unfinished(dest: &Path) -> LocustError {
     ))
 }
 
+/// Half a game must not be extracted, copied or injected as if it were whole.
+pub(crate) fn refuse_unfinished_copy(root: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(root.join(UNFINISHED_COPY)).is_ok() {
+        return Err(copy_unfinished(root));
+    }
+    Ok(())
+}
+
 /// The nearest folder of `path` that exists.
 fn existing_ancestor(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
@@ -2014,9 +2021,7 @@ fn copy_dir_for_inject_under_lock(
     // skip only the exact, validated root namespace, preserving similar names.
     crate::injection_transaction::ensure_no_pending_under_lock(lock)?;
     let exclude_store = crate::injection_transaction::validate_store(root)?;
-    if std::fs::symlink_metadata(root.join(UNFINISHED_COPY)).is_ok() {
-        return Err(copy_unfinished(root));
-    }
+    refuse_unfinished_copy(root)?;
     // An existing output can contain junctions/hardlinks back to the original.
     // Reserve a fresh directory atomically instead of overwriting such a tree.
     if std::fs::symlink_metadata(dst).is_ok() {
@@ -3533,6 +3538,52 @@ mod tests {
         assert!(error.to_string().contains("unfinished"), "{error}");
         assert!(injector.backup_manager.list_backups().unwrap().is_empty());
         assert!(!output_dir.join("mygame-es").exists());
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_copy_is_not_opened_or_injected_as_a_game() {
+        let (_guards, injector, game, output) = setup_contained_injector();
+        fs::write(game.join(UNFINISHED_COPY), "").unwrap();
+        let before = fs::read(game.join("game.mock")).unwrap();
+        let error = crate::project::lock_game_source(&game).err().unwrap();
+        assert!(error.to_string().contains("unfinished"), "{error}");
+        let error = inject_direct(
+            &injector.registry,
+            &injector.db,
+            &injector.backup_manager,
+            &game,
+            "contained",
+            &["es".into()],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unfinished"), "{error}");
+        assert_eq!(fs::read(game.join("game.mock")).unwrap(), before);
+        assert!(injector.backup_manager.list_backups().unwrap().is_empty());
+        // The mark is what stops it.
+        fs::remove_file(game.join(UNFINISHED_COPY)).unwrap();
+        let report = replace_into(&injector, &game, &output).await.unwrap();
+        assert_eq!(report.languages_processed, ["es"]);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_the_project_cannot_record_does_not_stay() {
+        let (mut guards, mut injector, game, output) = setup_contained_injector();
+        // Dropped after the injector, which has the project open.
+        guards.push(tempdir());
+        let path = guards.last().unwrap().path().join("project.db");
+        let db = Database::open(&path).unwrap();
+        let rows = injector.db.get_entries(&EntryFilter::default()).unwrap();
+        db.save_entries(&rows).unwrap();
+        injector.db = Arc::new(db);
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other
+            .execute_batch("CREATE TRIGGER full BEFORE INSERT ON injected_files BEGIN SELECT RAISE(FAIL, 'disk full'); END;")
+            .unwrap();
+        assert!(replace_into(&injector, &game, &output).await.is_err());
+        assert!(!output.join("mygame-es").exists());
+        other.execute_batch("DROP TRIGGER full;").unwrap();
+        let report = replace_into(&injector, &game, &output).await.unwrap();
+        assert_eq!(report.languages_processed, ["es"]);
     }
 
     #[tokio::test]
