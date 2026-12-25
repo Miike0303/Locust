@@ -50,7 +50,30 @@ const MZ_TRANSLATABLE_ARG_KEYS: &[&str] = &[
     "message",     // Various message texts
     "description", // Description fields
     "choices",     // Choice arrays (nested JSON with labels)
+    // LL_GalgeChoiceWindow (the explanation of each choice), LL_InfoPopupWIndow.
+    "helpText",
+    "messageText",
+    // WD_Quest, quest, ARPG_Core pop-up.
+    "newDescription",
+    "DetailNote",
+    "Text",
+    // VisuStella: battle log, save description, gab windows, message pop-ups.
+    "Text:str",
+    "Text:json",
+    "text:json",
+    "MessageText:json",
 ];
+
+/// Arguments that hold a list as JSON, and the field of each item with its text.
+const MZ_LIST_ARGS: &[(&str, &str)] = &[("choices", "label"), ("helpText", "text")];
+
+/// The text of an argument that the plugin parses as a JSON string (type `note`).
+/// In other arguments, quotes are part of the text.
+fn json_string(key: &str, value: &str) -> Option<String> {
+    (key.ends_with(":json") || key == "DetailNote")
+        .then(|| serde_json::from_str(value).ok())
+        .flatten()
+}
 
 /// D_TEXT uses a literal space after the dispatcher and, optionally, before
 /// its final integer font size. Keep slices so the size spelling is preserved.
@@ -203,8 +226,7 @@ fn extract_mz_plugin_command(params: &[serde_json::Value]) -> Vec<(String, Strin
             if val.trim().is_empty() {
                 continue;
             }
-            // "choices" field contains nested JSON array of objects with "label" keys
-            if key == "choices" {
+            if let Some((_, field)) = MZ_LIST_ARGS.iter().find(|(list, _)| *list == key) {
                 if let Ok(choices_arr) = serde_json::from_str::<Vec<serde_json::Value>>(val) {
                     for (ci, choice) in choices_arr.iter().enumerate() {
                         // Each choice might be a string (nested JSON) or an object
@@ -214,10 +236,9 @@ fn extract_mz_plugin_command(params: &[serde_json::Value]) -> Vec<(String, Strin
                             Some(choice.clone())
                         };
                         if let Some(obj) = choice_obj {
-                            if let Some(label) = obj.get("label").and_then(|v| v.as_str()) {
-                                if has_plugin_display_text(label) {
-                                    results
-                                        .push((format!("choices#{}#label", ci), label.to_string()));
+                            if let Some(text) = obj.get(*field).and_then(|v| v.as_str()) {
+                                if has_plugin_display_text(text) {
+                                    results.push((format!("{key}#{ci}#{field}"), text.to_string()));
                                 }
                             }
                         }
@@ -225,8 +246,9 @@ fn extract_mz_plugin_command(params: &[serde_json::Value]) -> Vec<(String, Strin
                 }
                 continue;
             }
-            if has_plugin_display_text(val) {
-                results.push((key.to_string(), val.to_string()));
+            let text = json_string(key, val).unwrap_or_else(|| val.to_string());
+            if has_plugin_display_text(&text) {
+                results.push((key.to_string(), text));
             }
         }
     }
@@ -1233,8 +1255,8 @@ impl RpgMakerMvPlugin {
             None => return,
         };
 
-        if arg_key == "choices" && arg_parts.len() >= 3 {
-            // Handle nested choice labels: "arg_choices#0#label"
+        if arg_parts.len() >= 3 {
+            // The text of a list item: "arg_choices#0#label"
             let choice_idx: usize = arg_parts[1].parse().unwrap_or(0);
             if let Some(choices_str) = args.get(arg_key).and_then(|v| v.as_str()) {
                 if let Ok(mut choices_arr) =
@@ -1249,7 +1271,7 @@ impl RpgMakerMvPlugin {
                         };
                         if let Some(obj) = choice_obj.as_object_mut() {
                             obj.insert(
-                                "label".to_string(),
+                                arg_parts[2].to_string(),
                                 serde_json::Value::String(translation.to_string()),
                             );
                         }
@@ -1268,11 +1290,15 @@ impl RpgMakerMvPlugin {
             }
         } else {
             // Simple arg replacement (text, destination, message, etc.)
-            if args.contains_key(arg_key) {
-                args.insert(
-                    arg_key.to_string(),
-                    serde_json::Value::String(translation.to_string()),
-                );
+            if let Some(value) = args.get_mut(arg_key) {
+                let encoded = value
+                    .as_str()
+                    .is_some_and(|text| json_string(arg_key, text).is_some());
+                *value = serde_json::Value::String(if encoded {
+                    serde_json::Value::from(translation).to_string()
+                } else {
+                    translation.to_string()
+                });
             }
         }
     }
@@ -2119,7 +2145,11 @@ pub(crate) fn rewrap_to_source_width(source: &str, translation: &str) -> String 
 
 /// The translation of a row with the line width of its source.
 pub(crate) fn rewrap_row(entry: &StringEntry, translation: &str) -> String {
-    if entry.tags.iter().any(|tag| tag == "description") {
+    if entry
+        .tags
+        .iter()
+        .any(|tag| tag == "description" || tag == "plugin_cmd")
+    {
         rewrap_description(&entry.source, translation)
     } else {
         rewrap_to_source_width(&entry.source, translation)
@@ -4144,6 +4174,85 @@ mod tests {
     }
 
     #[test]
+    fn mz_pop_up_help_and_quest_texts_roundtrip() {
+        let encoded = |text: &str| serde_json::json!(text).to_string();
+        let help = |first: &str, second: &str| {
+            serde_json::json!([
+                serde_json::json!({"text": first, "switch": "4"}).to_string(),
+                serde_json::json!({"text": second}).to_string(),
+                serde_json::json!({"text": ""}).to_string()
+            ])
+            .to_string()
+        };
+        // The plugin parses a `note` value, so its quotes and line breaks are escaped.
+        let args = |spanish: bool| {
+            let say = |english: &'static str, other: &'static str| {
+                if spanish {
+                    other
+                } else {
+                    english
+                }
+            };
+            serde_json::json!({
+                "Text:json": encoded(say("A \"new\" scene.\nLook!", "Una escena \"nueva\".\n¡Mira!")),
+                "text:json": encoded(say("Catch the bug.", "Atrapa el \"bicho\".")),
+                "text": say("\"\\n[1], stop!\"", "\"\\n[1], ¡para!\""),
+                "MessageText:json": encoded(say("You got it", "Lo tienes")),
+                "DetailNote": encoded(say("Talk to her.", "Habla con ella.")),
+                "Text:str": say("Chapter 3", "Capítulo 3"),
+                "messageText": say("Which one?", "¿Cuál?"),
+                "newDescription": say("Bring wood.", "Trae madera."),
+                "helpText": help(say("It is red.", "Es \"rojo\"."), say("It is blue.", "Es azul.")),
+                "Override:struct": "{\"Text:str\":\"no\"}", "Keys:arraystr": "[\"Main Quest\"]"
+            })
+        };
+        for filename in ["Map001.json", "CommonEvents.json", "Troops.json"] {
+            let game = tempfile::tempdir().unwrap();
+            let file = game.path().join(filename);
+            let (mut original, _) = mv_plugin_fixture(filename, "unused");
+            let command = mv_plugin_command_mut(filename, &mut original);
+            command["code"] = serde_json::json!(357);
+            command["parameters"] = serde_json::json!(["Gab", "show", "", args(false)]);
+            fs::write(&file, serde_json::to_vec(&original).unwrap()).unwrap();
+            let plugin = RpgMakerMvPlugin::new();
+            let mut entries = plugin.extract(&file).unwrap();
+            entries.retain(|e| e.tags.iter().any(|t| t == "plugin_cmd"));
+            assert_eq!(entries.len(), 10, "{filename}");
+            for (english, spanish) in [
+                ("A \"new\" scene.\nLook!", "Una escena \"nueva\".\n¡Mira!"),
+                ("Catch the bug.", "Atrapa el \"bicho\"."),
+                ("\"\\n[1], stop!\"", "\"\\n[1], ¡para!\""),
+                ("You got it", "Lo tienes"),
+                ("Talk to her.", "Habla con ella."),
+                ("Chapter 3", "Capítulo 3"),
+                ("Which one?", "¿Cuál?"),
+                ("Bring wood.", "Trae madera."),
+                ("It is red.", "Es \"rojo\"."),
+                ("It is blue.", "Es azul."),
+            ] {
+                let row = entries.iter_mut().find(|e| e.source == english);
+                row.expect(english).translation = Some(spanish.into());
+            }
+            assert_eq!(plugin.inject(&file, &entries).unwrap().strings_written, 10);
+            let mut written: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let written = &mut mv_plugin_command_mut(filename, &mut written)["parameters"][3];
+            // The items of a list are JSON inside JSON: compare them as values.
+            let mut expected = args(true);
+            for value in [&mut *written, &mut expected] {
+                let list = value["helpText"].take();
+                let list: Vec<String> = serde_json::from_str(list.as_str().unwrap()).unwrap();
+                let list: Vec<serde_json::Value> = list
+                    .iter()
+                    .map(|item| serde_json::from_str(item).unwrap())
+                    .collect();
+                value["helpText"] = list.into();
+            }
+            assert_eq!(*written, expected, "{filename}");
+        }
+    }
+
+    #[test]
     fn test_cycle104_mv_latin_display_roundtrip() {
         for filename in ["Map001.json", "CommonEvents.json", "Troops.json"] {
             for dispatcher in ["SHOW_TEXT", "T_TEXT", "GN_TEXT"] {
@@ -4195,7 +4304,7 @@ mod tests {
         ] {
             let mut args = serde_json::Map::new();
             for &key in MZ_TRANSLATABLE_ARG_KEYS {
-                if key != "choices" {
+                if !MZ_LIST_ARGS.iter().any(|(list, _)| *list == key) {
                     args.insert(key.into(), serde_json::json!(text));
                 }
             }
