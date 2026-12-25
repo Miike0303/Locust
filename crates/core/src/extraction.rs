@@ -1211,6 +1211,9 @@ impl MultiLangInjector {
         let source_lock = crate::patch::GameLock::acquire(source_root)?;
         crate::injection_transaction::ensure_no_pending_under_lock(&source_lock)?;
         crate::injection_transaction::refuse_direct_copy_source(&selected)?;
+        if std::fs::symlink_metadata(source_root.join(UNFINISHED_COPY)).is_ok() {
+            return Err(copy_unfinished(source_root));
+        }
         let backup = self.backup_manager.create_backup(&selected).map_err(|e| {
             LocustError::BackupError(format!(
                 "{e} — injection is refused without a backup for recovery. \
@@ -1263,7 +1266,7 @@ impl MultiLangInjector {
             });
             match injected {
                 Ok(mut report) => {
-                    copy.keep();
+                    report.warnings.extend(copy.keep());
                     discard_previous_archives(&mut report, staging);
                     report.classify_remaining_skips();
                     #[cfg(test)]
@@ -1852,9 +1855,23 @@ fn ensure_replace_destination(output_dir: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// In a translated copy from its start until its injection has ended. It tells
+/// half a game, left by a process that was killed, from a finished copy.
+const UNFINISHED_COPY: &str = ".locust-unfinished-copy";
+
 fn copy_exists(dest: &Path) -> LocustError {
+    if std::fs::symlink_metadata(dest.join(UNFINISHED_COPY)).is_ok() {
+        return copy_unfinished(dest);
+    }
     LocustError::InjectionError(format!(
         "output copy already exists: \"{}\"; choose a new output folder to preserve existing files",
+        dest.display()
+    ))
+}
+
+fn copy_unfinished(dest: &Path) -> LocustError {
+    LocustError::InjectionError(format!(
+        "output copy is unfinished: \"{}\"; Locust was stopped while it made this copy; if you played it, keep its saved games, then rename or delete the folder and inject again",
         dest.display()
     ))
 }
@@ -1913,8 +1930,14 @@ fn copy_dir_for_inject(src: &Path, dst: &Path) -> Result<()> {
 struct FreshCopy(Option<PathBuf>);
 
 impl FreshCopy {
-    fn keep(mut self) {
-        self.0 = None;
+    /// Returns a warning when the mark cannot be removed.
+    fn keep(mut self) -> Option<String> {
+        let mark = self.0.take()?.join(UNFINISHED_COPY);
+        let error = crate::patch::stream::when_free(|| std::fs::remove_file(&mark)).err()?;
+        Some(format!(
+            "The translated copy is complete, but \"{}\" could not be removed: {error}. Delete that file, or Locust takes the copy for an unfinished one",
+            mark.display()
+        ))
     }
 }
 
@@ -1948,6 +1971,9 @@ fn copy_dir_for_inject_under_lock(
     // skip only the exact, validated root namespace, preserving similar names.
     crate::injection_transaction::ensure_no_pending_under_lock(lock)?;
     let exclude_store = crate::injection_transaction::validate_store(root)?;
+    if std::fs::symlink_metadata(root.join(UNFINISHED_COPY)).is_ok() {
+        return Err(copy_unfinished(root));
+    }
     // An existing output can contain junctions/hardlinks back to the original.
     // Reserve a fresh directory atomically instead of overwriting such a tree.
     if std::fs::symlink_metadata(dst).is_ok() {
@@ -1973,6 +1999,9 @@ fn copy_dir_for_inject_under_lock(
     // Anything that is already here belongs to another program.
     let is_empty = std::fs::read_dir(&target)?.next().is_none();
     let copy = FreshCopy(is_empty.then(|| target.clone()));
+    if is_empty {
+        std::fs::File::create_new(target.join(UNFINISHED_COPY))?.sync_all()?;
+    }
     #[cfg(test)]
     REPLACE_AFTER_DEST_LOCK.with(|hook| {
         if let Some(callback) = hook.get() {
@@ -3321,6 +3350,72 @@ mod tests {
                 tx,
             )
             .await
+    }
+
+    thread_local! {
+        static MARKED_WHILE_COPYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_copy_is_marked_until_it_is_complete() {
+        let (_guards, injector, game_dir, output_dir) = setup_contained_injector();
+        let copy = output_dir.join("mygame-es");
+        REPLACE_AFTER_DEST_LOCK.with(|hook| {
+            hook.set(Some(|root: &Path| {
+                if root.join(UNFINISHED_COPY).is_file() {
+                    MARKED_WHILE_COPYING.with(|marked| marked.set(true));
+                }
+            }));
+        });
+        let first = replace_into(&injector, &game_dir, &output_dir).await;
+        REPLACE_AFTER_DEST_LOCK.with(|hook| hook.set(None));
+        assert_eq!(first.unwrap().languages_processed, ["es"]);
+        assert!(MARKED_WHILE_COPYING.with(|marked| marked.get()));
+        assert!(!copy.join(UNFINISHED_COPY).exists());
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_was_cut_short_is_named_and_left_alone() {
+        let (_guards, injector, game_dir, output_dir) = setup_contained_injector();
+        let copy = output_dir.join("mygame-es");
+        // What a copy looks like after the process was killed.
+        fs::create_dir_all(&copy).unwrap();
+        fs::write(copy.join(UNFINISHED_COPY), "").unwrap();
+        fs::write(copy.join("half.dat"), "half").unwrap();
+        let report = replace_into(&injector, &game_dir, &output_dir)
+            .await
+            .unwrap();
+        assert!(report.languages_processed.is_empty());
+        let reason = &report.languages_failed[0].1;
+        assert!(reason.contains("unfinished"), "{reason}");
+        assert!(reason.contains("mygame-es"), "{reason}");
+        assert_eq!(report.backup_id, "");
+        assert_eq!(fs::read_to_string(copy.join("half.dat")).unwrap(), "half");
+    }
+
+    #[test]
+    fn an_unfinished_copy_is_not_copied_again() {
+        let temp = tempdir();
+        let game = temp.path().join("game-es");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("half.dat"), "half").unwrap();
+        fs::write(game.join(UNFINISHED_COPY), "").unwrap();
+        let destination = temp.path().join("copy");
+        let error = copy_dir_for_inject(&game, &destination).unwrap_err();
+        assert!(error.to_string().contains("unfinished"), "{error}");
+        assert!(!destination.exists());
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_copy_is_refused_before_its_backup() {
+        let (_guards, injector, game_dir, output_dir) = setup_contained_injector();
+        fs::write(game_dir.join(UNFINISHED_COPY), "").unwrap();
+        let error = replace_into(&injector, &game_dir, &output_dir)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unfinished"), "{error}");
+        assert!(injector.backup_manager.list_backups().unwrap().is_empty());
+        assert!(!output_dir.join("mygame-es").exists());
     }
 
     #[tokio::test]
