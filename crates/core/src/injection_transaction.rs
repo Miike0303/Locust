@@ -932,6 +932,43 @@ pub(crate) fn holds_recorded_injection(
             .all(|file| crate::extraction::verify_recorded_injection_member(&root, file).is_ok()))
 }
 
+/// A file of the game that still has the bytes that an injection wrote over its
+/// text, by the folder's own history. Without one, by the recordings of the project:
+/// they do not tell files that Add created, so only those with text count.
+pub(crate) fn injected_file_in_place(
+    selection: &Path,
+    recordings: &[crate::database::InjectionRecording],
+    has_text: impl Fn(&Path) -> bool,
+) -> Result<Option<String>> {
+    let root = root_for(selection)?;
+    if store_root(&root)?.is_none() {
+        let mut files = recordings.iter().flat_map(|recording| &recording.files);
+        let in_place = files.find(|file| {
+            has_text(Path::new(&file.rel))
+                && crate::extraction::verify_recorded_injection_member(&root, file).is_ok()
+        });
+        return Ok(in_place.map(|file| file.rel.clone()));
+    }
+    let active = load(&root)?;
+    let generations = committed_generations(&root)?;
+    let identities = generations
+        .iter()
+        .map(|generation| committed_identity(generation, active.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    for (index, change) in committed_owners(&generations)?.into_values() {
+        if identities[index].as_ref().and_then(|id| id.mode) == Some(InjectionMode::Add) {
+            continue;
+        }
+        let live = inspect_target(&root, &change.path)?;
+        if live.is_some_and(|live| {
+            live.sha256 == change.result.sha256 && live.size == change.result.size
+        }) {
+            return Ok(Some(change.path.clone()));
+        }
+    }
+    Ok(None)
+}
+
 /// Prove the entire recording union against current committed ownership, not
 /// status labels. No pristine-backup bytes are needed to resume saved DB rows.
 /// Read-only and lock-free here: advisory callers may race; confirmation must

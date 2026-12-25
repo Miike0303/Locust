@@ -52,7 +52,7 @@ use routes::patch::{
 };
 use routes::project::{
     pivot_project, project_current, project_open, project_open_db, project_preflight,
-    project_resume,
+    project_resume, project_update,
 };
 use routes::speakers::{list_speakers, save_speaker_note};
 use routes::strings::{
@@ -810,6 +810,7 @@ pub fn create_router_with_origins(state: Arc<AppState>, origins: OriginPolicy) -
         .route("/api/providers/:id/health", post(provider_health))
         .route("/api/project/preflight", post(project_preflight))
         .route("/api/project/resume", post(project_resume))
+        .route("/api/project/update", post(project_update))
         .route("/api/project/open", post(project_open))
         .route("/api/project/open-db", post(project_open_db))
         .route("/api/project/current", get(project_current))

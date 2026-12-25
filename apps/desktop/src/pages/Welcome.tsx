@@ -25,8 +25,9 @@ import {
 	Braces,
 	Database,
 	RotateCcw,
+	RefreshCw,
 } from "lucide-react";
-import { getFormats, getConfig, getProviders, getInjectionStatus, type AppConfig, type ProjectStats } from "../lib/api";
+import { getFormats, getConfig, getProviders, getInjectionStatus, type AppConfig, type ProjectOpenResponse, type ProjectStats } from "../lib/api";
 import { draftProjectKey } from "../lib/projectScope";
 import { statusStyles } from "../lib/statusStyles";
 import { APP_VERSION } from "../lib/appVersion";
@@ -37,6 +38,7 @@ import { addToast } from "../stores/toastStore";
 import {
 	completeOpenProject,
 	completeOpenProjectDb,
+	completeUpdateProject,
 	formatPickerPathFromState,
 	isDetectionFailure,
 	openDbCanConfirm,
@@ -90,10 +92,11 @@ const FORMAT_COLOR = "bg-surface-muted text-text-muted";
 
 type RecentProject = AppConfig["recent_projects"][number];
 
-function RecentProjectRow({ project, opening, onOpen, onQueue }: {
+function RecentProjectRow({ project, opening, onOpen, onUpdate, onQueue }: {
 	project: RecentProject;
 	opening: boolean;
 	onOpen: () => void;
+	onUpdate: () => void;
 	onQueue: () => void;
 }) {
 	const t = useT();
@@ -134,6 +137,11 @@ function RecentProjectRow({ project, opening, onOpen, onQueue }: {
 				</span>}
 				</span>
 			</button>
+			{shouldOpenProjectDb(project.database_path) && (
+				<button type="button" onClick={onUpdate} disabled={opening} title={t("welcome.updateGameHint")} aria-label={t("welcome.updateGame")} className="rounded p-1 text-text-muted hover:bg-accent-muted hover:text-accent-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg disabled:opacity-50 disabled:cursor-not-allowed">
+					<RefreshCw size={14} />
+				</button>
+			)}
 			<button type="button" onClick={onQueue} title={t("welcome.addToQueue")} aria-label={t("welcome.addToQueue")} className="mr-3 rounded p-1 text-text-muted hover:bg-accent-muted hover:text-accent-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg">
 				<Plus size={14} />
 			</button>
@@ -225,6 +233,24 @@ export default function Welcome() {
 		return false;
 	};
 
+	const showMergedProject = (result: ProjectOpenResponse) => {
+		const notice = projectOpenMergeNotice(result, t);
+		addLog(
+			notice.toast ? "warning" : "info",
+			notice.logMessage,
+			undefined,
+			"project",
+		);
+		if (notice.toastMessage) {
+			addToast("warning", notice.toastMessage);
+		}
+		if (shouldFocusPendingAfterOpen(result)) {
+			setFilter(PENDING_AFTER_STALE_FILTER);
+		}
+		setPicker(null);
+		navigate("/editor");
+	};
+
 	const openWithPath = async (path: string, formatId?: string, preferSaved = false) => {
 		setOpening(true);
 		try {
@@ -232,22 +258,7 @@ export default function Welcome() {
 				setProject,
 				queryClient,
 			}, preferSaved);
-			if (!result) return;
-			const notice = projectOpenMergeNotice(result, t);
-			addLog(
-				notice.toast ? "warning" : "info",
-				notice.logMessage,
-				undefined,
-				"project",
-			);
-			if (notice.toastMessage) {
-				addToast("warning", notice.toastMessage);
-			}
-			if (shouldFocusPendingAfterOpen(result)) {
-				setFilter(PENDING_AFTER_STALE_FILTER);
-			}
-			setPicker(null);
-			navigate("/editor");
+			if (result) showMergedProject(result);
 		} catch (err: any) {
 			const msg = err?.message ?? String(err);
 			if (!formatId && isDetectionFailure(msg)) {
@@ -355,6 +366,17 @@ export default function Welcome() {
 		setPicker(null);
 		setSelectedFormat("");
 		setOpenDbDraft({ databasePath: picked.path, gamePath });
+	}, reportDialogFailure);
+
+	const handleUpdateGame = (p: RecentProject) => runOpenAction(async () => {
+		const path = await pickGameSource(t, formats, p.format_id);
+		if (!path) return;
+		setOpening(true);
+		try {
+			showMergedProject(await completeUpdateProject(p.database_path!.trim(), p.path, path, p.format_id, { setProject, queryClient }));
+		} finally {
+			setOpening(false);
+		}
 	}, reportDialogFailure);
 
 	const handleAddToQueue = (p: { path: string; format_id: string; database_path?: string | null }) => {
@@ -692,7 +714,7 @@ export default function Welcome() {
 				<section aria-labelledby="recent-projects-title" className="rounded-lg border border-border bg-surface">
 					<h2 id="recent-projects-title" className="px-4 py-3 text-body font-semibold [@media(max-height:760px)]:py-2">{t("welcome.recent")}</h2>
 					<div>
-						{recentProjects.slice(0, 6).map((p) => <RecentProjectRow key={`${p.database_path ?? ""}:${p.path}:${p.format_id}`} project={p} opening={opening} onOpen={() => openRecent(p)} onQueue={() => handleAddToQueue(p)} />)}
+						{recentProjects.slice(0, 6).map((p) => <RecentProjectRow key={`${p.database_path ?? ""}:${p.path}:${p.format_id}`} project={p} opening={opening} onOpen={() => openRecent(p)} onUpdate={() => handleUpdateGame(p)} onQueue={() => handleAddToQueue(p)} />)}
 					</div>
 				</section>
 			)}

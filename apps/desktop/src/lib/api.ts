@@ -568,6 +568,20 @@ export const preflightProjectOpen = (
         body: JSON.stringify({ game_path: gamePath, format }),
       });
 
+/** Take a saved project to a new version of its game, in the same folder or in another one. */
+export const updateProject = (
+  databasePath: string,
+  gamePath: string,
+  newGamePath: string,
+  formatId: string,
+): Promise<ProjectOpenResponse> =>
+  IS_TAURI
+    ? tauriInvoke("update_project", { databasePath, gamePath, newGamePath, formatId })
+    : request("/project/update", {
+        method: "POST",
+        body: JSON.stringify({ database_path: databasePath, game_path: gamePath, new_game_path: newGamePath, format_id: formatId }),
+      });
+
 /** Locked revalidation; no fallback to extract when verification fails. */
 export const resumeProject = (
   databasePath: string,

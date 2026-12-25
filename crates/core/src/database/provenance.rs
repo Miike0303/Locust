@@ -163,6 +163,15 @@ impl Database {
 
     /// Rename the game folder `from` to `to` in every recording and row.
     pub(crate) fn relocate_game(&self, from: &Path, to: &Path) -> Result<()> {
+        self.relocate(from, to, true)
+    }
+
+    /// The rows only: the recorded injections are of the game in `from`.
+    pub(crate) fn relocate_rows(&self, from: &Path, to: &Path) -> Result<()> {
+        self.relocate(from, to, false)
+    }
+
+    fn relocate(&self, from: &Path, to: &Path, recordings: bool) -> Result<()> {
         let conn = lock_connection(&self.conn);
         let tx = write_transaction(&conn)?;
         let distinct = |sql: &str| -> Result<Vec<String>> {
@@ -171,7 +180,7 @@ impl Database {
             Ok(values.collect::<rusqlite::Result<_>>()?)
         };
         for root in distinct("SELECT DISTINCT root FROM injected_files")? {
-            if paths_identical(Path::new(&root), from) {
+            if recordings && paths_identical(Path::new(&root), from) {
                 tx.execute(
                     "UPDATE injected_files SET root = ?1 WHERE root = ?2",
                     params![to.to_string_lossy(), root],

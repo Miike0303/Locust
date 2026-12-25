@@ -238,6 +238,10 @@ const DOWNGRADE_VERSIONS = new RegExp(`^patch downgrade blocked: installed (${VE
 
 const PATCH_FILES_CHANGED = /^patch verification failed: ([1-9][0-9]*) file\(s\) changed after the patch was installed, as after an update of the game: ([^\r\n]+)\. Nothing was changed\. Force puts back the files from before the patch$/;
 
+const UPDATE_HAS_PROJECT = /^IO error: the new version already has a Locust project: "([^"\r\n]+)"\. Close Locust, move that file to another folder and update again$/;
+const UPDATE_OTHER_GAME = /^IO error: this is not a version of the same game: ([0-9]+) of the ([1-9][0-9]*) translated texts are in it\. Nothing was changed$/;
+const UPDATE_INJECTED = /^IO error: a file of this folder still has the translation that Locust wrote: "([^"\r\n]+)"\. Choose a clean copy of the new version\. Nothing was changed$/;
+
 /** Narrow owned families; IDs/versions are useful, nested diagnostics are not. */
 function mapRecoveryDetails(body: string): string | null {
 	if (/[\r\n]/.test(body)) return null;
@@ -250,6 +254,13 @@ function mapRecoveryDetails(body: string): string | null {
 
 	const destination = /^the export destination is [^\r\n]+; choose a different file$/.exec(body);
 	if (destination?.[0] === body) return t("api.error.exportDestinationProtected");
+
+	const hasProject = UPDATE_HAS_PROJECT.exec(body);
+	if (hasProject?.[0] === body) return t("api.error.updateHasProject", { path: hasProject[1] });
+	const otherGame = UPDATE_OTHER_GAME.exec(body);
+	if (otherGame?.[0] === body) return t("api.error.updateOtherGame", { found: otherGame[1], count: otherGame[2] });
+	const injected = UPDATE_INJECTED.exec(body);
+	if (injected?.[0] === body) return t("api.error.updateInjected", { file: injected[1] });
 
 	const versions = DOWNGRADE_VERSIONS.exec(body);
 	if (versions?.[0] === body && versions[1].length <= 64 && versions[2].length <= 64) {

@@ -311,6 +311,25 @@ export async function completeOpenProjectDb(
   return result;
 }
 
+/** Continue a saved project with a new version of its game. */
+export async function completeUpdateProject(
+  databasePath: string,
+  gamePath: string,
+  newGamePath: string,
+  formatId: string,
+  deps: {
+    setProject: (p: ProjectInfo) => void;
+    queryClient: QueryClient;
+  },
+): Promise<ProjectOpenResponse> {
+  const { updateProject } = await import("./api");
+  const result = await openProjectTransition(() => updateProject(databasePath, gamePath, newGamePath, formatId));
+  deps.setProject(projectFromOpenResponse(result));
+  dropProjectQueries(deps.queryClient);
+  void deps.queryClient.invalidateQueries({ queryKey: ["config"] });
+  return result;
+}
+
 export type FormatPickerLocationState = {
   formatPickerPath?: string;
 };

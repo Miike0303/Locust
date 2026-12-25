@@ -93,6 +93,18 @@ pub async fn resume_project(
     apply_saved_project(&state.0, database_path, game_path, format_id, true).await
 }
 
+/// Take a saved project to a new version of its game.
+#[tauri::command]
+pub async fn update_project(
+    database_path: String,
+    game_path: String,
+    new_game_path: String,
+    format_id: String,
+    state: State<'_, AppStateWrapper>,
+) -> Result<ProjectOpenResponse, String> {
+    apply_update_project(&state.0, database_path, game_path, new_game_path, format_id).await
+}
+
 #[tauri::command]
 pub async fn open_project(
     path: String,
@@ -177,26 +189,56 @@ async fn apply_saved_project(
     format_id: String,
     verified_resume: bool,
 ) -> Result<ProjectOpenResponse, String> {
+    let open = if verified_resume {
+        project::open_verified_saved_project
+    } else {
+        project::open_project_db
+    };
+    switch_project(s, move |state| {
+        open(
+            &state.db,
+            &state.format_registry,
+            Path::new(&database_path),
+            Path::new(&game_path),
+            &format_id,
+        )
+    })
+    .await
+}
+
+async fn apply_update_project(
+    s: &Arc<AppState>,
+    database_path: String,
+    game_path: String,
+    new_game_path: String,
+    format_id: String,
+) -> Result<ProjectOpenResponse, String> {
+    switch_project(s, move |state| {
+        let update = project::GameUpdate {
+            database_path: Path::new(&database_path),
+            old_game: Path::new(&game_path),
+            new_game: Path::new(&new_game_path),
+            format_id: &format_id,
+        };
+        project::update_project(&state.db, &state.format_registry, &update)
+    })
+    .await
+}
+
+/// Run `open` as the only project operation; its result is the project on screen.
+async fn switch_project(
+    s: &Arc<AppState>,
+    open: impl FnOnce(&AppState) -> locust_core::error::Result<project::ProjectOpenOutcome>
+        + Send
+        + 'static,
+) -> Result<ProjectOpenResponse, String> {
     let s = s.clone();
     let exclusive = try_project_operation(&s)?;
     run_owned_project_operation(exclusive, async move {
-        let open = if verified_resume {
-            project::open_verified_saved_project
-        } else {
-            project::open_project_db
-        };
         let open_state = s.clone();
-        let outcome = run_blocking(move || {
-            open(
-                &open_state.db,
-                &open_state.format_registry,
-                Path::new(&database_path),
-                Path::new(&game_path),
-                &format_id,
-            )
-        })
-        .await?
-        .map_err(|e| e.to_string())?;
+        let outcome = run_blocking(move || open(&open_state))
+            .await?
+            .map_err(|e| e.to_string())?;
 
         let persistence_warning = remember_open_project(&s, &outcome, true).await;
         {
@@ -3957,6 +3999,40 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_file(&first.database_path);
         let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[tokio::test]
+    async fn update_project_takes_the_translation_to_the_new_version() {
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let game = fixture.path().join(name);
+            std::fs::create_dir(&game).unwrap();
+            std::fs::write(game.join("story.html"), "<p>Hello</p>").unwrap();
+            game.to_string_lossy().into_owned()
+        };
+        let (old, new) = (folder("game 1"), folder("game 2"));
+        let state = locust_server::create_test_state();
+        let html = || "html-game".to_string();
+        let opened = apply_open_project(&state, old.clone(), Some(html()), false)
+            .await
+            .unwrap();
+        let rows = state.db.get_entries(&EntryFilter::default()).unwrap();
+        let hero = rows.into_iter().find(|e| e.source == "Hello").unwrap();
+        state
+            .db
+            .save_translation(&hero.id, "Hola", "mock")
+            .await
+            .unwrap();
+        let updated = apply_update_project(&state, opened.database_path, old, new, html())
+            .await
+            .unwrap();
+        assert_eq!(updated.project_name, "game 2");
+        let kept = state.db.get_entry(&hero.id).unwrap().unwrap();
+        assert_eq!(kept.translation.as_deref(), Some("Hola"));
+        assert_eq!(
+            state.current_project.read().await.clone().unwrap().name,
+            "game 2"
+        );
     }
 
     #[tokio::test]

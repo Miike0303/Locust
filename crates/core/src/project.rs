@@ -5,12 +5,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AppConfig;
 use crate::database::{
-    fold_path_case, path_identity_key, paths_identical, sha256_hex, Database, GuardedMerge,
+    fold_path_case, path_identity_key, paths_identical, sha256_hex, Database, EntryFilter,
+    GuardedMerge,
 };
 use crate::error::{LocustError, Result};
 use crate::extraction::{resolve_game_root, FormatRegistry};
 use crate::file_identity::same_file;
-use crate::models::{OutputMode, StringEntry};
+use crate::injection_transaction::{injected_file_in_place, output_key};
+use crate::models::{OutputMode, StringEntry, INJECTION_SOURCE_METADATA_KEY};
 
 /// Hold the shared game lock throughout extraction and database merge, so an
 /// injector in another process cannot turn a mixed generation into new source.
@@ -191,10 +193,7 @@ fn moved_from(recordings: &[crate::database::InjectionRecording], path: &Path) -
 /// Recordings and rows name absolute paths: after a move, point them at the
 /// folder the game is in now, so it can be injected and packed again.
 fn follow_moved_game(db: &Database, path: &Path) -> Result<()> {
-    let mut recordings = Vec::new();
-    for lang in db.list_recorded_langs()? {
-        recordings.extend(db.get_injection(lang.as_deref())?);
-    }
+    let recordings = saved_recordings(db)?;
     if let Some(from) = moved_from(&recordings, path) {
         db.relocate_game(&from, &std::path::absolute(game_folder(path))?)?;
     }
@@ -807,25 +806,39 @@ fn open_project_with(
     let mut open_warnings = Vec::new();
     append_skipped_legacy_db_warning(&mut open_warnings, &path, &database_path)?;
     let _source_lock = lock_game_source(&path)?;
+    let existing = database_path.try_exists()?;
+    let owned = |candidate: &Database, _: &[StringEntry]| {
+        let identity = candidate.get_project_metadata(GAME_ROOT_IDENTITY)?;
+        if existing && !identity_matches_game(&database_path, identity, &path)? {
+            return Err(foreign_project_db_error(&database_path));
+        }
+        Ok(())
+    };
+    let game = (plugin, path.as_path());
+    merge_game(db, registry, game, &database_path, open_warnings, owned)
+}
 
+/// Extract the game in `game` and merge it into the project at `database_path`,
+/// which becomes the live one when all of it worked. `check` can refuse the merge.
+/// The caller holds the source lock.
+fn merge_game(
+    db: &Database,
+    registry: &FormatRegistry,
+    game: (&dyn crate::extraction::FormatPlugin, &Path),
+    database_path: &Path,
+    open_warnings: Vec<String>,
+    check: impl FnOnce(&Database, &[StringEntry]) -> Result<()>,
+) -> Result<ProjectOpenOutcome> {
+    let (plugin, path) = game;
     let format_id = plugin.id().to_string();
     let format_name = plugin.name().to_string();
     let supported_modes = plugin.supported_modes();
-    let extraction = plugin.extract_with_diagnostics(&path)?;
+    let extraction = plugin.extract_with_diagnostics(path)?;
     let mut extraction_warnings = extraction.bounded_warnings();
 
-    let existing = database_path.try_exists()?;
-    let candidate = Database::open(&database_path)?;
-    if existing
-        && !identity_matches_game(
-            &database_path,
-            candidate.get_project_metadata(GAME_ROOT_IDENTITY)?,
-            &path,
-        )?
-    {
-        return Err(foreign_project_db_error(&database_path));
-    }
-    follow_moved_game(&candidate, &path)?;
+    let candidate = Database::open(database_path)?;
+    check(&candidate, &extraction.entries)?;
+    follow_moved_game(&candidate, path)?;
     let copy = UpdateCopy::before_merge(&candidate, &extraction.entries, extraction.complete)?;
     let merge = match candidate.merge_extraction(
         &format_id,
@@ -843,7 +856,7 @@ fn open_project_with(
                 None => id,
             });
             return Err(other_engine_error(
-                &database_path,
+                database_path,
                 translations,
                 &format_name,
                 recorded.as_deref(),
@@ -857,7 +870,7 @@ fn open_project_with(
     )?;
     candidate.set_project_metadata(
         GAME_ROOT_IDENTITY,
-        &serde_json::json!(path_identity_key(&path)),
+        &serde_json::json!(path_identity_key(path)),
     )?;
     let total_strings = candidate.get_stats()?.total;
     extraction_warnings.extend(open_warnings);
@@ -872,10 +885,10 @@ fn open_project_with(
         format_id,
         format_name,
         total_strings,
-        project_path: path,
+        project_path: path.to_path_buf(),
         project_name,
         supported_modes,
-        database_path,
+        database_path: database_path.to_path_buf(),
         added: merge.added,
         updated: merge.updated,
         stale_source_reset: merge.stale_source_reset,
@@ -886,6 +899,165 @@ fn open_project_with(
     };
     db.replace_with(candidate);
     Ok(outcome)
+}
+
+/// A saved project, the game that it translates, and a new version of that game.
+/// The new version may be in the folder of the old one.
+pub struct GameUpdate<'a> {
+    pub database_path: &'a Path,
+    pub old_game: &'a Path,
+    pub new_game: &'a Path,
+    pub format_id: &'a str,
+}
+
+/// Go on translating with a new version of the game. A version in another folder
+/// gets a copy of the project, so the one of the old version stays as it is.
+pub fn update_project(
+    db: &Database,
+    registry: &FormatRegistry,
+    update: &GameUpdate,
+) -> Result<ProjectOpenOutcome> {
+    update_project_with(
+        db,
+        registry,
+        update,
+        &AppConfig::config_dir(),
+        dir_is_writable,
+    )
+}
+
+fn update_project_with(
+    db: &Database,
+    registry: &FormatRegistry,
+    update: &GameUpdate,
+    config_dir: &Path,
+    writable: impl Fn(&Path) -> bool,
+) -> Result<ProjectOpenOutcome> {
+    let new_game = update.new_game;
+    if !new_game.exists() {
+        return Err(LocustError::ProjectNotFound(new_game.display().to_string()));
+    }
+    let path = resolve_game_root(new_game, registry);
+    let plugin = source_plugin(registry, new_game, &path, Some(update.format_id))?;
+    probe_locust_project_db(update.database_path)?;
+    // As the project recorded it; the folder may be gone.
+    let old = update.old_game;
+    let _source_lock = lock_game_source(&path)?;
+    let game = (plugin, path.as_path());
+    if paths_identical(old, &path) {
+        let project = update.database_path;
+        return merge_game(db, registry, game, project, Vec::new(), |saved, entries| {
+            refuse_injected_text(saved, entries, &path)?;
+            refuse_other_game(saved, entries)
+        });
+    }
+
+    let project = folder_open_db_path_with(&path, config_dir, writable)?;
+    if project.try_exists()? {
+        return Err(LocustError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the new version already has a Locust project: \"{}\". Close Locust, move that \
+                 file to another folder and update again",
+                project.display()
+            ),
+        )));
+    }
+    if let Some(parent) = project.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let take_over = |candidate: &Database, entries: &[StringEntry]| {
+        refuse_injected_text(candidate, entries, &path)?;
+        refuse_other_game(candidate, entries)?;
+        // The folder of a selected file, which may be gone.
+        let old = match old.parent() {
+            Some(parent) if path.is_file() => parent,
+            _ => old,
+        };
+        candidate.relocate_rows(old, &std::path::absolute(game_folder(&path))?)
+    };
+    // Under a name of its own first, so a failed copy never touches another file.
+    let copy = project.with_file_name(format!(".locust-update-{}", uuid::Uuid::new_v4()));
+    let copied = Database::snapshot_existing(update.database_path, &copy)
+        .and_then(|()| Ok(std::fs::rename(&copy, &project)?));
+    if let Err(error) = copied {
+        let _ = std::fs::remove_file(&copy);
+        return Err(error);
+    }
+    let updated = merge_game(db, registry, game, &project, Vec::new(), take_over);
+    if updated.is_err() {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut file = project.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+    }
+    updated
+}
+
+/// The text that an injection wrote must not become the text of the game. After an
+/// update in the same folder, some files can still be the translated ones, and a
+/// folder can be a copy of the translated game.
+fn refuse_injected_text(project: &Database, entries: &[StringEntry], path: &Path) -> Result<()> {
+    let folder = game_folder(path);
+    let files: std::collections::HashSet<&Path> = entries
+        .iter()
+        .map(|entry| entry.file_path.as_path())
+        .collect();
+    let sources: Vec<PathBuf> = files
+        .into_iter()
+        .map(|file| output_key(file.strip_prefix(folder).unwrap_or(file)))
+        .collect();
+    // An archive holds the files that its rows name.
+    let has_text = |file: &Path| {
+        let file = output_key(file);
+        sources.iter().any(|source| source.starts_with(&file))
+    };
+    let recordings = saved_recordings(project)?;
+    match injected_file_in_place(path, &recordings, has_text)? {
+        None => Ok(()),
+        Some(file) => Err(LocustError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "a file of this folder still has the translation that Locust wrote: \"{file}\". \
+                 Choose a clean copy of the new version. Nothing was changed"
+            ),
+        ))),
+    }
+}
+
+fn saved_recordings(db: &Database) -> Result<Vec<crate::database::InjectionRecording>> {
+    let mut recordings = Vec::new();
+    for lang in db.list_recorded_langs()? {
+        recordings.extend(db.get_injection(lang.as_deref())?);
+    }
+    Ok(recordings)
+}
+
+/// A folder chosen by mistake must not take the translations of another game. A
+/// new version still has many of the texts. Rows of a pivot project hold another
+/// language than the game; their merge has its own check.
+fn refuse_other_game(project: &Database, entries: &[StringEntry]) -> Result<()> {
+    let texts: std::collections::HashSet<&str> =
+        entries.iter().map(|entry| entry.source.as_str()).collect();
+    let mut translated = 0_usize;
+    let mut found = 0_usize;
+    for row in project.get_entries(&EntryFilter::default())? {
+        if row.translation.is_some() && !row.metadata.contains_key(INJECTION_SOURCE_METADATA_KEY) {
+            translated += 1;
+            found += usize::from(texts.contains(row.source.as_str()));
+        }
+    }
+    if translated == 0 || found * 20 >= translated {
+        return Ok(());
+    }
+    Err(LocustError::IoError(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "this is not a version of the same game: {found} of the {translated} translated \
+             texts are in it. Nothing was changed"
+        ),
+    )))
 }
 
 fn not_a_locust_db(path: &Path) -> LocustError {
@@ -1955,6 +2127,146 @@ mod tests {
         hero.translation = Some("Hola".into());
         hero.status = StringStatus::Approved;
         saved.save_entries(&[hero]).unwrap();
+    }
+
+    fn update(
+        live: &Database,
+        config: &Path,
+        database_path: &Path,
+        old_game: &Path,
+        new_game: &Path,
+    ) -> Result<ProjectOpenOutcome> {
+        let update = GameUpdate {
+            database_path,
+            old_game,
+            new_game,
+            format_id: "tsv-test",
+        };
+        update_project_with(live, &registry(), &update, config, |_| true)
+    }
+
+    #[test]
+    fn a_new_version_in_another_folder_gets_the_translation_and_its_own_project() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config = fixture.path().join("config");
+        let old = w10_game(fixture.path(), "Game 1", "hero\tHello");
+        let new = w10_game(fixture.path(), "Game 2", "hero\tHello\nvillain\tEvil");
+        let project = fixture.path().join("Game 1.locust.db");
+        save_folder_translation(&project, &old);
+
+        let live = Database::open_in_memory().unwrap();
+        let outcome = update(&live, &config, &project, &old, &new).unwrap();
+        assert_eq!(
+            outcome.database_path,
+            fixture.path().join("Game 2.locust.db")
+        );
+        assert_eq!(outcome.project_name, "Game 2");
+        assert_eq!((outcome.added, outcome.total_strings), (1, 2));
+        assert_eq!(live.path(), outcome.database_path);
+        let hero = live.get_entry("hero").unwrap().unwrap();
+        assert_eq!(hero.translation.as_deref(), Some("Hola"));
+        assert_eq!(hero.status, StringStatus::Approved);
+        assert_eq!(hero.file_path, new.join("extract.tsv"));
+
+        // The project of the old version is as it was.
+        let saved = Database::open(&project).unwrap();
+        assert_eq!(saved.get_stats().unwrap().total, 1);
+        assert_eq!(
+            saved.get_entry("hero").unwrap().unwrap().file_path,
+            old.join("extract.tsv")
+        );
+    }
+
+    #[test]
+    fn a_new_version_in_the_same_folder_updates_the_project_that_was_chosen() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config = fixture.path().join("config");
+        let game = w10_game(fixture.path(), "Game", "hero\tHello\nvillain\tEvil");
+        let project = fixture.path().join("my work.locust.db");
+        save_folder_translation(&project, &game);
+
+        let live = Database::open_in_memory().unwrap();
+        let outcome = update(&live, &config, &project, &game, &game).unwrap();
+        assert_eq!(outcome.database_path, project);
+        assert_eq!((outcome.added, outcome.total_strings), (1, 2));
+        assert!(!fixture.path().join("Game.locust.db").exists());
+    }
+
+    #[test]
+    fn a_new_version_with_its_own_project_is_not_replaced() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config = fixture.path().join("config");
+        let old = w10_game(fixture.path(), "Game 1", "hero\tHello");
+        let new = w10_game(fixture.path(), "Game 2", "hero\tHello");
+        let project = fixture.path().join("Game 1.locust.db");
+        let other = fixture.path().join("Game 2.locust.db");
+        save_folder_translation(&project, &old);
+        save_folder_translation(&other, &new);
+        let before = std::fs::read(&other).unwrap();
+
+        let live = Database::open_in_memory().unwrap();
+        let error = update(&live, &config, &project, &old, &new).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the new version already has a Locust project"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+        assert_eq!(live.path(), PathBuf::from(":memory:"));
+    }
+
+    #[test]
+    fn another_game_does_not_take_the_place_of_a_new_version() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config = fixture.path().join("config");
+        let old = w10_game(fixture.path(), "Game", "hero\tHello");
+        let other = w10_game(fixture.path(), "Other", "hero\tGood evening");
+        let project = fixture.path().join("Game.locust.db");
+        save_folder_translation(&project, &old);
+
+        let live = Database::open_in_memory().unwrap();
+        let error = update(&live, &config, &project, &old, &other).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not a version of the same game: 0 of the 1 translated"),
+            "{error}"
+        );
+        let mut left: Vec<_> = std::fs::read_dir(fixture.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains("Other"))
+            .collect();
+        left.sort();
+        assert_eq!(left, ["Other"], "no half-made project stays behind");
+        assert_eq!(live.path(), PathBuf::from(":memory:"));
+    }
+
+    #[test]
+    fn rows_that_an_incomplete_reading_keeps_follow_the_new_version() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config = fixture.path().join("config");
+        let old = w10_game(fixture.path(), "Game 1", "hero\tHello");
+        let new = w10_game(fixture.path(), "Game 2", "hero\tHello");
+        std::fs::write(new.join("unread-container"), "").unwrap();
+        let project = fixture.path().join("Game 1.locust.db");
+        save_folder_translation(&project, &old);
+        // The old version was deleted.
+        std::fs::remove_dir_all(&old).unwrap();
+        let mut extra = StringEntry::new("locked", "Bye", old.join("extract.tsv"));
+        extra.translation = Some("Chau".into());
+        Database::open(&project)
+            .unwrap()
+            .save_entries(&[extra])
+            .unwrap();
+
+        let live = Database::open_in_memory().unwrap();
+        let outcome = update(&live, &config, &project, &old, &new).unwrap();
+        assert!(!outcome.extraction_warnings.is_empty());
+        let kept = live.get_entry("locked").unwrap().unwrap();
+        assert_eq!(kept.translation.as_deref(), Some("Chau"));
+        assert!(kept.file_path.ends_with(Path::new("Game 2/extract.tsv")));
     }
 
     #[test]
