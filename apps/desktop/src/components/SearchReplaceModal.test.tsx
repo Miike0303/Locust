@@ -133,6 +133,35 @@ for (const tauri of [true, false]) {
   });
 }
 
+test("a replacement that costs reviews is shown before it is made", async () => {
+  reset();
+  h.entries = [{ ...row, status: "approved" }];
+  await click("replace.replaceAll");
+  assert.equal(h.writes.length, 0);
+  assert.deepEqual(h.toasts, [["warning", t("replace.toast.checkFirst")]]);
+  const shown = nodes(render()).filter(n => n.type === "p").map(n => n.props.children);
+  assert.ok(shown.includes(t("replace.reviewsLost", { count: 1 })));
+  await click("replace.replaceAll");
+  assert.equal(h.writes.length, 1);
+});
+
+test("a preview only counts for the reviews and the text that it showed", async () => {
+  reset();
+  h.entries = [{ ...row }];
+  await click("replace.previewBtn");
+  h.entries = [{ ...row, status: "approved" }];
+  await click("replace.replaceAll");
+  assert.equal(h.writes.length, 0);
+  assert.deepEqual(h.toasts, [["warning", t("replace.toast.checkFirst")]]);
+  // The text cannot change while the rows are read.
+  for (const loading of [false, true]) {
+    h.states[3] = loading;
+    for (const id of ["replace-find", "replace-with"]) {
+      assert.equal(nodes(render()).find(n => n.props?.id === id).props.disabled, loading);
+    }
+  }
+});
+
 for (const locale of ["en", "es"] as const) {
   test(`${locale}: outdated translations are left for review and reported`, async () => {
     reset(locale);

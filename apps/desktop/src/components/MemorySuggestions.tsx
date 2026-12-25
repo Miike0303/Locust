@@ -36,7 +36,7 @@ export default function MemorySuggestions({ projectKey, entry, sampleSources, bu
   if (!suggestions.data?.suggestions.length) return null;
 
   return <section aria-label={t("detail.memory.title")} className="space-y-2 text-caption text-text">
-    <h3 className="font-medium text-text-muted">{t("detail.memory.title")}</h3>
+    <h3 className="font-medium text-text-muted">{t("detail.memory.title")}<span className="font-normal">{` (${langPair})`}</span></h3>
     {suggestions.data.suggestions.map(suggestion => <article key={JSON.stringify([suggestion.source, suggestion.translation])} className="space-y-1.5">
       <div className="flex items-center gap-2">
         <span className="rounded-full bg-accent-muted px-2 py-0.5 font-semibold text-accent-fg">{memoryScorePercent(suggestion.score)}</span>

@@ -1461,6 +1461,7 @@ export const en = {
   "replace.previewBtn": "Preview",
   "replace.replacing": "Replacing…",
   "replace.replaceAll": "Replace all",
+  "replace.toast.checkFirst": "Nothing was replaced yet: some of these translations are reviewed or approved. Check the preview, then choose Replace all again.",
   "replace.toast.enterFind": "Enter text to find",
   "replace.toast.noMatches": "No translation matches",
   "replace.toast.nothing": "Nothing to replace",

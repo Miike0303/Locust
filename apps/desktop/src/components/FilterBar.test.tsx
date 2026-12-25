@@ -9,6 +9,7 @@ import type { StringFilter } from "../lib/api";
 const h = {
   slots: [] as any[], cursor: 0, effects: [] as (() => void)[], dirty: false,
   updates: [] as Partial<StringFilter>[], useEditorStore, t,
+  facets: undefined as undefined | { file_paths: string[]; tags: string[] },
   useState(initial: any) {
     const index = h.cursor++, slots = h.slots;
     if (!(index in slots)) slots[index] = typeof initial === "function" ? initial() : initial;
@@ -35,7 +36,7 @@ const hooks = registerHooks({
         "../lib/i18n": "export const useT=()=>h.t;",
         "../stores/editorStore": "export const useEditorStore=selector=>selector?selector(h.useEditorStore.getState()):h.useEditorStore.getState();",
         "../stores/projectStore": "export const useProjectStore=selector=>selector({project:null});",
-        "@tanstack/react-query": "export const useQuery=()=>({data:undefined});",
+        "@tanstack/react-query": "export const useQuery=()=>({data:h.facets});",
       };
       if (stubs[specifier]) return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent("const h=globalThis.__filterBar;" + stubs[specifier])}` };
     }
@@ -70,6 +71,24 @@ function typeSearch(value: string) {
   search().props.onChange({ target: { value } });
   render();
 }
+test("the file filter takes the name that the table shows", () => {
+  h.facets = { file_paths: ["data/Map001.json", "data/Map002.json", "a/intro.ks", "b/intro.ks"], tags: [] };
+  const field = () => render().find(node => node.props?.id === "file-path-filter");
+  for (const [typed, expected] of [
+    ["map002.JSON", "data/Map002.json"], ["data/Map001.json", "data/Map001.json"],
+    ["intro.ks", "intro.ks"], ["other.json", "other.json"],
+  ]) {
+    unmount();
+    useEditorStore.setState({ filter: { limit: 100, offset: 0 } });
+    field().props.onChange({ target: { value: typed } });
+    field().props.onBlur();
+    assert.equal(useEditorStore.getState().filter.file_path, expected, typed);
+  }
+  unmount();
+  h.facets = undefined;
+  useEditorStore.setState({ filter: { limit: 100, offset: 0 } });
+});
+
 function pageButton(direction: "previous" | "next") {
   const label = t(direction === "previous" ? "filter.previousPage" : "filter.nextPage");
   const button = render().find(node => node.type === "button" && node.props["aria-label"] === label);

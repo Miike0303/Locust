@@ -1438,6 +1438,7 @@ export const es: Record<keyof typeof en, string> = {
   "replace.previewBtn": "Vista previa",
   "replace.replacing": "Reemplazando…",
   "replace.replaceAll": "Reemplazar todo",
+  "replace.toast.checkFirst": "Todavía no se reemplazó nada: algunas de estas traducciones están revisadas o aprobadas. Compruebe la vista previa y elija Reemplazar todo otra vez.",
   "replace.toast.enterFind": "Introduzca el texto a buscar",
   "replace.toast.noMatches": "No hay coincidencias en las traducciones",
   "replace.toast.nothing": "Nada que reemplazar",
