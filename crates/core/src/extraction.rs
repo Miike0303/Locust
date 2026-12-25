@@ -1516,11 +1516,19 @@ pub(crate) fn validate_injection_spelling(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`ensure_injection_path`], which reads the disk.
+    static PATH_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Inspect only real filesystem components. A UnityFS entry is represented as
 /// bundle-file/CAB-node; probing its virtual suffix would fail with ENOTDIR.
 /// All suffix components are still validated before the physical walk stops.
 fn ensure_injection_path(root: &Path, relative: &Path) -> Result<()> {
     use std::path::Component;
+    #[cfg(test)]
+    PATH_CHECKS.set(PATH_CHECKS.get() + 1);
     if relative.as_os_str().is_empty()
         || relative
             .components()
@@ -1586,7 +1594,15 @@ fn check_entries_for_target(
     } else {
         &selected
     };
+    // Many rows share a file, and one pass asks the disk about it once.
+    let mut checked: HashMap<PathBuf, PathBuf> = HashMap::new();
     for entry in entries {
+        if let Some(relative) = checked.get(&entry.file_path) {
+            if normalize_paths {
+                entry.file_path = root.join(relative);
+            }
+            continue;
+        }
         validate_injection_spelling(&entry.file_path)?;
         let from_cwd = std::path::absolute(&entry.file_path)?;
         let relative = injection_relative(&from_cwd, alias_root)
@@ -1616,6 +1632,7 @@ fn check_entries_for_target(
             )));
         }
         ensure_injection_path(root, &relative)?;
+        checked.insert(entry.file_path.clone(), relative.clone());
         if normalize_paths {
             entry.file_path = root.join(relative);
         }
@@ -1641,12 +1658,19 @@ fn entries_for_copy(
             "injection copy must be a directory".into(),
         ));
     }
+    let mut checked: HashMap<PathBuf, PathBuf> = HashMap::new();
     for entry in &mut entries {
+        if let Some(target) = checked.get(&entry.file_path) {
+            entry.file_path = target.clone();
+            continue;
+        }
         let relative = injection_relative(&entry.file_path, root).ok_or_else(|| {
             LocustError::InjectionError(format!("entry '{}' is outside the source game", entry.id))
         })?;
         ensure_injection_path(&destination, &relative)?;
-        entry.file_path = destination.join(relative);
+        let target = destination.join(relative);
+        checked.insert(entry.file_path.clone(), target.clone());
+        entry.file_path = target;
     }
     Ok(entries)
 }
@@ -2565,6 +2589,47 @@ mod tests {
         assert!(
             entries_for_target(vec![missing], &game).is_ok(),
             "Plugin must report normal missing targets"
+        );
+    }
+
+    #[test]
+    fn a_file_is_checked_once_for_all_its_rows() {
+        let fixture = tempfile::tempdir().unwrap();
+        let game = fixture.path().join("game");
+        let copy = fixture.path().join("copy");
+        for root in [&game, &copy] {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("a.mock"), "A").unwrap();
+            fs::write(root.join("b.mock"), "B").unwrap();
+        }
+        let row = |id: usize, file: &Path| StringEntry::new(id.to_string(), "source", file.into());
+        let mut rows: Vec<_> = (0..50)
+            .map(|id| row(id, &game.join(["a.mock", "b.mock"][id % 2])))
+            .collect();
+        rows.push(row(50, Path::new("a.mock")));
+
+        PATH_CHECKS.set(0);
+        let target = entries_for_target(rows.clone(), &game).unwrap();
+        assert_eq!(PATH_CHECKS.get(), 3, "one for each path that rows record");
+        PATH_CHECKS.set(0);
+        let copied = entries_for_copy(rows.clone(), &game, &copy).unwrap();
+        assert_eq!(PATH_CHECKS.get(), 5, "and one for each file of the copy");
+        for (rows, root) in [(target, &game), (copied, &copy)] {
+            let root = root.canonicalize().unwrap();
+            assert_eq!(rows.len(), 51);
+            for (id, entry) in rows.iter().enumerate() {
+                let file = if id % 2 == 0 { "a.mock" } else { "b.mock" };
+                assert_eq!(entry.id, id.to_string());
+                assert_eq!(entry.file_path, root.join(file));
+            }
+        }
+
+        // A file that was accepted says nothing about the next one.
+        rows.push(row(51, &fixture.path().join("outside.mock")));
+        let error = entries_for_target(rows, &game).unwrap_err().to_string();
+        assert!(
+            error.contains("entry '51' references a file outside"),
+            "{error}"
         );
     }
 
