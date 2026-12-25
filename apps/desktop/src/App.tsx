@@ -8,7 +8,9 @@ import { ResumeProjectDialogHost } from "./components/ResumeProjectDialog";
 import { getConfig, getCurrentProject, setShellLanguage } from "./lib/api";
 import { useLocale } from "./lib/i18n";
 import { restoreBootAppearance } from "./lib/appBoot";
+import { blockReloadKeys } from "./lib/reloadKeys";
 import { resumeRunningTranslation } from "./lib/resumeTranslation";
+import { IS_TAURI } from "./lib/runtime";
 import { useProjectStore } from "./stores/projectStore";
 
 const Welcome = lazy(() => import("./pages/Welcome"));
@@ -25,6 +27,8 @@ export default function App() {
   useEffect(() => {
     setShellLanguage(locale).catch(() => { /* the question stays in English */ });
   }, [locale]);
+
+  useEffect(() => (IS_TAURI ? blockReloadKeys() : undefined), []);
 
   // Boot-time restore: apply persisted appearance and reattach the project
   // still open on the server. Both fail silently when the backend is down.

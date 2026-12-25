@@ -16,6 +16,7 @@ import {
   subscribeProjectOpenChoice,
   type ProjectOpenChoice,
   formatPickerPathFromState,
+  recoveryPathFromState,
   isDetectionFailure,
   openDbCanConfirm,
   openProjectTransition,
@@ -45,6 +46,10 @@ assert.ok(isDetectionFailure("format not detected"));
 assert.equal(isDetectionFailure("path not found"), false);
 assert.equal(isDetectionFailure("detect without the other word"), false);
 
+assert.equal(recoveryPathFromState(null), null);
+assert.equal(recoveryPathFromState({ recoveryPath: " " }), null);
+assert.equal(recoveryPathFromState({ formatPickerPath: "C:\\Games" }), null);
+assert.equal(recoveryPathFromState({ recoveryPath: "C:\\Games\\Title" }), "C:\\Games\\Title");
 assert.equal(formatPickerPathFromState(null), null);
 assert.equal(formatPickerPathFromState({}), null);
 assert.equal(formatPickerPathFromState({ formatPickerPath: "  " }), null);

@@ -346,3 +346,10 @@ export function formatPickerPathFromState(state: unknown): string | null {
   const path = (state as FormatPickerLocationState).formatPickerPath;
   return typeof path === "string" && path.trim() ? path : null;
 }
+
+/** A game whose interrupted injection another page wants to recover on Home. */
+export function recoveryPathFromState(state: unknown): string | null {
+  if (!state || typeof state !== "object") return null;
+  const path = (state as { recoveryPath?: unknown }).recoveryPath;
+  return typeof path === "string" && path.trim() ? path : null;
+}
