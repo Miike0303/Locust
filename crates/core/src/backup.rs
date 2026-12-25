@@ -1500,7 +1500,7 @@ impl BackupManager {
                 InventoryEntry::Directory => 0,
             };
             if read_only.contains(rel) {
-                progress::add(size);
+                progress::add(size)?;
                 continue; // Windows cannot replace it, and it has the right content.
             }
             let dest = destination(rel);
@@ -1520,7 +1520,7 @@ impl BackupManager {
                 if fs::metadata(&dest)?.permissions() != permissions {
                     fs::set_permissions(&dest, permissions)?;
                 }
-                progress::add(size);
+                progress::add(size)?;
                 continue;
             }
             match entry {

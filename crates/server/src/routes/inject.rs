@@ -95,7 +95,7 @@ async fn inject_owned(
         let backup = state.backup_manager.clone();
         let progress = state.file_progress.clone();
         let report = tokio::task::spawn_blocking(move || {
-            locust_core::backup::progress::track(&progress, || {
+            locust_core::backup::progress::track_cancellable(&progress, || {
                 locust_core::extraction::inject_direct(
                     &registry, &db, &backup, &game_path, &format_id, &languages,
                 )
@@ -103,7 +103,7 @@ async fn inject_owned(
         })
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(|e| err(injection_status(&e), e))?;
         return Ok(Json(serde_json::to_value(report).unwrap_or_default()));
     }
 
@@ -134,7 +134,9 @@ async fn inject_owned(
             req.output_dir.map(PathBuf::from),
             tx,
         );
-        locust_core::backup::progress::track(&progress, || runtime.block_on(injected))
+        locust_core::backup::progress::track_cancellable(&progress, || {
+            runtime.block_on(injected)
+        })
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -149,7 +151,7 @@ async fn inject_owned(
                 if capacity_refusal {
                     StatusCode::UNPROCESSABLE_ENTITY
                 } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
+                    injection_status(&e)
                 },
                 e,
             )
@@ -175,6 +177,13 @@ async fn inject_owned(
         );
     }
     Ok(Json(body))
+}
+
+fn injection_status(error: &locust_core::error::LocustError) -> StatusCode {
+    match error {
+        locust_core::error::LocustError::InjectionCancelled => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 // ─── Register language (RPG Maker multi-lang UI) ───────────────────────────
@@ -453,7 +462,9 @@ mod tests {
             }))
             .unwrap();
             let _ = inject_owned(state.clone(), request).await.unwrap();
-            let expected = serde_json::json!({"step": "write", "done": 0, "total": 0});
+            let expected = serde_json::json!({
+                "step": "write", "done": 0, "total": 0, "can_cancel": true, "cancelling": false,
+            });
             assert_eq!(seen.recv().unwrap(), expected, "direct: {direct}");
 
             let (url, server) = start_test_server(state).await;
@@ -463,7 +474,70 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(idle.text().await.unwrap(), "null");
+            let nothing = client()
+                .post(format!("{url}/api/file-activity/cancel"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(nothing.text().await.unwrap(), "false");
             server.abort();
+        }
+    }
+
+    /// The user cancels while this one writes.
+    struct Cancelled(Arc<locust_core::backup::progress::Progress>);
+
+    impl locust_core::extraction::FormatPlugin for Cancelled {
+        fn id(&self) -> &str {
+            "cancelled"
+        }
+        fn name(&self) -> &str {
+            "Cancelled"
+        }
+        fn supported_extensions(&self) -> &[&str] {
+            &["bin"]
+        }
+        fn extract(&self, _: &Path) -> locust_core::error::Result<Vec<StringEntry>> {
+            unreachable!()
+        }
+        fn inject(
+            &self,
+            path: &Path,
+            entries: &[StringEntry],
+        ) -> locust_core::error::Result<locust_core::extraction::InjectionReport> {
+            assert!(self.0.cancel());
+            CapacitySentinel.inject(path, entries)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_injection_changes_no_game() {
+        for direct in [false, true] {
+            let mut state = create_test_state();
+            let root = state.config_path.parent().unwrap().to_path_buf();
+            let game = root.join("game");
+            std::fs::create_dir(&game).unwrap();
+            std::fs::write(game.join("story.bin"), b"original").unwrap();
+            let mut registry = FormatRegistry::new();
+            registry.register(Box::new(Cancelled(state.file_progress.clone())));
+            let mutable = Arc::get_mut(&mut state).unwrap();
+            mutable.format_registry = Arc::new(registry);
+            mutable.backup_manager = Arc::new(BackupManager::new(root.join("backups")));
+            mark_project_open(&state).await;
+            let row = translated("slot", "abc", "story.bin", "fit");
+            state.db.save_entries(&[row]).unwrap();
+            let request = serde_json::from_value(serde_json::json!({
+                "project_path": game, "format_id": "cancelled", "direct": direct,
+                "languages": ["es"], "output_dir": root.join("output"),
+            }))
+            .unwrap();
+            let refused = inject_owned(state.clone(), request).await.unwrap_err();
+            let expected = "The injection was cancelled. The game was not changed.";
+            assert_eq!(refused, (StatusCode::CONFLICT, expected.to_string()));
+            assert_eq!(std::fs::read(game.join("story.bin")).unwrap(), b"original");
+            assert!(!root.join("output/game-es").exists(), "direct: {direct}");
+            assert!(state.db.get_injection(Some("es")).unwrap().is_none());
+            locust_core::injection_transaction::ensure_no_pending(&game).unwrap();
         }
     }
 

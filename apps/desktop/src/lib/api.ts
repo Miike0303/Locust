@@ -768,8 +768,10 @@ export const inject = (params: InjectParams): Promise<MultiLangReport> =>
     .finally(refreshGameState);
 
 /** The step of the injection or restore that is running. `total` is an estimate, or 0. */
-export interface FileActivity { step: string; done: number; total: number }
+export interface FileActivity { step: string; done: number; total: number; can_cancel: boolean; cancelling: boolean }
 export const getFileActivity = (): Promise<FileActivity | null> => request("/file-activity", undefined, 404);
+/** Stop the running injection before it changes the game. False when that is too late. */
+export const cancelFileActivity = (): Promise<boolean> => request("/file-activity/cancel", { method: "POST" });
 
 /** Register a language in RM multi-lang UI (Iavra / VisuMZ / Map choices). */
 export interface RegisterLangParams {

@@ -408,6 +408,20 @@ for (const locale of ["en", "es"] as const) {
   });
 }
 
+test("a cancelled injection is no error, and the form stays as it was", async () => {
+  for (const shape of ["Tauri", "HTTP"]) {
+    reset("es", "replace");
+    const raw = "The injection was cancelled. The game was not changed.";
+    injectFailure = shape === "HTTP" ? new Error(`409: ${raw}`) : raw;
+    setOutput("/output");
+    await button(h.t("inject.copyAction")).props.onClick();
+    const message = h.t("api.error.injectionCancelled");
+    assert.deepEqual(h.toasts, [["info", message]]);
+    assert.deepEqual(h.logs, [["info", message, undefined, "inject"]]);
+    assert.equal(button(h.t("inject.copyAction")).props.disabled, false);
+  }
+});
+
 test("capacity recovery clears on close and stays scoped when the project changes", async () => {
   reset("en", "replace");
   binaryCount = 2;

@@ -32,7 +32,7 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
             break;
         }
         total += n as u64;
-        crate::backup::progress::add(n as u64);
+        crate::backup::progress::add(n as u64)?;
         hasher.update(&buf[..n]);
     }
     Ok((hex::encode(hasher.finalize()), total))

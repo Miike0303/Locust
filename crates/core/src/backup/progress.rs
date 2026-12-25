@@ -4,9 +4,11 @@
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
+
+use crate::error::{LocustError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,19 +26,57 @@ pub struct Activity {
     pub step: Step,
     pub done: u64,
     pub total: u64,
+    pub can_cancel: bool,
+    pub cancelling: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Cancel {
+    /// It cannot be cancelled, or not any more.
+    #[default]
+    Fixed,
+    Open,
+    /// The next read or copy of a file fails.
+    Asked,
+    /// It ends without a result, and reads files to remove what it made.
+    Stopped,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// The step, and the bytes that are done and expected.
+    activity: Option<(Step, u64, u64)>,
+    cancel: Cancel,
 }
 
 /// One owner shows it, and one operation at a time fills it.
 #[derive(Debug, Default)]
-pub struct Progress(Mutex<Option<Activity>>);
+pub struct Progress(Mutex<State>);
 
 impl Progress {
-    pub fn now(&self) -> Option<Activity> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn set(&self, activity: Option<Activity>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = activity;
+    pub fn now(&self) -> Option<Activity> {
+        let state = self.state();
+        state.activity.map(|(step, done, total)| Activity {
+            step,
+            done,
+            total,
+            can_cancel: state.cancel == Cancel::Open,
+            cancelling: matches!(state.cancel, Cancel::Asked | Cancel::Stopped),
+        })
+    }
+
+    /// Stop the operation before it changes the game. False when that is too late,
+    /// or nothing runs that can be cancelled.
+    pub fn cancel(&self) -> bool {
+        let mut state = self.state();
+        if state.cancel == Cancel::Open {
+            state.cancel = Cancel::Asked;
+        }
+        state.cancel != Cancel::Fixed
     }
 }
 
@@ -70,40 +110,72 @@ pub fn track<T>(progress: &Arc<Progress>, work: impl FnOnce() -> T) -> T {
     struct Ended<'a>(&'a Progress);
     impl Drop for Ended<'_> {
         fn drop(&mut self) {
-            self.0.set(None);
+            *self.0.state() = State::default();
         }
     }
     let _ended = Ended(progress);
     within(Some(progress.clone()), work)
 }
 
-/// The next step begins.
-pub fn step(step: Step, total: u64) {
-    if let Some(progress) = current() {
-        progress.set(Some(Activity {
-            step,
-            done: 0,
-            total,
-        }));
-    }
+/// Like [`track`], for work that calls [`settle`] before it changes the game. The
+/// user can cancel it until then.
+pub fn track_cancellable<T>(
+    progress: &Arc<Progress>,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    track(progress, || {
+        progress.state().cancel = Cancel::Open;
+        settle(work())
+    })
 }
 
-/// `bytes` more were read or written.
-pub(crate) fn add(bytes: u64) {
-    if let Some(progress) = current() {
-        let mut activity = progress.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(activity) = activity.as_mut() {
-            activity.done = activity.done.saturating_add(bytes);
+/// From here on nobody can cancel. An operation that was cancelled gets an error, and
+/// removes what it made.
+pub(crate) fn settle<T>(result: Result<T>) -> Result<T> {
+    let Some(progress) = current() else {
+        return result;
+    };
+    let mut state = progress.state();
+    match state.cancel {
+        Cancel::Asked => {
+            state.cancel = Cancel::Stopped;
+            Err(LocustError::InjectionCancelled)
+        }
+        Cancel::Stopped => result.and(Err(LocustError::InjectionCancelled)),
+        Cancel::Open | Cancel::Fixed => {
+            state.cancel = Cancel::Fixed;
+            result
         }
     }
 }
 
+/// The next step begins.
+pub fn step(step: Step, total: u64) {
+    if let Some(progress) = current() {
+        progress.state().activity = Some((step, 0, total));
+    }
+}
+
+/// `bytes` more were read or written. It fails when the user cancelled the operation.
+pub(crate) fn add(bytes: u64) -> Result<()> {
+    if let Some(progress) = current() {
+        let mut state = progress.state();
+        if state.cancel == Cancel::Asked {
+            return Err(LocustError::InjectionCancelled);
+        }
+        if let Some((_, done, _)) = state.activity.as_mut() {
+            *done = done.saturating_add(bytes);
+        }
+    }
+    Ok(())
+}
+
 /// Copy the rest of `input`, and report each part: one file can be the whole game.
-pub(crate) fn copy(input: &mut File, output: &mut File) -> std::io::Result<()> {
+pub(crate) fn copy(input: &mut File, output: &mut File) -> Result<()> {
     loop {
         match std::io::copy(&mut input.by_ref().take(PART), output)? {
             0 => return Ok(()),
-            part => add(part),
+            part => add(part)?,
         }
     }
 }
@@ -114,7 +186,13 @@ mod tests {
     use crate::backup::{bounded_file_work, BackupManager};
 
     fn activity(step: Step, done: u64, total: u64) -> Option<Activity> {
-        Some(Activity { step, done, total })
+        Some(Activity {
+            step,
+            done,
+            total,
+            can_cancel: false,
+            cancelling: false,
+        })
     }
 
     #[test]
@@ -126,17 +204,13 @@ mod tests {
             assert_eq!(progress.now(), None);
             step(Step::Copy, 30);
             // The workers of a large copy report too.
-            bounded_file_work(&[1, 2, 3, 4], 4, |bytes| {
-                add(*bytes);
-                Ok(())
-            })
-            .unwrap();
+            bounded_file_work(&[1, 2, 3, 4], 4, |bytes| add(*bytes)).unwrap();
             assert_eq!(progress.now(), activity(Step::Copy, 10, 30));
             step(Step::Write, 0);
             assert_eq!(progress.now(), activity(Step::Write, 0, 0));
         });
         assert_eq!(progress.now(), None);
-        add(5);
+        add(5).unwrap();
         let panicked = std::panic::catch_unwind(|| {
             track(&progress, || {
                 step(Step::Check, 1);
@@ -146,6 +220,44 @@ mod tests {
         assert!(panicked.is_err());
         assert_eq!(progress.now(), None);
         assert!(current().is_none());
+    }
+
+    #[test]
+    fn work_can_be_cancelled_until_it_changes_the_game() {
+        let progress = Arc::new(Progress::default());
+        assert!(!progress.cancel(), "nothing runs");
+        let cancelled = |result: Result<()>| matches!(result, Err(LocustError::InjectionCancelled));
+
+        let result = track_cancellable(&progress, || {
+            step(Step::Copy, 9);
+            assert!(progress.now().unwrap().can_cancel);
+            add(1)?;
+            assert!(progress.cancel());
+            let now = progress.now().unwrap();
+            assert!(now.cancelling && !now.can_cancel);
+            assert!(cancelled(
+                bounded_file_work(&[1, 2, 3, 4], 4, |_| add(1)).map(|_| ())
+            ));
+            assert!(cancelled(settle(Ok(()))));
+            // What the operation made is removed now, and its files are read for this.
+            add(1)?;
+            Ok(())
+        });
+        assert!(cancelled(result));
+        assert_eq!(progress.now(), None);
+
+        let result = track_cancellable(&progress, || {
+            step(Step::Copy, 9);
+            settle(Ok(()))?;
+            assert!(!progress.now().unwrap().can_cancel);
+            assert!(!progress.cancel(), "the game is being changed");
+            add(1)
+        });
+        result.unwrap();
+        track(&progress, || {
+            step(Step::Restore, 9);
+            assert!(!progress.cancel(), "a restore ends what it began");
+        });
     }
 
     #[test]

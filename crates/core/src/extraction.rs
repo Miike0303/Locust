@@ -1277,7 +1277,7 @@ impl MultiLangInjector {
             let (injected, staging) = crate::patch::stream::track_prepared_staging(|| {
                 plugin.inject_under_lock(&dest, &entries, &dest_lock)
             });
-            match injected {
+            match crate::backup::progress::settle(injected) {
                 Ok(mut report) => {
                     report.warnings.extend(copy.keep());
                     discard_previous_archives(&mut report, staging);

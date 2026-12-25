@@ -887,7 +887,7 @@ async fn apply_run_inject(
         let progress = s.file_progress.clone();
         let report = tokio::task::spawn_blocking(move || {
             let _exclusive = exclusive;
-            locust_core::backup::progress::track(&progress, || {
+            locust_core::backup::progress::track_cancellable(&progress, || {
                 locust_core::extraction::inject_direct(
                     &registry, &db, &backup, &game_path, &format_id, &languages,
                 )
@@ -929,7 +929,9 @@ async fn apply_run_inject(
                 params.output_dir.map(PathBuf::from),
                 tx,
             );
-            locust_core::backup::progress::track(&progress, || runtime.block_on(injected))
+            locust_core::backup::progress::track_cancellable(&progress, || {
+                runtime.block_on(injected)
+            })
         })
         .await?
         .map_err(|e| e.to_string())?;

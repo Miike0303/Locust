@@ -837,6 +837,10 @@ pub fn create_router_with_origins(state: Arc<AppState>, origins: OriginPolicy) -
         .route("/api/jobs/active", get(routes::jobs::active_jobs))
         .route("/api/file-activity", get(routes::jobs::file_activity))
         .route(
+            "/api/file-activity/cancel",
+            post(routes::jobs::cancel_file_activity),
+        )
+        .route(
             "/api/translate/start",
             post(translate_start).layer(import_body_limit()),
         )

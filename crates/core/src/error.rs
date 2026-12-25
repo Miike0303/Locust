@@ -28,6 +28,10 @@ pub enum LocustError {
     #[error("parse error in {file}: {message}")]
     ParseError { file: String, message: String },
 
+    /// The user stopped it before anything was installed.
+    #[error("The injection was cancelled. The game was not changed.")]
+    InjectionCancelled,
+
     #[error("injection error: {0}")]
     InjectionError(String),
 
