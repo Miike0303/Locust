@@ -39,6 +39,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::archive_replace::{guard_target, note_backups, replace_files};
+use crate::rpgmaker_mv::{is_hangul, is_wide};
 use locust_core::backup::RevisionOriginal;
 use locust_core::error::Result;
 use locust_core::extraction::{Extraction, FormatPlugin, InjectionReport};
@@ -989,6 +990,65 @@ fn prepare_ks_revision<'a>(
     Ok(())
 }
 
+/// Tags after which the text goes on in the same place. A game can define others,
+/// and most of the rest start a new line or page.
+const TAGS_INSIDE_TEXT: [&str; 7] = [
+    "l",
+    "font",
+    "resetfont",
+    "delay",
+    "resetdelay",
+    "wait",
+    "playse",
+];
+
+fn has_word_spaces(c: char) -> bool {
+    let without =
+        matches!(c, '\u{0e00}'..='\u{0eff}' | '\u{1000}'..='\u{109f}' | '\u{1780}'..='\u{17ff}');
+    c.is_alphanumeric() && !without && (is_hangul(c) || !is_wide(c))
+}
+
+/// The engine trims each line and shows the next one after it without a space.
+/// Japanese needs none. In other languages the last word of a line and the first
+/// of the next one would be one word, so the lines in `edited` get the `_` that
+/// tells the engine to keep the space after it.
+fn keep_spaces_between_lines(text: &str, edited: &HashSet<usize>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut state = ScanState::default();
+    let mut previous: Option<char> = None;
+    for (index, physical) in text.split_inclusive('\n').enumerate() {
+        let line = physical.trim_end_matches(['\r', '\n']);
+        let shown = line.trim();
+        let ignored = state == ScanState::default() && (shown.is_empty() || shown.starts_with(';'));
+        let scan = scan_line(line, &mut state);
+        if ignored {
+            out.push_str(physical);
+            continue;
+        }
+        let start = line.len() - line.trim_start().len();
+        let joins = previous.is_some_and(|c| has_word_spaces(c) || ".,;:!?…)»”’\"'".contains(c))
+            && scan.text.first().is_some_and(|range| range.start == start)
+            && shown.starts_with(|c: char| has_word_spaces(c) || "¿¡(«“‘\"'".contains(c))
+            && (shown.chars().find(|c| c.is_alphabetic())).is_none_or(has_word_spaces);
+        if joins && edited.contains(&(index + 1)) {
+            out.push_str(&line[..start]);
+            out.push_str("_ ");
+            out.push_str(&physical[start..]);
+        } else {
+            out.push_str(physical);
+        }
+        previous = scan
+            .text
+            .last()
+            .filter(|range| {
+                let mut after = scan.tags.iter().filter(|tag| tag.range.start >= range.end);
+                !scan.split && after.all(|tag| TAGS_INSIDE_TEXT.contains(&tag.name))
+            })
+            .and_then(|range| line[range.clone()].trim_end().chars().next_back());
+    }
+    out
+}
+
 fn preserved_tags(source: &str, translation: &str) -> bool {
     let old = scan_line(source, &mut ScanState::default());
     let new = scan_line(translation, &mut ScanState::default());
@@ -1231,6 +1291,7 @@ fn apply_ks_translations_with_report(
         }
     }
     let mut edits = Vec::new();
+    let mut edited_lines = HashSet::new();
     for entry in file_entries {
         let Some(translation) = entry.translation.as_deref() else {
             report.skip("untranslated", 1);
@@ -1289,11 +1350,19 @@ fn apply_ks_translations_with_report(
             Some("invalid_placeholders")
         } else if !safe_replacement(slot, &decoded.text, translation) {
             Some("invalid_translation")
-        } else if translation == entry.source {
+        } else if entry.source.strip_prefix("_ ").unwrap_or(&entry.source) == translation {
             Some("unchanged")
         } else {
             None
         };
+        // A translation from an earlier injection counts too: the line before it can
+        // be new.
+        if matches!(slot.kind, SlotKind::Dialogue | SlotKind::Text)
+            && reason.is_none_or(|reason| reason == "unchanged")
+        {
+            let line = locator.split(':').next().unwrap_or_default();
+            edited_lines.extend(line.parse::<usize>());
+        }
         if let Some(reason) = reason {
             report.skip(reason, 1);
             continue;
@@ -1311,6 +1380,7 @@ fn apply_ks_translations_with_report(
     for (range, value) in edits.iter().rev() {
         decoded.text.replace_range(range.clone(), value);
     }
+    decoded.text = keep_spaces_between_lines(&decoded.text, &edited_lines);
     Ok(Some((
         encode_ks_utf8(&decoded),
         edits.len(),
@@ -4259,6 +4329,68 @@ block comment body\r\n\
         bytes.extend_from_slice(text.as_bytes());
         fs::write(&path, bytes).unwrap();
         path
+    }
+
+    #[test]
+    fn lines_that_the_engine_joins_keep_a_space() {
+        let inject = |scenario: &str, texts: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = write_tyrano_layout(dir.path(), "a.ks", scenario, false);
+            let plugin = TyranoPlugin::new();
+            let mut entries = plugin.extract(dir.path()).unwrap();
+            for entry in &mut entries {
+                let found = texts.iter().find(|(source, _)| *source == entry.source);
+                entry.translation = found.map(|(_, text)| text.to_string());
+            }
+            plugin.inject(dir.path(), &entries).unwrap();
+            fs::read_to_string(file).unwrap()
+        };
+        let joined = |between: &str| {
+            let texts = [("今日は", "Hoy hace"), ("いい天気。[p]", "buen tiempo.[p]")];
+            inject(&format!("今日は{between}いい天気。[p]\r\n"), &texts)
+        };
+        // The engine trims each line; a `_` before the text keeps its space.
+        for between in ["\r\n", "\n", "\r\n\r\n", "\r\n; note\r\n"] {
+            let expected = format!("Hoy hace{between}_ buen tiempo.[p]\r\n");
+            assert_eq!(joined(between), expected);
+        }
+        // Another line, page or speaker.
+        for between in ["\r\n[r]\r\n", "\r\n#\r\n", "\r\n*label\r\n", "\r\n@p\r\n"] {
+            let expected = format!("Hoy hace{between}buen tiempo.[p]\r\n");
+            assert_eq!(joined(between), expected);
+        }
+        let texts = [
+            ("一。[l]", "Uno.[l]"),
+            ("二。[l][r]", "Dos.[l][r]"),
+            ("三。", "«Tres»"),
+            ("四。", "四"),
+            ("五。", "¿Cinco"),
+            ("六。", "?"),
+            ("七。", "是…"),
+            ("八。", "“好”"),
+        ];
+        let written = inject(
+            "一。[l]\n二。[l][r]\n三。\n四。\n五。\n六。\n七。\n八。\n",
+            &texts,
+        );
+        assert_eq!(
+            written,
+            "Uno.[l]\n_ Dos.[l][r]\n«Tres»\n四\n¿Cinco\n?\n是…\n“好”\n"
+        );
+        // Only lines with a new translation change.
+        let written = inject("One\ntwo\n三。\nfour\n", &[("三。", "tres")]);
+        assert_eq!(written, "One\ntwo\n_ tres\nfour\n");
+        // The second line was translated in an earlier injection.
+        let texts = [("今日は", "Hoy hace"), ("buen tiempo.", "buen tiempo.")];
+        let written = inject("今日は\nbuen tiempo.\n", &texts);
+        assert_eq!(written, "Hoy hace\n_ buen tiempo.\n");
+        let texts = [("今日は", "Hoy"), ("_ hace", "hace")];
+        assert_eq!(inject("今日は\n_ hace\n", &texts), "Hoy\n_ hace\n");
+        // A second injection reads the line with its `_`.
+        let written = inject("Hoy\n_ hace\n", &[("_ hace", "llueve")]);
+        assert_eq!(written, "Hoy\n_ llueve\n");
+        let again = inject("Hoy\n_ hace\n", &[("_ hace", "_ llueve")]);
+        assert_eq!(again, written);
     }
 
     #[test]
