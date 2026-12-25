@@ -82,7 +82,7 @@ for (const [locale, catalog] of [["en", en], ["es", es]] as const) {
       assert.doesNotMatch(warning, /will be skipped|se omitirán/);
       assert.equal(warning, locale === "en"
         ? `${count} translation(s) exceed binary inject slots — resolve capacity issues before injection`
-        : `${count} traducción(es) superan los huecos binarios de inyección — resuelva los problemas de capacidad antes de inyectar`);
+        : `${count} traducción(es) superan los espacios binarios de inyección — resuelva los problemas de capacidad antes de inyectar`);
     }
   });
 
@@ -155,7 +155,7 @@ const messageCases: [ValidationKind, string, string][] = [
     "La capacidad de inyección registrada (0 bytes, utf8) no es válida. Extraiga esta entrada de nuevo."],
   [{ InvalidInjectionProvenance: { reason: { ConflictingEncodings: { slot_encoding: "utf8", capacity_encoding: "utf16le" } } } },
     "The binary slot uses utf8, but its recorded capacity uses utf16le. Extract this entry again.",
-    "El hueco binario usa utf8, pero su capacidad registrada usa utf16le. Extraiga esta entrada de nuevo."],
+    "El espacio binario usa utf8, pero su capacidad registrada usa utf16le. Extraiga esta entrada de nuevo."],
   [{ InvalidInjectionProvenance: { reason: { CapacitySourceMismatch: { encoding: "utf8", capacity: 100 } } } },
     "The recorded capacity (100 bytes, utf8) does not match the physical source. Extract this entry again.",
     "La capacidad registrada (100 bytes, utf8) no coincide con el original físico. Extraiga esta entrada de nuevo."],
