@@ -116,6 +116,11 @@ async fn resolve_patch_zip_cancellable(
     }
 }
 
+/// How long a server may send nothing. The whole download has no limit: a large
+/// patch over a slow line takes hours, and its size has a limit of its own.
+const SILENCE_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+
 async fn download_patch_zip_async(
     url: &str,
     dest: &Path,
@@ -169,7 +174,7 @@ async fn patch_response_with_policy<F: Fn(std::net::SocketAddr) -> bool>(
         // Disable proxies and connection reuse across hops so neither can
         // bypass address validation. Automatic redirects must remain disabled.
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30 * 60))
+            .read_timeout(SILENCE_LIMIT)
             .connect_timeout(std::time::Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -281,7 +286,14 @@ async fn download_patch_zip_capped<F: Fn(std::net::SocketAddr) -> bool>(
         } else {
             resp.chunk().await
         }
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("download body: {e}")))?;
+        .map_err(|e| {
+            let reason = if e.is_timeout() {
+                "the server stopped sending data".to_owned()
+            } else {
+                e.to_string()
+            };
+            err(StatusCode::BAD_GATEWAY, format!("download body: {reason}"))
+        })?;
         let Some(chunk) = chunk else { break };
         written += chunk.len() as u64;
         if written > max_bytes {
@@ -1771,6 +1783,54 @@ mod download_guard_tests {
             }
         });
         format!("http://{addr}/patch.zip")
+    }
+
+    /// One response of `chunks` pieces with a pause before each, then silence
+    /// or the end.
+    async fn serve_slowly(chunks: usize, pause: std::time::Duration, ends: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 1024]).await;
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            for _ in 0..chunks {
+                tokio::time::sleep(pause).await;
+                let _ = sock.write_all(b"4\r\nAAAA\r\n").await;
+            }
+            if ends {
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        format!("http://{addr}/patch.zip")
+    }
+
+    #[tokio::test]
+    async fn a_download_may_take_long_but_not_go_silent() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = directory.path().join("p.zip");
+        let gib = 1024u64 * 1024 * 1024;
+        let _roomy = locust_core::patch::diskspace::ForcedSpace::set(100 * gib, 200 * gib);
+        // In all it takes longer than the pause that is allowed.
+        let url = serve_slowly(8, SILENCE_LIMIT / 4, true).await;
+        download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap().len(), 32);
+
+        let url = serve_slowly(1, SILENCE_LIMIT / 4, false).await;
+        let result = tokio::time::timeout(
+            SILENCE_LIMIT * 5,
+            download_patch_zip_with_policy(&url, &dest, None, true, |addr| addr.ip().is_loopback()),
+        )
+        .await
+        .expect("a silent server must not hold the download");
+        let (status, message) = result.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(message, "download body: the server stopped sending data");
     }
 
     #[tokio::test]
