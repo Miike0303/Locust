@@ -11,6 +11,7 @@ pub mod qsp;
 pub mod renpy;
 mod renpy_pickle;
 mod revision;
+mod rgss_vocab;
 pub mod rpgmaker_lang;
 pub mod rpgmaker_mv;
 mod rpgmaker_plugins;

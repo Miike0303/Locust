@@ -92,6 +92,12 @@ impl Fixture {
         ] {
             values.push((name, actors.clone()));
         }
+        let code = "module Vocab\n  Damage = \"%s took %s damage!\"\nend\n";
+        let mut zip = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        std::io::Write::write_all(&mut zip, code.as_bytes()).unwrap();
+        let zipped = V::BinaryString(zip.finish().unwrap());
+        let script = V::Array(vec![V::Int(1), V::Str("Vocab".into()), zipped]);
+        values.push(("Scripts", V::Array(vec![script])));
         values.extend([
             ("Map001", map),
             ("CommonEvents", common),
@@ -200,8 +206,8 @@ fn repeated_direct(ext: &str) {
     let mut f = Fixture::new(ext);
     assert_eq!(
         f.rows.len(),
-        52,
-        "all supported database fields and event messages"
+        53,
+        "all supported database fields, event messages and script messages"
     );
     f.translate(1);
     let first = f.inject().unwrap();
@@ -410,7 +416,13 @@ fn direct_revision_stale_source_refused() {
         }
         let live = f.bytes();
         for row in &mut f.rows {
-            row.source = "Stale database source".into();
+            // The values of a script message are compared before the file is read.
+            let values = if row.source.contains("%s") {
+                " %s %s"
+            } else {
+                ""
+            };
+            row.source = format!("Stale database source{values}");
         }
         f.db.save_entries(&f.rows).unwrap();
         let report = f.inject().unwrap();
