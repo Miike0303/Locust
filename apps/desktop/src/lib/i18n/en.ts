@@ -1499,6 +1499,8 @@ export const en = {
   "validate.kind.charLimitLabel": "Character limit exceeded",
   "validate.kind.binarySlotLabel": "Byte limit exceeded",
   "validate.kind.unencodableLabel": "Encoding incompatible",
+  "validate.kind.japaneseLeftLabel": "Japanese text left",
+  "validate.message.japaneseLeft": "Japanese text left: {text}",
   "validate.message.numberMismatchNone": "none",
   "validate.message.numberMismatch": "Visible integers differ. Missing: {missing}. Extra: {extra}.",
   "validate.message.empty": "Translation is empty.",

@@ -373,6 +373,7 @@ export type ValidationKind =
   | { UnencodableTranslation: { encoding: string } }
   | { InconsistentTranslation: { variants: number; common?: string | null } }
   | { NumberMismatch: { missing: string[]; extra: string[] } }
+  | { JapaneseLeft: { text: string } }
   | { InvalidInjectionProvenance: { reason?: InjectionProvenanceReason | null } }
   | "EmptyTranslation"
   | "InvalidInjectionProvenance"
@@ -502,6 +503,7 @@ export function validationKindLabel(kind: ValidationKind): string {
   if ("UnencodableTranslation" in kind) return "UnencodableTranslation";
   if ("InconsistentTranslation" in kind) return "InconsistentTranslation";
   if ("NumberMismatch" in kind) return "NumberMismatch";
+  if ("JapaneseLeft" in kind) return "JapaneseLeft";
   if ("InvalidInjectionProvenance" in kind) return "InvalidInjectionProvenance";
   return "Unknown";
 }

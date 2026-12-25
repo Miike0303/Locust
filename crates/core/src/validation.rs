@@ -558,10 +558,9 @@ fn kanji_digit(c: char) -> Option<u64> {
         .or_else(|| c.to_digit(10).map(u64::from))
 }
 
-/// Inspect only text left by the existing control/placeholder scanners. Remove
-/// their minted tokens too, without introducing word boundaries that could
-/// turn a formatted HP50 into a standalone visible integer.
-fn visible_integers(text: &str) -> (BTreeMap<String, usize>, BTreeSet<String>) {
+/// The text without its controls and placeholders. It has no word boundaries
+/// in their place, which could turn a formatted HP50 into a standalone integer.
+fn visible_text(text: &str) -> String {
     let (masked, placeholders) = crate::placeholder::PlaceholderProcessor::extract(text);
     let mut visible = String::new();
     let mut tail = masked.as_str();
@@ -573,7 +572,35 @@ fn visible_integers(text: &str) -> (BTreeMap<String, usize>, BTreeSet<String>) {
         tail = after;
     }
     visible.push_str(tail);
-    let chars: Vec<_> = visible.chars().map(ascii_digit).collect();
+    visible
+}
+
+/// A part of a Japanese source that its translation still has. Only kana tell
+/// Japanese from Chinese, and a single one can be an ornament or part of a face.
+fn japanese_left(source: &str, translation: &str) -> Option<String> {
+    let kana = |c: char| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ｦ'..='ｯ' | 'ｱ'..='ﾝ');
+    let japanese =
+        |c: char| kana(c) || matches!(c, 'ー' | 'ｰ' | 'ﾞ' | 'ﾟ' | '々' | '\u{3400}'..='\u{9fff}');
+    if source.trim() == translation.trim() || !visible_text(source).contains(kana) {
+        return None;
+    }
+    // Also without tags such as `[ruby text=かな]`, which are not placeholders.
+    let mut visible = String::new();
+    for (i, part) in visible_text(translation).split('[').enumerate() {
+        let tag = i > 0 && part.starts_with(|c: char| c.is_ascii_alphabetic());
+        let text = part.split_once(']').filter(|_| tag);
+        visible.push('[');
+        visible.push_str(text.map_or(part, |(_, text)| text));
+    }
+    visible
+        .split(|c| !japanese(c))
+        .find(|run| run.chars().filter(|&c| kana(c)).count() > 1)
+        .map(|run| run.chars().take(40).collect())
+}
+
+/// The integers of the visible text, and the ones that cannot be read for certain.
+fn visible_integers(text: &str) -> (BTreeMap<String, usize>, BTreeSet<String>) {
+    let chars: Vec<_> = visible_text(text).chars().map(ascii_digit).collect();
     let mut spans = Vec::new();
     let mut index = 0;
     while index < chars.len() {
@@ -735,6 +762,15 @@ impl Validator {
             });
         }
 
+        if let Some(text) = japanese_left(&entry.source, translation) {
+            issues.push(ValidationIssue {
+                entry_id: entry.id.clone(),
+                message: format!("Japanese text left: {text}"),
+                kind: ValidationKind::JapaneseLeft { text },
+                source: None,
+            });
+        }
+
         // Advisory only; injection safety checks do not use this inventory.
         if let Some((missing, extra)) = number_mismatch(&entry.source, translation) {
             issues.push(ValidationIssue {
@@ -872,6 +908,7 @@ impl Validator {
                 ValidationKind::IdenticalToSource => "IdenticalToSource",
                 ValidationKind::InconsistentTranslation { .. } => "InconsistentTranslation",
                 ValidationKind::NumberMismatch { .. } => "NumberMismatch",
+                ValidationKind::JapaneseLeft { .. } => "JapaneseLeft",
                 ValidationKind::InvalidInjectionProvenance { .. } => "InvalidInjectionProvenance",
                 ValidationKind::StaleTranslation => "StaleTranslation",
             };

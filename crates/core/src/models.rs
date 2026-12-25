@@ -572,6 +572,10 @@ pub enum ValidationKind {
         missing: Vec<String>,
         extra: Vec<String>,
     },
+    /// Advisory only: part of a Japanese source was left as it is.
+    JapaneseLeft {
+        text: String,
+    },
     InvalidInjectionProvenance {
         /// Display detail only; excluded from the ignored-issue identity.
         #[serde(

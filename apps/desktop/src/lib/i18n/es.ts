@@ -1475,6 +1475,8 @@ export const es: Record<keyof typeof en, string> = {
   "validate.kind.charLimitLabel": "Límite de caracteres excedido",
   "validate.kind.binarySlotLabel": "Límite de bytes excedido",
   "validate.kind.unencodableLabel": "Codificación incompatible",
+  "validate.kind.japaneseLeftLabel": "Texto en japonés",
+  "validate.message.japaneseLeft": "Texto en japonés sin traducir: {text}",
   "validate.message.numberMismatchNone": "ninguna",
   "validate.message.numberMismatch": "Las cifras enteras visibles difieren. Faltan: {missing}. Sobran: {extra}.",
   "validate.message.empty": "La traducción está vacía.",
