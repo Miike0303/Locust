@@ -1231,7 +1231,12 @@ export const es: Record<keyof typeof en, string> = {
   "patch.statusDetail": "{id}@{version} · {engine} · {language} · base {baseline} · reemplazados {replaced} · añadidos {added}",
   "patch.interrupted": "Aplicación interrumpida de {id} — ejecute revertir",
   "patch.verifyLine": "Verificar: {outcome}",
+  "patch.drift.one": "{count} archivo del parche {id} cambió o desapareció después de instalarlo, por ejemplo con una actualización del juego. Si el juego se actualizó, busque un parche para la versión nueva. Si no, reviértalo con Forzar e instálelo otra vez.",
+  "patch.drift.other": "{count} archivos del parche {id} cambiaron o desaparecieron después de instalarlo, por ejemplo con una actualización del juego. Si el juego se actualizó, busque un parche para la versión nueva. Si no, reviértalo con Forzar e instálelo otra vez.",
   "patch.verify.clean": "Verificación completada: sin conflictos.",
+  "patch.verify.unconfirmed": "El parche no indica para qué archivos del juego se hizo, así que Locust no puede confirmar que sirva para esta versión. Para instalarlo, marque «Confirmar parche heredado».",
+  "patch.verify.unconfirmedLegacy": "El parche no trae una descripción de sus archivos, así que Locust no puede confirmar que sirva para esta versión. Para instalarlo, revierta el parche que esté instalado y marque «Confirmar parche heredado».",
+  "patch.verify.otherPatch": "Hay otro parche instalado ({installed}). Reviértalo primero y luego compruebe este otra vez.",
   "patch.verify.alreadyApplied": "Verificación completada: el parche ya está aplicado.",
   "patch.verify.upgradeAvailable": "Verificación completada: hay una actualización del parche disponible.",
   "patch.verify.conflicts.one": "La verificación encontró {count} archivo en conflicto.",
@@ -1677,6 +1682,10 @@ export const es: Record<keyof typeof en, string> = {
     "Una base de datos de proyecto solo puede inyectar un idioma de destino. Use un proyecto puente con su propia base de datos para cada idioma de destino.",
   "api.error.patchVerificationFailed":
     "Los archivos del juego seleccionado no coinciden con los que espera el parche. Puede tratarse de otro juego o versión, o de archivos ya modificados. Compruebe la carpeta del juego o use Forzar solo si está seguro.",
+  "api.error.accessDenied":
+    "El sistema negó el acceso a un archivo o una carpeta. Cierre el juego, compruebe los permisos de la carpeta o mueva el juego fuera de carpetas protegidas como Program Files.",
+  "api.error.fileInUse":
+    "Otro programa está usando un archivo que Locust necesita. Cierre el juego y cualquier programa que tenga abiertos sus archivos, y vuelva a intentarlo.",
   "api.error.gameDirNotWritable":
     "Locust no puede escribir en la carpeta del juego. Cierre el juego, compruebe los permisos de la carpeta o mueva el juego fuera de carpetas protegidas como Program Files.",
   "api.error.backupManifestUnreadable":

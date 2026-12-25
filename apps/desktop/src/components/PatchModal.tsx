@@ -469,7 +469,8 @@ export default function PatchModal({
 			// for the apply's game is the authority for recovery, even after selection changes.
 			const currentStatus = await refreshStatus();
 			const partial = currentStatus?.status === "interrupted";
-			const unknown = !currentStatus || currentStatus.status === "unknown";
+			// Files that changed after the patch are a known state, and no reason to hide the refusal.
+			const unknown = !currentStatus || (currentStatus.status === "unknown" && !currentStatus.drift);
 			const raw = opts.error ?? t("ws.patchJobStreamLost");
 			const message = unknown ? t("patch.stateUnknown") : opts.cancelled
 				? t(partial ? "patch.toast.applyCancelled" : "patch.toast.applyCancelledSafe")

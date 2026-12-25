@@ -1252,7 +1252,12 @@ export const en = {
   "patch.statusDetail": "{id}@{version} · {engine} · {language} · baseline {baseline} · replaced {replaced} · added {added}",
   "patch.interrupted": "Interrupted apply of {id} — run rollback",
   "patch.verifyLine": "Verify: {outcome}",
+  "patch.drift.one": "{count} file of the patch {id} changed or disappeared after it was installed, for example with an update of the game. If the game was updated, look for a patch for the new version. If not, roll it back with Force and install it again.",
+  "patch.drift.other": "{count} files of the patch {id} changed or disappeared after it was installed, for example with an update of the game. If the game was updated, look for a patch for the new version. If not, roll it back with Force and install it again.",
   "patch.verify.clean": "Verification complete: no conflicts.",
+  "patch.verify.unconfirmed": "The patch does not say which files of the game it was made for, so Locust cannot confirm that it fits this version. To install it, check \"Confirm legacy patch\".",
+  "patch.verify.unconfirmedLegacy": "The patch has no description of its files, so Locust cannot confirm that it fits this version. To install it, roll back any installed patch and check \"Confirm legacy patch\".",
+  "patch.verify.otherPatch": "Another patch is installed ({installed}). Roll it back first, then check this one again.",
   "patch.verify.alreadyApplied": "Verification complete: patch already applied.",
   "patch.verify.upgradeAvailable": "Verification complete: patch update available.",
   "patch.verify.conflicts.one": "Verification found {count} conflicting file.",
@@ -1706,6 +1711,10 @@ export const en = {
     "One project database can inject only one target language. Use a separate pivot database for each target language.",
   "api.error.patchVerificationFailed":
     "The selected game files do not match what the patch expects. The game or version may be different, or the files may already be modified. Check the game folder, or use Force only if you are sure.",
+  "api.error.accessDenied":
+    "The system denied access to a file or folder. Close the game, check folder permissions, or move the game out of protected folders such as Program Files.",
+  "api.error.fileInUse":
+    "Another program is using a file that Locust needs. Close the game and any program that has its files open, then try again.",
   "api.error.gameDirNotWritable":
     "Locust cannot write to the game folder. Close the game, check folder permissions, or move the game out of protected folders such as Program Files.",
   "api.error.backupManifestUnreadable":

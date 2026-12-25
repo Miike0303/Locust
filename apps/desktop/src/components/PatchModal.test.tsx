@@ -78,6 +78,7 @@ let deferRollback = false;
 let status = "interrupted";
 let statusFailed = false;
 let applyStartFailed = false;
+let statusDrift: null | { changed: string[]; missing: string[] } = null;
 let deferStatus = false;
 let deferredStatus: (() => void) | null = null;
 let recordingsEmpty = false;
@@ -110,6 +111,7 @@ globalThis.fetch = async (url, init) => {
   if (path.endsWith("/config")) return new Response(JSON.stringify({ default_target_lang: "es" }));
   if (path.endsWith("/patch/pack")) return new Response(JSON.stringify({ patch_id: "godot", patch_version: "1", files_packed: 1, size_bytes: 200, tier: "Strict" }));
   if (path.endsWith("/patch/apply")) return new Response(applyStartFailed ? "pre-write refusal" : JSON.stringify({ job_id: "test-job" }), { status: applyStartFailed ? 400 : 200 });
+  if (path.endsWith("/patch/status") && statusDrift) return new Response(JSON.stringify({ status: "unknown", patch_id: "first-patch", drift: statusDrift }));
   if (path.endsWith("/patch/status")) {
     if (statusConflict) return new Response("patch backup incomplete: invalid backup manifest", { status: 409 });
     const response = new Response(statusFailed ? "status unavailable" : JSON.stringify({ status, patch_id: "test-patch" }), { status: statusFailed ? 500 : 200 });
@@ -495,6 +497,32 @@ test("apply interruption refreshes its original game and hides its recovery mess
   assert.ok(!renderToStaticMarkup(render()).includes("apply stopped"));
   selectGame("/game");
   assertRecovery(true);
+});
+
+for (const locale of ["en", "es"] as const) test(`${locale} status names the files that changed after the patch was installed`, () => {
+  setLocale(locale);
+  const drift = { changed: ["data/a.json", "data/b.json"], missing: ["data/c.json"] };
+  const tab = (value: object) => nodes(PatchApplyTab({
+    t, status: { status: "unknown", patch_id: "test-patch", ...value }, patchValue: (text: string) => text,
+    verify: null, preview: null, applyResult: null, resolvedSource: null, zipPath: "", zipUrl: "",
+  } as any)).map(node => [node.props?.children].flat(Infinity).filter(child => typeof child === "string").join("")).join("\n");
+  const shown = tab({ drift });
+  assert.ok(shown.includes(t("patch.drift", { id: "test-patch", count: 3 })), shown);
+  for (const path of [...drift.changed, ...drift.missing]) assert.ok(shown.includes(path), path);
+  assert.equal(tab({}).includes("test-patch"), false);
+  setLocale("en");
+});
+
+test("a refused patch says why when files of the installed one changed", async () => {
+  reset("en"); selectSource();
+  statusDrift = { changed: ["data/a.json"], missing: [] };
+  await button(t("patch.applyBtn")).props.onClick();
+  h.jobHandlers!.onError({ message: "patch verification failed: (patch_id): expected first-patch, found second-patch" });
+  await settleApply();
+  statusDrift = null;
+  const shown = h.toasts.map(([, message]) => String(message)).join();
+  assert.match(shown, /Another patch is installed \(first-patch\)/);
+  assert.equal(shown.includes(t("patch.stateUnknown")), false);
 });
 
 function rollbackConfirm() {

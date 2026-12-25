@@ -242,6 +242,11 @@ const DOWNGRADE_VERSIONS = new RegExp(`^patch downgrade blocked: installed (${VE
 
 const PATCH_FILES_CHANGED = /^patch verification failed: ([1-9][0-9]*) file\(s\) changed after the patch was installed, as after an update of the game: ([^\r\n]+)\. Nothing was changed\. Force puts back the files from before the patch$/;
 
+const OTHER_PATCH = /^patch verification failed: \(patch_id\): expected ([^\r\n]+), found [^\r\n]+$/;
+// The text before the code is in the language of the system. One with a path keeps it.
+// 13 and 32 mean something else on the other system, so their English text decides.
+const SYSTEM_REFUSAL = /^IO error: (?:[^\r\n"\\/:]+ \(os error (?:5|(32|33))\)|Permission denied \(os error 13\))$/;
+
 const UPDATE_HAS_PROJECT = /^IO error: the new version already has a Locust project: "([^"\r\n]+)"\. Close Locust, move that file to another folder and update again$/;
 const UPDATE_OTHER_GAME = /^IO error: this is not a version of the same game: ([0-9]+) of the ([1-9][0-9]*) translated texts are in it\. Nothing was changed$/;
 const UPDATE_INJECTED = /^IO error: a file of this folder still has the translation that Locust wrote: "([^"\r\n]+)"\. Choose a clean copy of the new version\. Nothing was changed$/;
@@ -253,6 +258,10 @@ function mapRecoveryDetails(body: string): string | null {
 	if (references?.[0] === body) return t("api.error.backupReferenced", { count: references[1] });
 	const changed = PATCH_FILES_CHANGED.exec(body);
 	if (changed?.[0] === body) return t("api.error.patchFilesChanged", { count: changed[1], files: changed[2] });
+	const other = OTHER_PATCH.exec(body);
+	if (other?.[0] === body) return t("patch.verify.otherPatch", { installed: other[1] });
+	const refusal = SYSTEM_REFUSAL.exec(body);
+	if (refusal?.[0] === body && !body.includes("Broken pipe")) return t(refusal[1] ? "api.error.fileInUse" : "api.error.accessDenied");
 	const backup = /^backup error: backup (\S+) has no readable manifest\.json: [^\r\n]+$/.exec(body);
 	if (backup?.[0] === body) return t("api.error.backupManifestUnreadable", { id: backup[1] });
 

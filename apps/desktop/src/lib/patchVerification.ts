@@ -35,6 +35,9 @@ function conflictReason(expected: string, found: string): ConflictReasonKey {
   return "patch.verify.reason.unknown";
 }
 
+/** Not a file: the backend reports the id of an installed patch as a mismatch. */
+const OTHER_PATCH = /^Mismatch\(\[FileMismatch \{ path: "\(patch_id\)", expected: ("(?:[^"\\]|\\.)*"), found: /;
+
 export function patchVerificationSummary(report: PatchVerifyResult): PatchVerificationSummary {
   const reasons = new Map<string, ConflictReasonKey>();
   if (report.outcome.startsWith("Mismatch(")) {
@@ -63,9 +66,21 @@ export function patchVerificationSummary(report: PatchVerifyResult): PatchVerifi
   // (error). Read-only refusals, conflicts and uncertain results warrant warning.
   if (report.backup_compromised) return result("error", "patch.verify.backupCompromised");
   if (report.outcome === "Interrupted") return result("error", "patch.verify.interrupted");
+  const installed = OTHER_PATCH.exec(report.outcome);
+  if (installed) {
+    return {
+      ...result("warning", "patch.verify.otherPatch", { installed: debugString(installed[1]) ?? "" }),
+      conflicts: conflicts.filter(({ path }) => path !== "(patch_id)"),
+    };
+  }
   if (report.outcome.startsWith("DowngradeBlocked")) return result("warning", "patch.verify.downgrade");
   if (conflicts.length > 0) return result("warning", "patch.verify.conflicts", { count: conflicts.length });
   if (report.outcome.startsWith("Mismatch(")) return result("warning", "patch.verify.mismatch");
+
+  if (report.outcome === "Clean" && report.tier === "Legacy") return result("warning", "patch.verify.unconfirmedLegacy");
+  if (["Clean", "UpgradeAvailable"].includes(report.outcome) && report.tier === "Structural") {
+    return result("warning", "patch.verify.unconfirmed");
+  }
 
   // These are the only known clean outcomes. Never infer success from an
   // unfamiliar outcome or from the absence of parsable per-file diagnostics.

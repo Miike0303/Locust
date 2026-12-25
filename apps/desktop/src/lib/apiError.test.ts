@@ -1184,6 +1184,27 @@ test("HTTP batch 3 guidance preserves raw activity-log detail and English fallba
 	}
 });
 
+test("an installed patch, denied access and a file in use say what to do", () => {
+	const other = "patch verification failed: (patch_id): expected first-patch, found second-patch";
+	for (const [locale, installed, denied, inUse] of [
+		["en", /^Another patch is installed \(first-patch\)\. Roll it back/, /denied access.*Program Files/, /Another program is using/],
+		["es", /^Hay otro parche instalado \(first-patch\)\. Reviértalo/, /negó el acceso.*Program Files/, /Otro programa está usando/],
+	] as const) {
+		setLocale(locale);
+		assert.match(localizeApiError(other), installed);
+		// The system writes these in its own language.
+		for (const text of ["Access is denied.", "Acceso denegado.", "アクセスが拒否されました。"]) {
+			assert.match(localizeApiError(`500: IO error: ${text} (os error 5)`), denied);
+		}
+		assert.match(localizeApiError("IO error: Permission denied (os error 13)"), denied);
+		assert.match(localizeApiError("IO error: The file is in use. (os error 32)"), inUse);
+		for (const body of ["IO error: Broken pipe (os error 32)", "IO error: The data is invalid. (os error 13)"]) {
+			assert.equal(localizeApiError(body), body);
+		}
+	}
+	setLocale("en");
+});
+
 test("batch 3 leaves unstable sentences and unowned diagnostics unchanged", () => {
 	const bodies = [
 		"game busy: another patch operation is using C:\\private; wait for it to finish and retry",
@@ -1195,7 +1216,7 @@ test("batch 3 leaves unstable sentences and unowned diagnostics unchanged", () =
 		"patch error: replacement lacks 3 required character(s): ['a', 'b', 'c']",
 		"parse error in C:\\private: invalid language code: private",
 		"database error: database is locked",
-		"IO error: Access is denied. (os error 5)",
+		String.raw`IO error: cannot open C:\private: Access is denied. (os error 5)`,
 	];
 	for (const locale of ["es", "en"] as const) {
 		setLocale(locale);
