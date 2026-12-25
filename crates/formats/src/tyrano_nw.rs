@@ -9,9 +9,10 @@
 //!
 //! # Zip-bomb guard
 //! Scenario archives are tiny. We refuse a declared uncompressed total above
-//! [`MAX_NW_UNCOMPRESSED`] (1 GiB) before fully buffering entries.
+//! [`MAX_NW_UNCOMPRESSED`] (1 GiB) before fully buffering entries. Only `.ks`
+//! files count: nothing else is unpacked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 /// Default ceiling for sum of declared uncompressed sizes in one NW container.
 pub const MAX_NW_UNCOMPRESSED: u64 = MAX_ARCHIVE_DECODED;
+const MAX_NW_FILE: u64 = 2 * 1024 * 1024 * 1024;
 
 /// How far back from EOF we search for the EOCD signature (comment ≤ 64 KiB + record).
 const EOCD_SEARCH_MAX: usize = 64 * 1024 + 22 + 256;
@@ -66,8 +68,11 @@ pub struct NwArchive {
     pub path: PathBuf,
     /// Full file bytes (prefix + zip for exe; pure zip for package.nw).
     pub data: Vec<u8>,
-    /// Byte offset where the ZIP local/central records begin (0 for package.nw).
+    /// Where the offsets of the ZIP are counted from (0 for package.nw).
     pub zip_start: usize,
+    /// Length of the program before the first member. It is more than
+    /// `zip_start` when the offsets are counted from the start of the program.
+    program_len: usize,
     pub entries: Vec<NwEntry>,
 }
 
@@ -79,11 +84,15 @@ impl NwArchive {
 
     /// MZ/PE (or other) stub before the ZIP; empty for pure `package.nw`.
     pub fn exe_prefix(&self) -> &[u8] {
-        &self.data[..self.zip_start]
+        &self.data[..self.program_len]
     }
 
     pub fn open(path: &Path) -> Result<Self, NwError> {
         let label = path.display().to_string();
+        // It is held in memory, and once more while it is written.
+        if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_NW_FILE) {
+            return Err(err(&label, "packages over 2 GiB are not supported"));
+        }
         let data = std::fs::read(path).map_err(|e| err(&label, format!("read failed: {e}")))?;
         Self::from_bytes(path.to_path_buf(), data)
     }
@@ -105,11 +114,12 @@ impl NwArchive {
             ZipArchive::new(cursor).map_err(|e| err(&label, format!("ZIP open failed: {e}")))?;
 
         let mut entries = Vec::with_capacity(archive.len());
-        let mut total_declared = 0u64;
+        let mut first_member = usize::MAX;
         for i in 0..archive.len() {
             let file = archive
                 .by_index(i)
                 .map_err(|e| err(&label, format!("ZIP entry {i}: {e}")))?;
+            first_member = first_member.min(file.header_start() as usize);
             if file.is_dir() {
                 continue;
             }
@@ -119,23 +129,18 @@ impl NwArchive {
                 continue;
             }
             let size = file.size();
-            total_declared = total_declared.saturating_add(size);
-            if total_declared > MAX_NW_UNCOMPRESSED {
-                return Err(err(
-                    &label,
-                    format!(
-                        "declared uncompressed total exceeds {} bytes (zip-bomb guard)",
-                        MAX_NW_UNCOMPRESSED
-                    ),
-                ));
-            }
             entries.push(NwEntry { path: name, size });
         }
+        let program_len = match zip_start {
+            0 if first_member < data.len() => first_member,
+            start => start,
+        };
 
         Ok(Self {
             path,
             data,
             zip_start,
+            program_len,
             entries,
         })
     }
@@ -210,6 +215,9 @@ fn locate_zip_start(data: &[u8], label: &str) -> Result<usize, NwError> {
 
     if zip_start >= data.len() {
         return Err(err(label, "computed ZIP start past EOF"));
+    }
+    if zip_start == 0 {
+        return Ok(0);
     }
     // Prefer a real local header at that offset when present.
     if zip_start + 4 <= data.len() && data[zip_start..zip_start + 4] == LOCAL_SIG {
@@ -306,6 +314,10 @@ fn check_declared_budget(zip_slice: &[u8], label: &str) -> Result<(), NwError> {
         let f = archive
             .by_index(i)
             .map_err(|e| err(label, format!("ZIP entry {i}: {e}")))?;
+        // Images, voices and films are copied as they are.
+        if !f.name().to_ascii_lowercase().ends_with(".ks") {
+            continue;
+        }
         if f.size() > MAX_ENTRY_DECODED {
             return Err(err(label, "entry exceeds decoded limit"));
         }
@@ -323,28 +335,43 @@ pub fn rebuild_nw_zip(
     replacements: &HashMap<String, Vec<u8>>,
 ) -> Result<Vec<u8>, NwError> {
     let label = original.path.display().to_string();
-    let zip_src = original.zip_bytes().to_vec();
-    let mut src = ZipArchive::new(Cursor::new(zip_src))
+    let mut src = ZipArchive::new(Cursor::new(original.zip_bytes()))
         .map_err(|e| err(&label, format!("ZIP reopen for rebuild: {e}")))?;
 
-    let mut out_cursor = Cursor::new(Vec::new());
+    // With the program before it, the writer counts the offsets from there.
+    let counts_program = original.program_len > original.zip_start;
+    let mut out_cursor = Cursor::new(if counts_program {
+        original.exe_prefix().to_vec()
+    } else {
+        Vec::new()
+    });
+    out_cursor.set_position(out_cursor.get_ref().len() as u64);
+    let mut unflagged = HashSet::new();
     {
         let mut writer = ZipWriter::new(&mut out_cursor);
         for i in 0..src.len() {
             let file = src
                 .by_index(i)
                 .map_err(|e| err(&label, format!("ZIP entry {i}: {e}")))?;
-            let name = file.name().replace('\\', "/");
-            let is_dir = file.is_dir() || name.ends_with('/');
+            let key = file.name().replace('\\', "/");
+            // Without the flag for UTF-8, `name()` is a guess: written back, it
+            // would rename the file. The game reads the bytes.
+            let name = match std::str::from_utf8(file.name_raw()) {
+                Ok(raw) if raw != file.name() => {
+                    let raw = raw.replace('\\', "/");
+                    unflagged.insert(raw.clone());
+                    raw
+                }
+                _ => key.clone(),
+            };
 
-            if is_dir {
+            if file.is_dir() || name.ends_with('/') {
                 writer
                     .add_directory(name.trim_end_matches('/'), SimpleFileOptions::default())
                     .map_err(|e| err(&label, format!("ZIP add_directory {name}: {e}")))?;
                 continue;
             }
 
-            let key = name.clone();
             let replacement = replacements
                 .get(&key)
                 .or_else(|| replacements.get(&key.replace('/', "\\")));
@@ -365,7 +392,7 @@ pub fn rebuild_nw_zip(
             } else {
                 // Byte-identical compressed payload (no recompress).
                 writer
-                    .raw_copy_file(file)
+                    .raw_copy_file_rename(file, name)
                     .map_err(|e| err(&label, format!("ZIP raw_copy {key}: {e}")))?;
             }
         }
@@ -375,11 +402,38 @@ pub fn rebuild_nw_zip(
     }
 
     let zip_out = out_cursor.into_inner();
-    // Prefix (exe stub) + new zip.
-    let mut result = Vec::with_capacity(original.zip_start + zip_out.len());
-    result.extend_from_slice(original.exe_prefix());
-    result.extend_from_slice(&zip_out);
+    let (mut result, zip_start) = if counts_program {
+        (zip_out, 0)
+    } else {
+        // Prefix (exe stub) + new zip.
+        let stub = original.exe_prefix();
+        ([stub, &zip_out].concat(), stub.len())
+    };
+    clear_utf8_flags(&mut result[zip_start..], &unflagged)
+        .map_err(|e| err(&label, format!("ZIP names after rebuild: {e}")))?;
     Ok(result)
+}
+
+/// The writer flags every name outside ASCII as UTF-8. These had no flag, and
+/// their rows are known by the name that a reader makes of that.
+fn clear_utf8_flags(zip: &mut [u8], names: &HashSet<String>) -> zip::result::ZipResult<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut flags = Vec::new();
+    let mut archive = ZipArchive::new(Cursor::new(&*zip))?;
+    for i in 0..archive.len() {
+        let file = archive.by_index_raw(i)?;
+        if names.contains(file.name()) {
+            // Upper byte of the flags in the local and in the central header.
+            flags.push(file.header_start() as usize + 7);
+            flags.push(file.central_header_start() as usize + 9);
+        }
+    }
+    for at in flags {
+        zip[at] &= !8;
+    }
+    Ok(())
 }
 
 // ─── Cheap disk probes (detect — never load full multi-GB candidates) ─────
@@ -646,6 +700,115 @@ Hello NW world.\n\
         let again = NwArchive::from_bytes(path.clone(), out).unwrap();
         assert_eq!(again.exe_prefix(), prefix.as_slice());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Some packers count the offsets from the start of the program.
+    #[test]
+    fn an_exe_with_offsets_from_its_start_keeps_the_program() {
+        for stub_len in [100, 10_000] {
+            let mut stub = b"MZ".to_vec();
+            stub.resize(stub_len, 0xCC);
+            let mut buf = Cursor::new(stub.clone());
+            buf.set_position(stub_len as u64);
+            let mut z = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            z.start_file("asset.bin", opts).unwrap();
+            z.write_all(b"asset").unwrap();
+            z.start_file("data/scenario/first.ks", opts).unwrap();
+            z.write_all(sample_ks().as_bytes()).unwrap();
+            z.finish().unwrap();
+            let arch = NwArchive::from_bytes("game.exe".into(), buf.into_inner()).unwrap();
+            assert_eq!(arch.exe_prefix(), stub.as_slice());
+            let new =
+                HashMap::from([("data/scenario/first.ks".into(), b"*start\nHola.\n".to_vec())]);
+            let out = rebuild_nw_zip(&arch, &new).unwrap();
+            assert!(out.starts_with(&stub), "{stub_len}");
+            let header = ZipArchive::new(Cursor::new(&out))
+                .unwrap()
+                .by_index(0)
+                .unwrap()
+                .header_start();
+            assert_eq!(header, stub_len as u64);
+            // The offsets are still counted from the start of the file.
+            let eocd = find_eocd(&out, "out").unwrap();
+            assert_eq!(eocd.cd_offset + eocd.cd_size, eocd.offset);
+            let again = NwArchive::from_bytes("game.exe".into(), out).unwrap();
+            assert_eq!(again.exe_prefix(), stub.as_slice());
+            let ks = again.scenario_ks_entries().next().unwrap();
+            assert_eq!(again.read_entry(ks).unwrap(), b"*start\nHola.\n");
+        }
+    }
+
+    /// Clears the bit that says that a name is UTF-8, as older packers do.
+    fn without_utf8_flag(mut zip: Vec<u8>) -> Vec<u8> {
+        for i in 0..zip.len() - 10 {
+            if zip[i..i + 4] == LOCAL_SIG {
+                zip[i + 7] &= !8;
+            } else if zip[i..i + 4] == *b"PK\x01\x02" {
+                zip[i + 9] &= !8;
+            }
+        }
+        zip
+    }
+
+    #[test]
+    fn names_without_the_utf8_flag_keep_their_bytes() {
+        let mut buf = Cursor::new(Vec::new());
+        let mut z = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        z.add_directory("data/画像", opts).unwrap();
+        for (name, body) in [
+            ("data/画像/背景.png", "image"),
+            ("data/scenario/最初.ks", "*start\nHello.\n"),
+            ("data/scenario/first.ks", "*start\nBye.\n"),
+        ] {
+            z.start_file(name, opts).unwrap();
+            z.write_all(body.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        let original = without_utf8_flag(buf.into_inner());
+        let arch = NwArchive::from_bytes("package.nw".into(), original.clone()).unwrap();
+        let ids: Vec<_> = arch.scenario_ks_entries().map(|e| e.path.clone()).collect();
+        let new = ids
+            .iter()
+            .map(|id| (id.clone(), b"*start\nHola.\n".to_vec()));
+        let out = rebuild_nw_zip(&arch, &new.collect()).unwrap();
+        let names = |zip: &[u8]| {
+            let mut archive = ZipArchive::new(Cursor::new(zip.to_vec())).unwrap();
+            (0..archive.len())
+                .map(|i| {
+                    let file = archive.by_index(i).unwrap();
+                    (file.name_raw().to_vec(), file.name().to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&out), names(&original));
+        assert_eq!(
+            out,
+            without_utf8_flag(out.clone()),
+            "in the local headers too"
+        );
+        // The next opening finds the same rows.
+        let again = NwArchive::from_bytes("package.nw".into(), out).unwrap();
+        let new_ids: Vec<_> = again
+            .scenario_ks_entries()
+            .map(|e| e.path.clone())
+            .collect();
+        assert_eq!(new_ids, ids);
+        for entry in again.scenario_ks_entries() {
+            assert_eq!(again.read_entry(entry).unwrap(), b"*start\nHola.\n");
+        }
+    }
+
+    #[test]
+    fn large_assets_do_not_count_as_text() {
+        let mut zip = build_package_zip(sample_ks());
+        let name = b"data/other/asset.bin";
+        let at = zip.windows(name.len()).rposition(|w| w == name).unwrap();
+        // Central header: the unpacked size is 22 bytes before the name.
+        zip[at - 22..at - 18].copy_from_slice(&(3u32 << 30).to_le_bytes());
+        let arch = NwArchive::from_bytes("package.nw".into(), zip).unwrap();
+        assert_eq!(arch.scenario_ks_entries().count(), 1);
     }
 
     #[test]

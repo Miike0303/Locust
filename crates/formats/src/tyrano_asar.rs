@@ -143,6 +143,8 @@ fn walk_files(
             let path = member_path(prefix, name, label)?;
             if child.get("files").is_some() {
                 walk_files(child, &path, out, label)?;
+            } else if child.get("link").is_some() {
+                // It has no content of its own, and stays in the header.
             } else {
                 let unpacked = child
                     .get("unpacked")
@@ -575,6 +577,8 @@ fn collect_plan(
         let path = member_path(prefix, name, label)?;
         if child.get("files").is_some() {
             collect_plan(child, &path, out, label)?;
+        } else if child.get("link").is_some() {
+            continue;
         } else {
             let unpacked = child
                 .get("unpacked")
@@ -656,6 +660,28 @@ mod tests {
         let mut bytes = pickle_write_u32(pickle.len() as u32);
         bytes.extend(pickle);
         bytes
+    }
+
+    #[test]
+    fn a_link_in_the_archive_stays_and_does_not_stop_the_reading() {
+        let header = serde_json::json!({"files": {
+            "current": {"link": "data"},
+            "data": {"files": {"scenario": {"files": {
+                "first.ks": {"size": 5, "offset": "0"},
+            }}}},
+        }});
+        let mut bytes = header_bytes(&header);
+        bytes.extend(b"Hello");
+        let archive = AsarArchive::from_bytes("app.asar".into(), bytes).unwrap();
+        assert_eq!(archive.entries.len(), 1);
+        let new = HashMap::from([("data/scenario/first.ks".to_string(), b"Hola!!".to_vec())]);
+        let rebuilt = rebuild_asar(&archive, &new).unwrap();
+        let again = AsarArchive::from_bytes("app.asar".into(), rebuilt).unwrap();
+        assert_eq!(
+            again.header["files"]["current"],
+            serde_json::json!({"link": "data"})
+        );
+        assert_eq!(again.read_entry(&again.entries[0]).unwrap(), b"Hola!!");
     }
 
     #[test]
