@@ -15,6 +15,8 @@ export interface TranslationJobSnapshot {
   cancelled: boolean;
   cancelling: boolean;
   disconnected?: boolean;
+  /** The server no longer has the job: it may have finished. */
+  outcomeUnknown?: boolean;
 }
 
 interface EditorStore {

@@ -11,7 +11,7 @@ import { createTranslationJobConnection, hasUnresolvedBatchFailures } from "../l
 import { addLog } from "./logStore";
 import { addToast } from "./toastStore";
 import { t } from "../lib/i18n";
-import { ApiError, localizeApiError, parseApiError } from "../lib/apiError";
+import { jobIsMissing, localizeApiError } from "../lib/apiError";
 import { JOB_STREAM_LOST_MESSAGE } from "../lib/ws";
 import { MAX_QUEUE_HISTORY, readQueue, writeQueue, type QueueHistoryEntry, type QueueJobOwner } from "../lib/queuePersistence";
 import {
@@ -433,12 +433,6 @@ useQueueStore.subscribe((state, previous) => {
 
 // Defer until circular store/session imports and the persistence subscription are ready.
 if (restoredOwner) queueMicrotask(() => { void resumeOwnedJob(restoredOwner); });
-
-function jobIsMissing(error: unknown): boolean {
-  const raw = error instanceof ApiError ? error.raw : error instanceof Error ? error.message : String(error);
-  const { status, body } = parseApiError(raw);
-  return status === 404 || (status === null && body.trim() === "job not found");
-}
 
 function patchQueueItem(itemId: string, patch: Partial<QueueItem>): void {
   useQueueStore.setState(s => {

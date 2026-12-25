@@ -1074,6 +1074,7 @@ export const en = {
   "translate.completedWithErrors": "Completed with errors",
   "translate.completedWithErrorsSummary": "Completed with errors · Translated strings: {translated} · Failed batches: {count}",
   "translate.failed": "Translation failed",
+  "translate.outcomeUnknown": "Result unknown",
   "translate.pendingRetryHint": "Untranslated strings remain pending. You can translate them again.",
   "queue.completedWithErrors": "{name} completed with errors · Translated strings: {translated} · Failed batches: {count}",
   "queue.translationFailed": "Translation failed for {name} · Failed batches: {count}",

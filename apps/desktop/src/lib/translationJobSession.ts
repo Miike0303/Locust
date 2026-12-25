@@ -3,7 +3,7 @@
  * progress, toasts, and BottomBar stay live. Reopen must not double-subscribe.
  */
 import { cancelTranslation } from "./api";
-import { localizeApiError } from "./apiError";
+import { jobIsMissing, localizeApiError } from "./apiError";
 import { t } from "./i18n";
 import { invalidateProjectData, queryClient } from "./queryClient";
 import {
@@ -182,6 +182,17 @@ function finishCancelledJob(): void {
   discardSnapshotIfModalClosed();
 }
 
+/** The server forgets a job shortly after its end, so asking later (the computer
+ * was asleep, for example) does not tell how it ended. */
+function finishUnknownJob(): void {
+  const reason = t("queue.jobOutcomeUnknown");
+  patchSnapshot({ error: reason, outcomeUnknown: true, cancelling: false });
+  addLog("warning", reason, undefined, "translation");
+  addToast("warning", reason);
+  endJob();
+  discardSnapshotIfModalClosed();
+}
+
 export function attachTranslationJob(opts: {
   jobId: string;
   projectName: string;
@@ -333,6 +344,10 @@ export function attachTranslationJob(opts: {
         finishCancelledJob();
         return;
       }
+      if (e.error === "job not found") {
+        finishUnknownJob();
+        return;
+      }
       const reason = localizeApiError(e.error);
       patchSnapshot({ error: reason, cancelling: false });
       addLog("error", t("activity.translation.failed"), e.error, "translation");
@@ -389,6 +404,11 @@ export async function requestTranslationCancel(): Promise<void> {
   } catch (err: unknown) {
     if (finished || subscribedJob?.jobId !== jobId) return;
     clearTranslationCancelRequested();
+    if (jobIsMissing(err)) {
+      finished = true;
+      finishUnknownJob();
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     addToast("error", t("translate.toast.cancelFailed", { error: message }));
   }
