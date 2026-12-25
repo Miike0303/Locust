@@ -30,8 +30,10 @@ cover all three formats, including the JA→EN pipeline's XLIFF export followed 
 `import -f xliff -l en --keep-existing` without the confirmation flag.
 
 The project's latest translation-run ledger entry defines its semantic pair.
-Before the first run, HTTP/native use configured source/target defaults; CLI
-uses `--source-lang` (or the configured source) and `--lang` as the initial pair.
+Before the first run, HTTP/native use configured source/target defaults (while
+those are still the factory pair JA→EN, another pair is not refused: the project
+language counts as unknown and needs the confirmation below); CLI uses
+`--source-lang` (or the configured source) and `--lang` as the initial pair.
 Once a run exists, CLI language arguments assert that recorded pair and cannot
 override it. A pivot's `locust_injection_source` is the original physical text,
 not the semantic source. Pivot creation copies project metadata but not the run
