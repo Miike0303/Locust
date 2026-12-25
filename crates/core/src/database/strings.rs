@@ -259,6 +259,17 @@ impl Database {
         Ok(StringFacets { file_paths, tags })
     }
 
+    /// The files with a row whose translation is not its own text.
+    pub(crate) fn translated_files(&self) -> Result<Vec<PathBuf>> {
+        let conn = lock_connection(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT file_path FROM strings
+             WHERE translation <> '' AND translation <> source",
+        )?;
+        let files = stmt.query_map([], |row| Ok(PathBuf::from(row.get::<_, String>(0)?)))?;
+        Ok(files.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Whether a merge of `entries` can remove a row that has a translation. The
     /// same id can name another text after an update. Only a `complete` extraction
     /// tells that a row is gone. An HTML row can have a saved id that is not the one

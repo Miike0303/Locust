@@ -157,6 +157,51 @@ async fn a_folder_that_holds_the_translated_copy_itself_still_asks() {
 }
 
 #[tokio::test]
+async fn a_folder_with_only_one_file_of_the_translated_copy_asks_too() {
+    let fixture = Fixture::new().await;
+    fs::write(
+        fixture.game.join("game/other.rpy"),
+        "label other:\n    \"It is night.\"\n",
+    )
+    .unwrap();
+    open_project(&fixture.db, &fixture.registry, &fixture.game, None).unwrap();
+    let saved = fixture
+        .db
+        .save_translation("other.rpy#2", "Es de noche.", "test");
+    assert!(saved.await.unwrap());
+    fixture.inject(OutputMode::Replace).await;
+    fixture.assert_opens("with the originals");
+    let recording = fixture.db.get_injection(Some("es")).unwrap().unwrap();
+    assert_eq!(recording.files.len(), 2);
+    let copied = recording.root.join("game/other.rpy");
+    fs::copy(copied, fixture.game.join("game/other.rpy")).unwrap();
+    fixture.assert_asks("with one translated script");
+}
+
+/// The project has the copy under one language and the injection under another.
+#[tokio::test]
+async fn an_injection_equal_to_a_translated_copy_can_still_be_continued() {
+    let fixture = Fixture::new().await;
+    fixture.inject(OutputMode::Replace).await;
+    let copy = fixture.db.get_injection(Some("es")).unwrap().unwrap();
+    fixture.direct();
+    // The copy also has a file that the game does not.
+    let other = copy.root.join("game/other.rpy");
+    fs::write(&other, "label other:\n").unwrap();
+    let files = copy.files.iter().map(|file| copy.root.join(&file.rel));
+    let files: Vec<_> = files.chain([other]).collect();
+    fixture
+        .db
+        .record_injection(Some("es-MX"), &copy.root, &files)
+        .unwrap();
+    let preflight = fixture.preflight();
+    assert!(
+        matches!(preflight, ProjectOpenPreflight::ResumeAvailable { .. }),
+        "{preflight:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_game_with_a_language_added_to_it_opens_without_a_warning() {
     let fixture = Fixture::new().await;
     fixture.inject(OutputMode::Add).await;

@@ -117,6 +117,7 @@ fn preflight_project_open_with(
             return Err(ambiguous_saved_dbs_error(&existing));
         }
         let mut recordings = Vec::new();
+        let mut translated_files = Vec::new();
         if let Some(database_path) = existing.first() {
             probe_locust_project_db(database_path)?;
             let saved = Database::read_project_snapshot(database_path)?;
@@ -133,9 +134,13 @@ fn preflight_project_open_with(
                 }
             }
             saved_extraction_warnings(&saved)?;
+            translated_files = saved.translated_files()?;
         }
-        let Some(committed_format) =
-            crate::injection_transaction::verify_saved_direct_recordings(&path, &recordings)?
+        let Some(committed_format) = crate::injection_transaction::verify_saved_direct_recordings(
+            &path,
+            &recordings,
+            &translated_files,
+        )?
         else {
             return Ok(ProjectOpenPreflight::Extract);
         };

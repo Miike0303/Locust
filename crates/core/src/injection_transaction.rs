@@ -1076,9 +1076,11 @@ fn language_registrations(
 /// status labels. No pristine-backup bytes are needed to resume saved DB rows.
 /// Read-only and lock-free here: advisory callers may race; confirmation must
 /// call this again while retaining the source lock.
+/// `translated_files` are those that the project has a translation for.
 pub(crate) fn verify_saved_direct_recordings(
     selection: &Path,
     recordings: &[crate::database::InjectionRecording],
+    translated_files: &[PathBuf],
 ) -> Result<Option<String>> {
     let root = root_for(selection)?;
     let active = load(&root)?;
@@ -1137,16 +1139,41 @@ pub(crate) fn verify_saved_direct_recordings(
         }
     }
     // A translated copy has its own folder, and says nothing about this one, unless
-    // its files are here, as in a copy of the folder without its history.
+    // its files are here, as in a copy of the folder without its history. One file
+    // with translated text is enough. Another can be equal in both folders.
+    let translated_files: Vec<_> = translated_files.iter().map(|f| output_key(f)).collect();
+    let has_translated_text = |rel: &Path| {
+        let rel = output_key(rel);
+        let mut files = translated_files.iter();
+        files.any(|file| file.ancestors().any(|path| path.ends_with(&rel)))
+    };
     let mut in_this_game = Vec::new();
     for recording in recordings {
         if !crate::database::paths_identical(&recording.root, &root) {
-            let mut files = recording.files.iter();
-            if !recording.files.is_empty()
-                && files.all(|file| {
-                    crate::extraction::verify_recorded_injection_member(&root, file).is_ok()
-                })
-            {
+            let mut all = !recording.files.is_empty();
+            let mut translated = false;
+            for file in &recording.files {
+                let rel = Path::new(&file.rel);
+                let same_size = safe_stored_rel(&file.rel)
+                    .and_then(|rel| Ok(std::fs::metadata(root.join(rel))?.len()))
+                    .is_ok_and(|size| size == file.size);
+                // An injection into this folder can write the same as the one into the copy.
+                let has_text = same_size
+                    && !owners.get(&output_key(rel)).is_some_and(|(_, change)| {
+                        change.result.sha256 == file.hash && change.result.size == file.size
+                    })
+                    && has_translated_text(rel);
+                // Reading a large file for nothing takes long.
+                let in_place = same_size
+                    && (all || has_text)
+                    && crate::extraction::verify_recorded_injection_member(&root, file).is_ok();
+                translated |= in_place && has_text;
+                all &= in_place;
+                if translated {
+                    break;
+                }
+            }
+            if translated || all {
                 return Err(error(
                     "saved injection recording belongs to a different game root",
                 ));
