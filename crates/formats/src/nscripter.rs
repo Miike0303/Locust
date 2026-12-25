@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 
 use locust_core::backup::RevisionOriginal;
 use locust_core::error::Result;
-use locust_core::extraction::{FormatPlugin, InjectionReport};
+use locust_core::extraction::{Extraction, FormatPlugin, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
 
 use crate::util::parse_err;
@@ -666,6 +666,10 @@ impl FormatPlugin for NScripterPlugin {
     }
 
     fn extract(&self, path: &Path) -> Result<Vec<StringEntry>> {
+        Ok(self.extract_with_diagnostics(path)?.entries)
+    }
+
+    fn extract_with_diagnostics(&self, path: &Path) -> Result<Extraction> {
         let root = Self::root_dir(path);
         let label = path.display().to_string();
 
@@ -696,9 +700,19 @@ impl FormatPlugin for NScripterPlugin {
         };
 
         let mut all = Vec::new();
+        let mut warnings = Vec::new();
+        let count = containers.len();
         for selected in containers {
             let bytes = std::fs::read(&selected.path)?;
-            let (text, _crlf) = decode_container(&bytes, selected.kind, &selected.name)?;
+            let text = match decode_container(&bytes, selected.kind, &selected.name) {
+                Ok((text, _crlf)) => text,
+                // No script is left to offer.
+                Err(error) if warnings.len() + 1 == count => return Err(error),
+                Err(error) => {
+                    warnings.push(format!("skipped {}: {error}", selected.name));
+                    continue;
+                }
+            };
 
             for (idx, line) in text.split('\n').enumerate() {
                 let line = line.strip_suffix('\r').unwrap_or(line);
@@ -722,7 +736,11 @@ impl FormatPlugin for NScripterPlugin {
                 all.push(entry);
             }
         }
-        Ok(all)
+        Ok(Extraction {
+            complete: warnings.is_empty(),
+            entries: all,
+            warnings,
+        })
     }
 
     fn prepare_revision_entries(
@@ -1040,6 +1058,30 @@ click"
         let plain = encode_sjis_fixture(text);
         let xored = xor_rot5_bytes(&plain);
         fs::write(dir.join("nscr_sec.dat"), xored).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_script_does_not_hide_the_others() {
+        let dir = tempdir();
+        write_0_txt(dir.path(), "`Opening\\\r\n");
+        fs::write(dir.path().join("1.txt"), b"`Broken \xFF\xFF\\\n").unwrap();
+        fs::write(dir.path().join("2.txt"), b"`Later chapter\\\n").unwrap();
+        let plugin = NScripterPlugin::new();
+        let found = plugin.extract_with_diagnostics(dir.path()).unwrap();
+        let texts: Vec<_> = found
+            .entries
+            .iter()
+            .map(|row| row.source.as_str())
+            .collect();
+        assert_eq!(texts, ["`Opening\\", "`Later chapter\\"]);
+        assert!(!found.complete, "its saved rows must stay");
+        assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+        assert!(found.warnings[0].contains("1.txt"), "{:?}", found.warnings);
+
+        for name in ["0.txt", "2.txt"] {
+            fs::write(dir.path().join(name), b"`Broken \xFF\xFF\\\n").unwrap();
+        }
+        assert!(plugin.extract(dir.path()).is_err(), "no script is readable");
     }
 
     #[test]

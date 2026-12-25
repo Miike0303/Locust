@@ -1114,10 +1114,11 @@ fn load_ystb_with_commands(
         return Ok(None);
     }
 
-    let hdr = parse_header(bytes, file_label)?;
-    if hdr.version != 0x22B {
+    // The header of another version can have another layout.
+    if unknown_version(bytes).is_some() {
         return Ok(None);
     }
+    let hdr = parse_header(bytes, file_label)?;
     let mut data = bytes.to_vec();
 
     // Attr section shorter than one descriptor → no strings (not an error).
@@ -1683,6 +1684,8 @@ impl FormatPlugin for YurisPlugin {
         let mut all = Vec::new();
         let mut warnings = Vec::new();
         let mut unknown_versions = std::collections::BTreeMap::<u32, usize>::new();
+        // The first loose script that could not be read.
+        let mut damaged = None;
 
         for fpath in &ybn_files {
             let bytes = std::fs::read(fpath)?;
@@ -1691,18 +1694,18 @@ impl FormatPlugin for YurisPlugin {
                 .unwrap_or(fpath.as_path())
                 .to_string_lossy()
                 .replace('\\', "/");
-            // Loose files stay loud: a corrupt YSTB is an Err naming the file
-            // (audited contract; warn+skip is only for entries inside a YPF).
             let commands = sibling_commands(fpath);
             if let Some(version) = unknown_version(&bytes) {
                 *unknown_versions.entry(version).or_default() += 1;
             }
-            all.extend(entries_with_commands(
-                &bytes,
-                &rel,
-                fpath.clone(),
-                commands.as_ref(),
-            )?);
+            match entries_with_commands(&bytes, &rel, fpath.clone(), commands.as_ref()) {
+                Ok(entries) => all.extend(entries),
+                Err(error) => {
+                    warn!(file = %rel, error = %error, "loose .ybn parse failed; skipped");
+                    warnings.push(format!("skipped {rel}: {error}"));
+                    damaged.get_or_insert(error);
+                }
+            }
         }
 
         let loose_names: std::collections::HashSet<String> = ybn_files
@@ -1831,6 +1834,9 @@ impl FormatPlugin for YurisPlugin {
             }
         }
 
+        if let Some(error) = damaged.filter(|_| all.is_empty()) {
+            return Err(error);
+        }
         let complete = warnings.is_empty();
         warnings.append(&mut notes);
         Ok(Extraction {
@@ -3456,6 +3462,29 @@ mod tests {
         let path = sub.join("yst00001.ybn");
         fs::write(&path, bytes).unwrap();
         dir.to_path_buf()
+    }
+
+    #[test]
+    fn a_damaged_script_does_not_hide_the_others() {
+        let dir = tempdir();
+        create_fixture(dir.path());
+        let scripts = dir.path().join("ysbin");
+        let good = fs::read(scripts.join("yst00001.ybn")).unwrap();
+        fs::write(scripts.join("yst00002.ybn"), &good[..good.len() - 9]).unwrap();
+        // Another engine version, whose header has another layout.
+        let mut other = good.clone();
+        other[4..8].copy_from_slice(&290u32.to_le_bytes());
+        other[12..16].copy_from_slice(&7u32.to_le_bytes());
+        fs::write(scripts.join("yst00003.ybn"), &other).unwrap();
+
+        let plugin = YurisPlugin::new();
+        let found = plugin.extract_with_diagnostics(dir.path()).unwrap();
+        assert_eq!(found.entries.len(), 2);
+        assert!(!found.complete, "its saved rows must stay");
+        let warnings = found.warnings.join("\n");
+        assert_eq!(found.warnings.len(), 2, "{warnings}");
+        assert!(warnings.contains("yst00002.ybn"), "{warnings}");
+        assert!(warnings.contains("version 290"), "{warnings}");
     }
 
     #[test]

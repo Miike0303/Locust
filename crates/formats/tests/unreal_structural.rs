@@ -211,6 +211,87 @@ fn one_unreadable_resource_does_not_stop_the_others() {
 }
 
 #[test]
+fn one_unreadable_file_does_not_hide_the_texts_of_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let (game, menu) = (inner("en", "Game"), inner("en", "Menu"));
+    let greeting = |text: &str| locres("Dialog", &[("Greeting", text)]);
+    write_pak_named(dir.path(), "Game.pak", &[(&game, greeting("Hello"))]);
+    let locked = write_pak_named(dir.path(), "Locked.pak", &[(&menu, greeting("Secret"))]);
+    let mut bytes = fs::read(&locked).unwrap();
+    let footer = read_footer(&bytes, "Locked.pak").unwrap();
+    bytes[footer.magic_offset - 1] = 1;
+    fs::write(&locked, &bytes).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    fs::write(locked.with_file_name("Cut.pak"), &bytes).unwrap();
+    let loose = dir.path().join(inner("en", "Extra"));
+    fs::create_dir_all(loose.parent().unwrap()).unwrap();
+    let extra = greeting("Half of this file is missing")
+        .serialize()
+        .unwrap();
+    fs::write(&loose, &extra[..extra.len() / 2]).unwrap();
+
+    let plugin = UnrealPlugin::new();
+    let found = plugin.extract_with_diagnostics(dir.path()).unwrap();
+    assert_eq!(greeting_of(&found.entries), ["Hello"]);
+    assert!(!found.complete, "saved rows of the unread files must stay");
+    let warnings = found.warnings.join("\n");
+    for name in ["Locked.pak", "Cut.pak", "Extra.locres"] {
+        assert!(warnings.contains(name), "{warnings}");
+    }
+    assert!(plugin.extract(&loose).is_err(), "nothing else was selected");
+}
+
+#[test]
+fn an_unreadable_update_does_not_offer_the_older_texts_instead_of_the_others() {
+    let game = inner("en", "Game");
+    let greeting = |text: &str| locres("Dialog", &[("Greeting", text)]);
+    for (change, reason) in [(-1isize, "encrypted"), (24, "SHA-1")] {
+        let dir = tempfile::tempdir().unwrap();
+        write_pak_named(dir.path(), "Game.pak", &[(&game, greeting("Old"))]);
+        let update = write_pak_named(dir.path(), "Game_P.pak", &[(&game, greeting("New"))]);
+        let mut bytes = fs::read(&update).unwrap();
+        let footer = read_footer(&bytes, "Game_P.pak").unwrap();
+        bytes[footer.magic_offset.checked_add_signed(change).unwrap()] ^= 1;
+        fs::write(&update, &bytes).unwrap();
+        let error = UnrealPlugin::new().extract(dir.path()).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn a_damaged_culture_does_not_give_its_rows_to_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for culture in ["de", "en", "ja"] {
+        let path = dir.path().join(inner(culture, "Game"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = locres("Dialog", &[("Greeting", culture)]);
+        fs::write(&path, file.serialize().unwrap()).unwrap();
+        paths.push(path);
+    }
+    let plugin = UnrealPlugin::new();
+    let ids = |rows: &[StringEntry]| -> Vec<_> {
+        rows.iter()
+            .map(|row| (row.id.clone(), row.source.clone()))
+            .collect()
+    };
+    let before = ids(&plugin.extract(dir.path()).unwrap());
+    let whole: Vec<_> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
+
+    // The plain ids belong to the last culture.
+    fs::write(&paths[2], &whole[2][..whole[2].len() / 2]).unwrap();
+    assert!(plugin.extract_with_diagnostics(dir.path()).is_err());
+    fs::write(&paths[2], &whole[2]).unwrap();
+
+    fs::write(&paths[0], &whole[0][..whole[0].len() / 2]).unwrap();
+    let found = plugin.extract_with_diagnostics(dir.path()).unwrap();
+    assert!(!found.complete);
+    let after = ids(&found.entries);
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().all(|row| before.contains(row)), "{after:?}");
+}
+
+#[test]
 fn archives_without_localization_say_so() {
     let dir = tempfile::tempdir().unwrap();
     write_pak_named(
