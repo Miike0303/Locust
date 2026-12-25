@@ -302,3 +302,29 @@ test("Rule95 publishing strings have catalog and placeholder parity", () => {
     assert.deepEqual(es[key].match(/\{\w+\}/g)?.sort(), en[key].match(/\{\w+\}/g)?.sort(), key);
   }
 });
+
+test("one thing is counted in the singular", () => {
+  const keys = ["memory.globalEntries", "memory.projectEntries", "memory.languagePairs", "translate.pending", "translate.toast.complete", "translate.toast.completeWithCost", "translate.toast.completeObservedCost",
+    "export.scope.count", "queue.toast.itemIssues", "fastWorkflow.validationAdvisory"] as const;
+  for (const locale of ["en", "es"] as const) {
+    setLocale(locale);
+    for (const key of keys) {
+      const [one, two] = [1, 2].map(count => t(key, { count, name: "x", cost: "x" }));
+      assert.notEqual(one.replace("1", "2"), two, `${locale}: ${key}`);
+      assert.doesNotMatch(one, /strings|entries|pairs|issues|cadenas|entradas|pares|problemas|incidencias|textos/, `${locale}: ${key}`);
+    }
+  }
+});
+
+test("Spanish keeps one word for a backup and for a binary slot, and speaks to the user as usted", () => {
+  for (const [key, value] of Object.entries(es) as [string, string][]) {
+    // A font can still be "de respaldo": the one that another one falls back to.
+    if (!/fuentes?/i.test(value)) assert.doesNotMatch(value, /respaldo/i, key);
+    assert.doesNotMatch(value, /huecos? binarios?|\bdebas\b|\bActualiza explícitamente/i, key);
+  }
+});
+
+test("a text too long for its place says what each mode does with it", () => {
+  assert.match(en["detail.exceedsSlot"], /No translated copy can be created.*Direct injection skips this string/);
+  assert.match(es["detail.exceedsSlot"], /No se podrá crear la copia traducida.*inyección directa omite esta cadena/);
+});

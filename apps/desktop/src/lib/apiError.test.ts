@@ -225,7 +225,7 @@ assert.equal(
 );
 assert.equal(
 	localizeApiError(PATCH_APPLY_IN_FLIGHT_EN),
-	"Ya se está aplicando un parche a esta carpeta de juego. Espere a que termine o cancele antes de iniciar otro.",
+	"Ya se está aplicando un parche a esta carpeta de juego. Espere a que termine o cancélelo antes de iniciar otro.",
 );
 assert.equal(
 	localizeApiError(`409: ${PROJECT_BUSY_EN}`),
@@ -272,7 +272,7 @@ assert.equal(
 );
 assert.equal(
 	localizeApiError("handle not found"),
-	"Esa sesión de inicio de xAI caducó o no se encontró. Vuelva a iniciar sesión.",
+	"Ese inicio de sesión de xAI caducó o no se encontró. Vuelva a iniciar sesión.",
 );
 
 // Unknown bodies keep the English detail but get a Spanish frame

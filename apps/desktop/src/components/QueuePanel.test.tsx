@@ -45,7 +45,7 @@ for (const locale of ["en", "es"] as const) {
     assert.ok(html.includes(locale === "en" ? "Retry failed (2)" : "Reintentar fallidos (2)"));
     assert.equal((html.match(new RegExp(`aria-label="${t("queue.retryItem", { name: "Game" })}"`, "g")) ?? []).length, 2);
     assert.ok(html.includes(t("queue.interrupted")));
-    assert.ok(html.includes(locale === "en" ? "Recent batches" : "Lotes recientes"));
+    assert.ok(html.includes(locale === "en" ? "Recent games" : "Juegos recientes"));
     assert.match(html, /<details[\s>]/); assert.doesNotMatch(html, /<details[^>]*\bopen[\s=>]/);
     assert.ok(html.includes(t("queue.clearHistory")));
     assert.ok(html.includes("Previous game"));

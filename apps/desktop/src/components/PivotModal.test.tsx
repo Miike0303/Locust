@@ -125,7 +125,7 @@ for (const locale of ["en", "es"] as const) {
     reset(locale, false);
     const expected = locale === "en"
       ? "All entries must have a non-blank translation, be translated, reviewed or approved, match the current source, and preserve protected controls. If any entry fails these checks, no pivot database is created."
-      : "Todas las entradas deben tener una traducción no vacía, estar traducidas, revisadas o aprobadas, corresponder al texto fuente actual y conservar los controles protegidos. Si alguna entrada no cumple estas condiciones, no se crea la base de datos puente.";
+      : "Todas las entradas deben tener una traducción no vacía, estar traducidas, revisadas o aprobadas, corresponder al texto de origen actual y conservar los controles protegidos. Si alguna entrada no cumple estas condiciones, no se crea la base de datos puente.";
     assert.ok(nodes(render()).some(n => n.props?.children === expected));
   });
   test(`${locale}: status counts report their total without promising carry-over or validation`, () => {
