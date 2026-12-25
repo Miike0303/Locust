@@ -37,16 +37,31 @@ pub async fn remember_open_project(
         return Some(warning);
     }
     let mut config = state.config.write().await;
-    config.add_recent_project(
-        outcome.project_path.clone(),
-        outcome.project_name.clone(),
-        outcome.format_id.clone(),
-        saved_database.then(|| outcome.database_path.clone()),
-    );
-    config
-        .save(&state.config_path)
-        .err()
-        .map(|error| error.to_string())
+    let add = |config: &mut AppConfig| {
+        config.add_recent_project(
+            outcome.project_path.clone(),
+            outcome.project_name.clone(),
+            outcome.format_id.clone(),
+            saved_database.then(|| outcome.database_path.clone()),
+        )
+    };
+    let saved = config.reloaded(&state.config_path).and_then(|mut next| {
+        add(&mut next);
+        next.save(&state.config_path)?;
+        Ok(next.recent_projects)
+    });
+    match saved {
+        // Only the list becomes active here. The other changes of the file need
+        // new providers, which the next change of a setting creates.
+        Ok(recent) => {
+            config.recent_projects = recent;
+            None
+        }
+        Err(error) => {
+            add(&mut config);
+            Some(error.to_string())
+        }
+    }
 }
 
 /// Shared by HTTP and desktop. Invalid or unpersistable changes never become
@@ -60,6 +75,8 @@ pub async fn update_app_config(
     }
     let (mut config, mut registry) = lock_config_and_registry(state).await;
     let next = config
+        .reloaded(&state.config_path)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .patched(partial)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     next.save(&state.config_path)
@@ -146,6 +163,59 @@ mod tests {
         drop(registry);
         rebuild.await;
         assert!(state.provider_registry.read().await.get("openai").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_change_in_the_file_survives_the_next_setting_and_the_next_project() {
+        let fixture = tempfile::tempdir().unwrap();
+        let game = tempfile::tempdir_in(fixture.path()).unwrap();
+        std::fs::write(game.path().join("story.html"), "<p>Test 日本語</p>").unwrap();
+        let state = create_test_state();
+        update_app_config(&state, serde_json::json!({"default_target_lang": "es"}))
+            .await
+            .unwrap();
+        let edit = |change: &dyn Fn(&mut serde_json::Value)| {
+            let text = std::fs::read_to_string(&state.config_path).unwrap();
+            let mut value = serde_json::from_str(&text).unwrap();
+            change(&mut value);
+            std::fs::write(&state.config_path, value.to_string()).unwrap();
+        };
+        edit(&|value| {
+            value["providers"]["openai"] = serde_json::json!({"api_key": "fixture-secret"})
+        });
+        let _ = project_open(
+            State(state.clone()),
+            Json(OpenProjectRequest {
+                path: game.path().to_string_lossy().into_owned(),
+                format_id: Some("html-game".into()),
+                prefer_saved: false,
+            }),
+        )
+        .await
+        .unwrap();
+        edit(&|value| value["default_cost_limit"] = 5.into());
+        update_app_config(&state, serde_json::json!({"ui": {"theme": "dark"}}))
+            .await
+            .unwrap();
+        let saved = AppConfig::load(&state.config_path).unwrap();
+        assert_eq!(
+            saved.providers["openai"].api_key.as_deref(),
+            Some("fixture-secret")
+        );
+        assert_eq!(saved.default_cost_limit, Some(5.0));
+        assert_eq!(saved.default_target_lang, "es");
+        assert_eq!(saved.ui.theme, "dark");
+        assert_eq!(saved.recent_projects.len(), 1);
+        // The program uses what it saved.
+        assert!(state.provider_registry.read().await.get("openai").is_some());
+        assert_eq!(state.config.read().await.default_cost_limit, Some(5.0));
+        // Without the file, the settings in use are saved again.
+        std::fs::remove_file(&state.config_path).unwrap();
+        update_app_config(&state, serde_json::json!({"ui": {"theme": "light"}}))
+            .await
+            .unwrap();
+        let saved = AppConfig::load(&state.config_path).unwrap();
+        assert_eq!(saved.default_target_lang, "es");
     }
 
     #[tokio::test]
