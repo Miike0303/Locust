@@ -24,6 +24,36 @@ fn identity(namespace: &str, name: &str) -> Option<SpeakerIdentity> {
     })
 }
 
+/// Rows of a script inside an archive carry the path of the archive.
+fn is_archived_renpy_script(entry: &StringEntry) -> bool {
+    entry.file_path.extension().is_some_and(|ext| ext == "rpa")
+        && entry
+            .id
+            .rsplit_once('#')
+            .is_some_and(|(script, _)| script.ends_with(".rpy"))
+}
+
+/// The say extractor stores the speaker as the script writes it: a name (`e`), a
+/// name with attributes (`mc.c`), or a string with the expressions that follow it
+/// (`"Ana Paz" happy`). Layout and descriptive text have none of these forms.
+fn renpy_speaker(who: &str) -> Option<&str> {
+    let word = |part: &str| {
+        part.starts_with(|c: char| c == '_' || c.is_alphabetic())
+            && part.chars().all(|c| c == '_' || c.is_alphanumeric())
+    };
+    let Some(quote) = who.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return who.split('.').all(word).then_some(who);
+    };
+    // A name with an escaped character stays out: this is not a string decoder.
+    let (name, expressions) = who[1..].split_once(quote)?;
+    let plain = !name.contains('\\')
+        && (expressions.is_empty() || expressions.starts_with(' '))
+        && expressions
+            .split_whitespace()
+            .all(|part| part.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()));
+    plain.then_some(name)
+}
+
 /// Explicit fields are aliases, not heuristics. Conflicting or malformed fields
 /// fail closed. Tags naming a name-slot and arbitrary context are not speakers.
 pub fn resolve_speaker(entry: &StringEntry, project_format: &str) -> Option<SpeakerIdentity> {
@@ -56,7 +86,8 @@ pub fn resolve_speaker(entry: &StringEntry, project_format: &str) -> Option<Spea
             } else if entry.metadata.contains_key(UNITY_SCRIPT_KEY) {
                 Some("unity")
             } else if entry.id.rsplit_once('#').is_some_and(|(file, line)| {
-                entry.file_path.file_name().and_then(|s| s.to_str()) == Some(file)
+                (entry.file_path.file_name().and_then(|s| s.to_str()) == Some(file)
+                    || is_archived_renpy_script(entry))
                     && !line.is_empty()
                     && line.bytes().all(|b| b.is_ascii_digit())
             }) {
@@ -70,17 +101,10 @@ pub fn resolve_speaker(entry: &StringEntry, project_format: &str) -> Option<Spea
     match format {
         "renpy"
             if entry.tags.iter().any(|tag| tag == "dialogue")
-                && entry.file_path.extension().is_some_and(|ext| ext == "rpy") =>
+                && (entry.file_path.extension().is_some_and(|ext| ext == "rpy")
+                    || is_archived_renpy_script(entry)) =>
         {
-            let name = entry.context.as_deref()?;
-            // The say extractor stores one identifier, never layout/descriptive text.
-            let mut chars = name.chars();
-            if !chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
-                || !chars.all(|c| c == '_' || c.is_alphanumeric())
-            {
-                return None;
-            }
-            identity("renpy", name)
+            identity("renpy", renpy_speaker(entry.context.as_deref()?)?)
         }
         // The extractor stores the MZ name box of the message there, and nothing
         // else on rows with this locator.
@@ -181,8 +205,31 @@ mod tests {
         row.metadata.insert("character".into(), json!("Bob"));
         assert_eq!(resolve_speaker(&row, "html"), None);
         row.metadata.clear();
-        row.context = Some("Layout / scene".into());
+        for text in [
+            "Layout / scene",
+            "Ana Paz",
+            "mc.",
+            ".c",
+            "",
+            "\"",
+            "\"Ana",
+            "\"\"",
+            "\"Ana\"happy",
+            "\"Ana\" (happy)",
+            "\"Ana \\\"Red\\\" Paz\"",
+        ] {
+            row.context = Some(text.into());
+            assert_eq!(resolve_speaker(&row, "renpy"), None, "{text}");
+        }
+        // The rows of another file in an archive are not lines of a script.
+        row.context = Some("alice".into());
+        row.file_path = "scripts.rpa".into();
+        assert_eq!(resolve_speaker(&row, "renpy").unwrap().name, "alice");
+        row.id = "story.rpyc#1".into();
         assert_eq!(resolve_speaker(&row, "renpy"), None);
+        assert_eq!(resolve_speaker(&row, ""), None);
+        row.id = "script.rpy#1".into();
+        row.file_path = "script.rpy".into();
         row.context = Some("alice".into());
         row.tags = vec!["name".into(), "speaker".into()];
         assert_eq!(resolve_speaker(&row, "renpy"), None);

@@ -11,6 +11,7 @@ use std::fs;
 
 use locust_core::extraction::FormatPlugin;
 use locust_core::models::StringEntry;
+use locust_core::speakers::resolve_speaker;
 use locust_formats::renpy::RenPyPlugin;
 
 /// The RPA-3.0 obfuscation key real Ren'Py builds ship with.
@@ -1090,4 +1091,53 @@ fn test_translations_only_archive_does_not_warn_about_no_strings() {
         "a translations-only archive is legitimate and must not trigger the \
          no-strings warning, got logs: {logs:?}"
     );
+}
+
+/// Most released games keep their scripts in an archive, so the rows carry the path
+/// of the archive and not of the script.
+#[test]
+fn archived_scripts_say_who_speaks_like_loose_ones() {
+    let script = concat!(
+        "label start:\n",
+        "    e \"By name.\"\n",
+        "    mc.c \"By attribute.\"\n",
+        "    \"Ana Paz\" happy \"By string.\"\n",
+        "    'Fumiko' \"By single quotes.\"\n",
+        "    \"Nobody says this.\"\n",
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    fs::create_dir_all(&game).unwrap();
+    let said = |format: &str| {
+        let rows = RenPyPlugin::new().extract(temp.path()).unwrap();
+        assert_eq!(rows.len(), 5);
+        let mut said: Vec<_> = rows
+            .iter()
+            .filter_map(|row| Some((resolve_speaker(row, format)?.name, row.source.clone())))
+            .collect();
+        said.sort();
+        said
+    };
+    let expected = [
+        ("Ana Paz", "By string."),
+        ("Fumiko", "By single quotes."),
+        ("e", "By name."),
+        ("mc.c", "By attribute."),
+    ]
+    .map(|(name, text)| (name.to_string(), text.to_string()));
+
+    fs::write(game.join("script.rpy"), script).unwrap();
+    // Translation runs do not know the format of the project.
+    for format in ["renpy", ""] {
+        assert_eq!(said(format), expected, "loose, format {format:?}");
+    }
+    fs::remove_file(game.join("script.rpy")).unwrap();
+    fs::write(
+        game.join("scripts.rpa"),
+        build_rpa(&[("script.rpy", script.as_bytes())]),
+    )
+    .unwrap();
+    for format in ["renpy", ""] {
+        assert_eq!(said(format), expected, "archived, format {format:?}");
+    }
 }
