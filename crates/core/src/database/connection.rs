@@ -139,6 +139,31 @@ impl Database {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Close the file before the process ends. SQLite writes its log into the file
+    /// only then, and a user who copies the file must get everything. Returns false
+    /// when another thread uses it for longer than `limit`.
+    pub fn close(&self, limit: std::time::Duration) -> bool {
+        use std::sync::TryLockError;
+        let Ok(memory) = Connection::open_in_memory() else {
+            return false;
+        };
+        let start = std::time::Instant::now();
+        let mut conn = loop {
+            match self.conn.try_lock() {
+                Ok(conn) => break conn,
+                Err(TryLockError::Poisoned(conn)) => break conn.into_inner(),
+                Err(TryLockError::WouldBlock) if start.elapsed() >= limit => return false,
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        *conn = memory;
+        *self.path.lock().unwrap_or_else(|e| e.into_inner()) = PathBuf::from(":memory:");
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
     /// When this is equal before and after several reads, all of them used the
     /// same connection. Opening a project replaces it, also the same project.
     pub fn generation(&self) -> u64 {
@@ -169,6 +194,32 @@ mod tests {
         // Reopening the same file is a replacement too: rows may differ.
         db.reopen(&dir.path().join("a.db")).unwrap();
         assert_ne!(db.generation(), first);
+    }
+
+    #[test]
+    fn a_closed_project_file_holds_everything_that_was_saved() {
+        let dir = recording_tempdir();
+        let path = dir.path().join("game.locust.db");
+        let db = Database::open(&path).unwrap();
+        db.save_entries(&[make_entry("row", "Hello")]).unwrap();
+        let limit = std::time::Duration::ZERO;
+        {
+            // Another thread uses it.
+            let _busy = lock_connection(&db.conn);
+            assert!(!db.close(limit));
+        }
+        assert_eq!(db.path(), path);
+
+        assert!(db.close(limit));
+        for suffix in ["-wal", "-shm"] {
+            assert!(!sqlite_sidecar(&path, suffix).try_exists().unwrap());
+        }
+        // The user copies only this file.
+        let moved = dir.path().join("moved.locust.db");
+        std::fs::copy(&path, &moved).unwrap();
+        let moved = Database::open(&moved).unwrap();
+        let rows = moved.get_entries(&EntryFilter::default()).unwrap();
+        assert_eq!(rows.len(), 1);
     }
 
     #[test]
