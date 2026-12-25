@@ -269,6 +269,7 @@ const DATABASE_REASONS: Record<string, MessageKey> = {
 };
 const UPDATE_HAS_PROJECT = /^IO error: the new version already has a Locust project: "([^"\r\n]+)"\. Close Locust, move that file to another folder and update again$/;
 const UPDATE_OTHER_GAME = /^IO error: this is not a version of the same game: ([0-9]+) of the ([1-9][0-9]*) translated texts are in it\. Nothing was changed$/;
+const HALF_RESTORED = /^backup error: the restore of backup (\S+) into this game was stopped halfway; restore that backup again\. If it no longer exists, put a clean copy of the game in this folder, or delete "([^"\r\n]+)" to go on with the files as they are$/;
 const PATCHED_GAME = /^IO error: a Locust patch is installed in this game: "([^"\r\n]+)" is the file of the patch, not the original one\. [^\r\n]+$/;
 const UPDATE_INJECTED = /^IO error: a file of this folder still has the translation that Locust wrote: "([^"\r\n]+)"\. Choose a clean copy of the new version\. Nothing was changed$/;
 
@@ -298,6 +299,8 @@ function mapRecoveryDetails(body: string): string | null {
 	if (hasProject?.[0] === body) return t("api.error.updateHasProject", { path: hasProject[1] });
 	const otherGame = UPDATE_OTHER_GAME.exec(body);
 	if (otherGame?.[0] === body) return t("api.error.updateOtherGame", { found: otherGame[1], count: otherGame[2] });
+	const half = HALF_RESTORED.exec(body);
+	if (half?.[0] === body) return t("api.error.halfRestored", { id: half[1], path: half[2] });
 	const patched = PATCHED_GAME.exec(body);
 	if (patched?.[0] === body) return t("api.error.patchedGame", { file: patched[1] });
 	const injected = UPDATE_INJECTED.exec(body);

@@ -113,6 +113,7 @@ export const en = {
   "api.error.projectUnreadable": "Locust cannot read the project {path}. If it is in a synchronized folder, check that it is downloaded to this computer. Details: {reason}",
   "api.error.updateHasProject": "The new version already has a Locust project: {path}. Close Locust, move that file to another folder and try again.",
   "api.error.updateOtherGame": "The folder does not seem to have a version of the same game: only {found} of the {count} translated texts are in it. Nothing was changed.",
+  "api.error.halfRestored": "The restore of backup {id} into this game was stopped halfway, so some files are still the translated ones. Restore that backup again in Settings. If it no longer exists, put a clean copy of the game in this folder, or delete the file {path} to go on with the files as they are.",
   "api.error.patchedGame": "A Locust patch is installed in this game: the file {file} is the one of the patch, not the original one. Its texts would become the source texts of the project, and the saved translations would go back to pending. Undo the patch first, or choose a clean copy of the game.",
   "api.error.updateInjected": "The file {file} of this folder still has the translation that Locust wrote. Put a clean copy of the new version in another folder and choose that one. Nothing was changed.",
   "api.error.backupReferenced": "Cannot delete backup: {count} project(s) still need it. Release their references before deleting it.",

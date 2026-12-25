@@ -596,6 +596,29 @@ impl<'a> VerifiedPristine<'a> {
     }
 }
 
+/// In the game while a backup is restored into it. It has the id of the backup.
+const UNFINISHED_RESTORE: &str = ".locust-unfinished-restore";
+
+/// Half of the files can be the translated ones: they must not be read as the text of
+/// the game, nor changed. Only the same backup (`restoring`) finishes the restore.
+pub(crate) fn refuse_unfinished_restore(root: &Path, restoring: Option<&str>) -> Result<()> {
+    let mark = root.join(UNFINISHED_RESTORE);
+    let id = match fs::read(&mark) {
+        Ok(id) => String::from_utf8_lossy(&id).into_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if restoring == Some(id.as_str()) {
+        return Ok(());
+    }
+    Err(failure(format!(
+        "the restore of backup {id} into this game was stopped halfway; restore that backup \
+         again. If it no longer exists, put a clean copy of the game in this folder, or delete \
+         \"{}\" to go on with the files as they are",
+        crate::injection_transaction::display_path(&mark).display()
+    )))
+}
+
 fn failure(message: impl Into<String>) -> LocustError {
     LocustError::BackupError(message.into())
 }
@@ -878,6 +901,9 @@ fn preview_created_outputs(
             .strip_prefix(target)
             .map_err(|e| failure(e.to_string()))?
             .to_owned();
+        if relative == Path::new(UNFINISHED_RESTORE) {
+            continue; // it goes when this restore ends
+        }
         let key = output_key(&relative);
         let meta = fs::symlink_metadata(entry.path())?;
         if reject_link(entry.path(), &meta).is_err() {
@@ -1401,7 +1427,10 @@ impl BackupManager {
             return Err(failure("backup and restore destination overlap"));
         }
         let game_lock = GameLock::acquire(game_folder(&target, kind)?)?;
-        crate::injection_transaction::ensure_no_pending_under_lock(&game_lock)?;
+        crate::injection_transaction::ensure_no_injection_pending(&game_lock)?;
+        if !dry_run {
+            refuse_unfinished_restore(game_lock.root(), Some(backup_id))?;
+        }
         let own_store = v2
             .as_ref()
             .and_then(|manifest| manifest.store_root.as_deref());
@@ -1545,6 +1574,14 @@ impl BackupManager {
         if dry_run {
             return Ok(preview);
         }
+        // Stopped from here on, the game is half restored.
+        let mark = game_lock.root().join(UNFINISHED_RESTORE);
+        let mut started = fs::symlink_metadata(&mark).is_ok();
+        if !(preview.replaced.is_empty() && preview.recreated.is_empty() && removals.is_empty()) {
+            crate::export::write_file_atomically(&mark, |file| {
+                file.write_all(backup_id.as_bytes())
+            })?;
+        }
         for (rel, entry) in &inventory {
             let size = match entry {
                 InventoryEntry::File { size, .. } => *size,
@@ -1605,8 +1642,12 @@ impl BackupManager {
                     })();
                     if result.is_err() {
                         let _ = fs::remove_file(&staged);
+                        if !started {
+                            let _ = fs::remove_file(&mark); // the game is as it was
+                        }
                     }
                     result?;
+                    started = true;
                 }
             }
         }
@@ -1669,6 +1710,10 @@ impl BackupManager {
             summary.created_at,
             &restored_files,
         )?;
+        match crate::patch::stream::when_free(|| fs::remove_file(&mark)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
         preview.kept.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(preview)
     }
@@ -4206,6 +4251,75 @@ mod tests {
             "b"
         );
         assert!(!game_b.join("data.json").exists());
+    }
+
+    #[test]
+    fn a_restore_stopped_halfway_is_finished_before_anything_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("one.txt"), "original").unwrap();
+        fs::write(game.join("two.txt"), "original").unwrap();
+        let manager = BackupManager::new(temp.path().join("backups"));
+        let first = c127_inject(&manager, &game, &[("one.txt", "uno"), ("two.txt", "dos")]);
+        let second = manager.create_backup(&game).unwrap();
+        // What a process killed after the first file leaves.
+        fs::write(game.join("one.txt"), "original").unwrap();
+        let mark = game.join(UNFINISHED_RESTORE);
+        fs::write(&mark, &first.id).unwrap();
+
+        let error = crate::project::lock_game_source(&game).err().unwrap();
+        assert!(error.to_string().contains(&first.id), "{error}");
+        let error = manager.restore(&second.id).unwrap_err();
+        assert!(error.to_string().contains(&first.id), "{error}");
+        assert_eq!(fs::read(game.join("two.txt")).unwrap(), b"dos");
+
+        let preview = manager.preview_restore(&first.id).unwrap();
+        assert!(preview.kept.is_empty());
+        assert!(mark.exists());
+        manager.restore(&first.id).unwrap();
+        assert_eq!(fs::read(game.join("two.txt")).unwrap(), b"original");
+        assert!(!mark.exists());
+        crate::project::lock_game_source(&game).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_restore_that_fails_halfway_says_so_until_it_is_finished() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("one.txt"), "original").unwrap();
+        fs::write(game.join("two.txt"), "original").unwrap();
+        let manager = BackupManager::new(temp.path().join("backups"));
+        let backup = c127_inject(&manager, &game, &[("one.txt", "uno"), ("two.txt", "dos")]);
+        // It can be read, not replaced.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(game.join("two.txt"));
+        let held = held.unwrap();
+        // The first one fails: nothing changed, and the game can still be used.
+        let first = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(game.join("one.txt"));
+        let first = first.unwrap();
+        manager.restore(&backup.id).unwrap_err();
+        assert!(!game.join(UNFINISHED_RESTORE).exists());
+        drop(first);
+
+        manager.restore(&backup.id).unwrap_err();
+        assert_eq!(fs::read(game.join("one.txt")).unwrap(), b"original");
+        assert!(crate::project::lock_game_source(&game).is_err());
+        // Nor does another failure make it whole.
+        manager.restore(&backup.id).unwrap_err();
+        assert!(crate::project::lock_game_source(&game).is_err());
+        drop(held);
+        manager.restore(&backup.id).unwrap();
+        assert_eq!(fs::read(game.join("two.txt")).unwrap(), b"original");
+        crate::project::lock_game_source(&game).unwrap();
     }
 
     #[test]
