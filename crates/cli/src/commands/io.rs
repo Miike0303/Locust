@@ -264,7 +264,7 @@ pub(crate) async fn cmd_import(
         );
         String::from_utf8(bytes)?
     } else {
-        std::fs::read_to_string(&input)?
+        export::read_catalog(&input)?
     };
 
     anyhow::ensure!(
