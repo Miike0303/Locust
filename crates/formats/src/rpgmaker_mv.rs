@@ -201,6 +201,28 @@ fn help_in_note(note: &str) -> Option<std::ops::Range<usize>> {
     has_plugin_display_text(text).then(|| start..start + text.len())
 }
 
+/// The translation of a row that a language file can hold. An empty text would hide
+/// the original.
+fn added_translation(entry: &StringEntry) -> Option<&str> {
+    let translation = entry.translation.as_deref()?;
+    (!translation.trim().is_empty()).then_some(translation)
+}
+
+/// The report of an Add injection, with a reason for each row that was left out.
+fn add_report(untranslated: usize, unsupported: usize) -> InjectionReport {
+    let reasons = [("untranslated", untranslated), ("unsupported", unsupported)];
+    InjectionReport {
+        skip_reasons: (reasons.iter().filter(|(_, count)| *count > 0))
+            .map(|(reason, count)| (reason.to_string(), *count))
+            .collect(),
+        files_modified: 0,
+        strings_written: 0,
+        strings_skipped: untranslated + unsupported,
+        warnings: Vec::new(),
+        files_written: Vec::new(),
+    }
+}
+
 /// Split the non-D_TEXT display commands into dispatcher, original prefix
 /// (including separator whitespace), and body. D_TEXT has its own size grammar.
 fn parse_mv_display_command(command: &str) -> Option<(&str, &str, &str)> {
@@ -2797,10 +2819,13 @@ impl FormatPlugin for RpgMakerMvPlugin {
             .partition(|entry| rpgmaker_plugins::is_plugin_row(entry));
         let version = Self::detect_version(game_root);
         let mut strings_written = 0;
-        let mut strings_skipped = plugin_rows.len();
+        let lost = (plugin_rows.iter())
+            .filter(|row| added_translation(row).is_some())
+            .count();
+        let mut untranslated = plugin_rows.len() - lost;
         let mut files_written: Vec<PathBuf> = Vec::new();
         let mut warnings = Vec::new();
-        if plugin_rows.iter().any(|row| row.translation.is_some()) {
+        if lost > 0 {
             warnings.push(
                 "The texts of js/plugins.js are not in the added language. Replace and Direct mode \
                  translate them."
@@ -2817,7 +2842,7 @@ impl FormatPlugin for RpgMakerMvPlugin {
 
                 let mut map = serde_json::Map::new();
                 for entry in entries {
-                    if let Some(ref translation) = entry.translation {
+                    if let Some(translation) = added_translation(entry) {
                         // Language files are shown as written, like Iavra packs:
                         // restore the source's line width and speaker line.
                         map.insert(
@@ -2826,7 +2851,7 @@ impl FormatPlugin for RpgMakerMvPlugin {
                         );
                         strings_written += 1;
                     } else {
-                        strings_skipped += 1;
+                        untranslated += 1;
                     }
                 }
                 let output = serde_json::to_string_pretty(&serde_json::Value::Object(map))?;
@@ -2856,14 +2881,14 @@ impl FormatPlugin for RpgMakerMvPlugin {
 
                 let mut strings_map = serde_json::Map::new();
                 for entry in entries {
-                    if let Some(ref translation) = entry.translation {
+                    if let Some(translation) = added_translation(entry) {
                         strings_map.insert(
                             entry.source.clone(),
                             serde_json::Value::String(rewrap_row(entry, translation)),
                         );
                         strings_written += 1;
                     } else {
-                        strings_skipped += 1;
+                        untranslated += 1;
                     }
                 }
                 let mut root = serde_json::Map::new();
@@ -2886,12 +2911,11 @@ impl FormatPlugin for RpgMakerMvPlugin {
         }
 
         Ok(InjectionReport {
-            skip_reasons: Default::default(),
             files_modified: 1,
             strings_written,
-            strings_skipped,
             warnings,
             files_written,
+            ..add_report(untranslated, lost)
         })
     }
 }
@@ -3336,21 +3360,24 @@ impl RpgMakerMvPlugin {
         let mut by_pack: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut pack_source_file: HashMap<String, String> = HashMap::new();
         let mut strings_written = 0usize;
-        let mut strings_skipped = 0usize;
+        let (mut untranslated, mut lost) = (0, 0);
 
         for entry in entries {
+            let translation = added_translation(entry);
             let filename = entry
                 .file_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            if !Self::is_iavra_lang_pack_name(filename) {
-                strings_skipped += 1;
-                continue;
-            }
             let stem = Self::strip_data_ext(filename);
-            let Some((pack, _src_lang)) = Self::parse_iavra_pack_stem(stem) else {
-                strings_skipped += 1;
+            let pack = Self::is_iavra_lang_pack_name(filename)
+                .then(|| Self::parse_iavra_pack_stem(stem))
+                .flatten();
+            let Some((pack, _src_lang)) = pack else {
+                match translation {
+                    Some(_) => lost += 1,
+                    None => untranslated += 1,
+                }
                 continue;
             };
             pack_source_file
@@ -3361,14 +3388,14 @@ impl RpgMakerMvPlugin {
                 .id
                 .strip_prefix(&format!("{filename}#"))
                 .unwrap_or(entry.id.as_str());
-            if let Some(ref translation) = entry.translation {
+            if let Some(translation) = translation {
                 by_pack.entry(pack.to_string()).or_default().insert(
                     key.to_string(),
                     rewrap_to_source_width(&entry.source, translation),
                 );
                 strings_written += 1;
             } else {
-                strings_skipped += 1;
+                untranslated += 1;
             }
         }
 
@@ -3409,13 +3436,19 @@ impl RpgMakerMvPlugin {
             files_written.push(target_path);
         }
 
+        let mut warnings = Vec::new();
+        if lost > 0 {
+            warnings.push(format!(
+                "{lost} translations are not in the added language, because the language packs of \
+                 the game do not hold their texts. Replace and Direct mode translate them."
+            ));
+        }
         Ok(InjectionReport {
-            skip_reasons: Default::default(),
             files_modified,
             strings_written,
-            strings_skipped,
-            warnings: Vec::new(),
+            warnings,
             files_written,
+            ..add_report(untranslated, lost)
         })
     }
 }
@@ -5824,6 +5857,32 @@ mod tests {
     }
 
     #[test]
+    fn inject_add_leaves_out_blank_translations_and_says_why() {
+        for engine in ["rpg_core.js", "rmmz_core.js"] {
+            let game = tempfile::tempdir().unwrap();
+            fs::create_dir_all(game.path().join("js")).unwrap();
+            fs::create_dir_all(game.path().join("data")).unwrap();
+            fs::write(game.path().join("js").join(engine), "").unwrap();
+            let file = game.path().join("data").join("Items.json");
+            let entries = [("1", Some("Espada")), ("2", Some("")), ("3", None)].map(
+                |(index, translation)| {
+                    let id = format!("Items.json#{index}#name");
+                    let mut entry = StringEntry::new(id, format!("Item {index}"), file.clone());
+                    entry.translation = translation.map(Into::into);
+                    entry
+                },
+            );
+            let plugin = RpgMakerMvPlugin::new();
+            let report = plugin.inject_add(game.path(), "es", &entries).unwrap();
+            assert_eq!((report.strings_written, report.strings_skipped), (1, 2));
+            assert_eq!(report.skip_reasons["untranslated"], 2);
+            let written = fs::read_to_string(&report.files_written[0]).unwrap();
+            assert!(written.contains("Espada"), "{written}");
+            assert!(!written.contains("\"\""), "{written}");
+        }
+    }
+
+    #[test]
     fn inject_add_root_layout_mv_writes_next_to_root_data() {
         let game_dir_guard = temp_game_dir();
         let game_dir = game_dir_guard.path().to_path_buf();
@@ -6199,9 +6258,30 @@ mod tests {
             if e.id.starts_with("lang_") {
                 e.translation = Some(format!("[es] {}", e.source));
             }
+            if e.id.ends_with("#no") {
+                e.translation = Some(" ".into());
+            }
         }
+        // A row of the database, which the packs do not hold.
+        let mut outside = StringEntry::new("Items.json#1#name", "Sword", data.join("Items.json"));
+        outside.translation = Some("Espada".into());
+        entries.push(outside);
 
         let report = plugin.inject_add(&dir, "es", &entries).unwrap();
+        assert_eq!(report.strings_written, 4);
+        assert_eq!(report.skip_reasons["unsupported"], 1);
+        assert_eq!(
+            report.skip_reasons.values().sum::<usize>(),
+            report.strings_skipped
+        );
+        // `no` and the title of the game.
+        assert_eq!(report.skip_reasons["untranslated"], 2);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(
+            report.warnings[0].starts_with("1 translations are not in the added language"),
+            "{:?}",
+            report.warnings
+        );
         assert!(report.files_modified >= 2, "got {:?}", report.files_written);
         assert!(data.join("lang_g_es.jsono").exists());
         assert!(data.join("lang_h_es.jsono").exists());
@@ -6212,6 +6292,8 @@ mod tests {
         let es = RpgMakerMvPlugin::read_data_json(&data.join("lang_g_es.jsono")).unwrap();
         assert_eq!(es["yes"], "[es] Yes");
         assert_eq!(es["title"], "[es] Front");
+        // The game shows the original instead of an empty line.
+        assert_eq!(es["no"], "No");
 
         let es_h = RpgMakerMvPlugin::read_data_json(&data.join("lang_h_es.jsono")).unwrap();
         assert_eq!(es_h["Map001_0"], "[es] Hello");
