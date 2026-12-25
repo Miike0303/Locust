@@ -171,7 +171,9 @@ fn write_planned_files(
             let storage = recording
                 .pristine_backup
                 .as_ref()
-                .and_then(|backup| backup.storage_root.clone())
+                .filter(|backup| backup.storage_root.is_some())
+                .map(|backup| backup.resolved_storage_root())
+                .filter(|root| root.is_absolute())
                 .unwrap_or_else(|| {
                     db_path
                         .parent()
@@ -194,7 +196,8 @@ fn write_planned_files(
                 Ok(true)
             };
             let reusable = recording.pristine_backup.as_ref().filter(|backup| {
-                backup.storage_root.as_deref() == Some(manager.root())
+                backup.storage_root.is_some()
+                    && backup.resolved_storage_root() == manager.root()
                     && locust_core::database::paths_identical(&backup.source_path, lock.root())
             });
             let reusable = match reusable {

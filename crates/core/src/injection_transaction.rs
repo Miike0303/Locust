@@ -1341,7 +1341,10 @@ pub fn has_original_backup(
         let Some(backup) = &recording.pristine_backup else {
             return Ok(false);
         };
-        let recorded_store = backup.storage_root.clone().map(BackupManager::new);
+        let recorded_store = backup
+            .storage_root
+            .as_ref()
+            .map(|root| BackupManager::new(crate::backup::recorded_backup_root(root)));
         let store = recorded_store.as_ref().unwrap_or(fallback_store);
         let backups = store.list_backups()?;
         let Some(entry) = backups.iter().find(|entry| entry.id == backup.id) else {

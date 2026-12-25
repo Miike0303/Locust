@@ -524,7 +524,7 @@ fn inject_direct_revision(
     let manager = provenance
         .storage_root
         .as_ref()
-        .map(|root| BackupManager::new(root.clone()));
+        .map(|root| BackupManager::new(crate::backup::recorded_backup_root(root)));
     let work = work.canonicalize()?;
     manager
         .as_ref()
@@ -778,7 +778,9 @@ fn validate_recorded_pristine_backup(
                 root.display()
             )));
         }
-        Some(root) => Some(BackupManager::new(root.clone())),
+        Some(root) => Some(BackupManager::new(crate::backup::recorded_backup_root(
+            root,
+        ))),
         None => None,
     };
     stored.as_ref().unwrap_or(fallback).with_pristine_tree(
