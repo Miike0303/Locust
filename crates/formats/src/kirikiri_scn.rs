@@ -20,9 +20,14 @@
 //! are NUL-terminated UTF-8, pooled and shared.
 //!
 //! ## What is extracted
-//! `scenes[].texts[]` rows: element 0 is the speaker, element 1 a list of
-//! `[display name, text, length]`. Only the text is offered, with the speaker
-//! as context. The pool is shared, so a string is offered only when nothing
+//! `scenes[].texts[]` rows: element 0 is the speaker, element 1 a list with one
+//! `[display name, text, length]` for each language. Some games have the text
+//! again after it, for speech and searches. Older games have the display name in
+//! element 1 and the text, or that list, in element 2. Only the text is offered,
+//! with the speaker as context. `scenes[].selects[]` are the choices: `text`, and
+//! the `text` of each `language`. Source of the last three layouts:
+//! https://github.com/arcusmaximus/VNTranslationTools (`KirikiriScnScript.cs`).
+//! The pool is shared, so a string is offered only when nothing
 //! but text slots refers to it, and a repeated line is offered once, at its
 //! first use. A speaker name is also an object identifier and is never
 //! rewritten.
@@ -35,7 +40,7 @@
 //!
 //! ## Out of scope
 //! Protected XP3 archives, compressed or encrypted PSB files, speaker and
-//! display names, choices, and the per-line character count stored beside
+//! display names, and the per-line character count stored beside
 //! each text, which keeps its original value.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -43,7 +48,7 @@ use std::path::{Path, PathBuf};
 
 use locust_core::backup::RevisionOriginal;
 use locust_core::error::{LocustError, Result};
-use locust_core::extraction::{FormatPlugin, FormatStability, InjectionReport};
+use locust_core::extraction::{Extraction, FormatPlugin, FormatStability, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
 
 use crate::util::{adler32, parse_err, DecodeBudget};
@@ -110,7 +115,39 @@ fn write_packed_array(values: &[usize], out: &mut Vec<u8>) {
     }
 }
 
-/// Where a value sits relative to `scenes[].texts[]`.
+/// The place of a displayed text in its file; the last part of a row id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Place {
+    scene: usize,
+    choice: bool,
+    /// Ordinal of the row or of the choice.
+    text: usize,
+    /// Ordinal of the language; a choice has its plain text before them.
+    line: usize,
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let choice = if self.choice { "choice:" } else { "" };
+        write!(f, "{}:{choice}{}:{}", self.scene, self.text, self.line)
+    }
+}
+
+impl Place {
+    fn parse(locator: &str) -> Option<Self> {
+        let (scene, rest) = locator.split_once(':')?;
+        let row = rest.strip_prefix("choice:");
+        let (text, line) = row.unwrap_or(rest).split_once(':')?;
+        Some(Self {
+            scene: scene.parse().ok()?,
+            choice: row.is_some(),
+            text: text.parse().ok()?,
+            line: line.parse().ok()?,
+        })
+    }
+}
+
+/// Where a value sits relative to `scenes[].texts[]` and `scenes[].selects[]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
     Root,
@@ -121,16 +158,20 @@ enum Slot {
     Speaker,
     Lines(usize, usize),
     Line(usize, usize, usize),
-    Text(usize, usize, usize),
+    Selects(usize),
+    Choice(usize, usize),
+    Languages(usize, usize),
+    Language(usize, usize, usize),
+    Text(Place),
+    /// A copy of the text for speech or searches: it may change with the text.
+    Copy,
     Other,
 }
 
-/// One displayed line: scene, text and line ordinals, and its pool string.
+/// One displayed text and its pool string.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TextRef {
-    scene: usize,
-    text: usize,
-    line: usize,
+    place: Place,
     string: usize,
     speaker: Option<usize>,
 }
@@ -152,7 +193,7 @@ struct Walker<'a> {
     names: Vec<String>,
     string_count: usize,
     visits: usize,
-    texts: BTreeMap<(usize, usize, usize), TextRef>,
+    texts: BTreeMap<Place, TextRef>,
     speakers: HashMap<(usize, usize), usize>,
     shared: HashSet<usize>,
 }
@@ -172,18 +213,17 @@ impl Walker<'_> {
                     return None;
                 }
                 match slot {
-                    Slot::Text(scene, text, line) => {
+                    Slot::Text(place) => {
                         self.texts.insert(
-                            (scene, text, line),
+                            place,
                             TextRef {
-                                scene,
-                                text,
-                                line,
+                                place,
                                 string: index,
                                 speaker: None,
                             },
                         );
                     }
+                    Slot::Copy => {}
                     // A speaker name doubles as an object identifier.
                     _ => {
                         self.shared.insert(index);
@@ -192,6 +232,14 @@ impl Walker<'_> {
             }
             TYPE_LIST => {
                 let (offsets, base) = packed_array(self.bytes, offset + 1)?;
+                let is_list = |index: usize| {
+                    let at = offsets
+                        .get(index)
+                        .and_then(|child| base.checked_add(*child));
+                    at.and_then(|at| self.bytes.get(at)) == Some(&TYPE_LIST)
+                };
+                let lines_at = if is_list(1) { 1 } else { 2 };
+                let lines_are_list = is_list(lines_at);
                 for (index, child) in offsets.into_iter().enumerate() {
                     let next = match slot {
                         Slot::Scenes => Slot::Scene(index),
@@ -201,13 +249,25 @@ impl Walker<'_> {
                                 self.note_speaker(base + child, scene, text);
                                 Slot::Speaker
                             }
-                            1 => Slot::Lines(scene, text),
-                            _ => Slot::Other,
+                            _ if index != lines_at => Slot::Other,
+                            _ if lines_are_list => Slot::Lines(scene, text),
+                            _ => Slot::Text(Place {
+                                scene,
+                                choice: false,
+                                text,
+                                line: 0,
+                            }),
                         },
                         Slot::Lines(scene, text) => Slot::Line(scene, text, index),
-                        Slot::Line(scene, text, line) if index == 1 => {
-                            Slot::Text(scene, text, line)
-                        }
+                        Slot::Line(scene, text, line) if index == 1 => Slot::Text(Place {
+                            scene,
+                            choice: false,
+                            text,
+                            line,
+                        }),
+                        Slot::Line(..) if index > 1 => Slot::Copy,
+                        Slot::Selects(scene) => Slot::Choice(scene, index),
+                        Slot::Languages(scene, choice) => Slot::Language(scene, choice, index),
                         _ => Slot::Other,
                     };
                     self.walk(base.checked_add(child)?, next, depth + 1)?;
@@ -224,6 +284,20 @@ impl Walker<'_> {
                     let next = match (slot, name) {
                         (Slot::Root, "scenes") => Slot::Scenes,
                         (Slot::Scene(scene), "texts") => Slot::Texts(scene),
+                        (Slot::Scene(scene), "selects") => Slot::Selects(scene),
+                        (Slot::Choice(scene, text), "language") => Slot::Languages(scene, text),
+                        (Slot::Choice(scene, text), "text") => Slot::Text(Place {
+                            scene,
+                            choice: true,
+                            text,
+                            line: 0,
+                        }),
+                        (Slot::Language(scene, text, language), "text") => Slot::Text(Place {
+                            scene,
+                            choice: true,
+                            text,
+                            line: language + 1,
+                        }),
                         _ => Slot::Other,
                     };
                     self.walk(base.checked_add(child)?, next, depth + 1)?;
@@ -363,7 +437,10 @@ impl Scene {
         let texts = texts
             .into_values()
             .map(|mut text| {
-                text.speaker = speakers.get(&(text.scene, text.text)).copied();
+                let place = text.place;
+                if !place.choice {
+                    text.speaker = speakers.get(&(place.scene, place.text)).copied();
+                }
                 text
             })
             .collect();
@@ -437,8 +514,7 @@ fn control_codes(text: &str) -> Vec<&str> {
     codes
 }
 
-/// Scene, text and line ordinals of a row, with the row.
-type LocatedRow<'a> = ((usize, usize, usize), &'a StringEntry);
+type LocatedRow<'a> = (Place, &'a StringEntry);
 
 pub struct KirikiriScnPlugin;
 
@@ -545,13 +621,29 @@ impl FormatPlugin for KirikiriScnPlugin {
     }
 
     fn extract(&self, path: &Path) -> Result<Vec<StringEntry>> {
+        Ok(self.extract_with_diagnostics(path)?.entries)
+    }
+
+    fn extract_with_diagnostics(&self, path: &Path) -> Result<Extraction> {
         let root = Self::root(path);
         let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        let mut read = 0usize;
         // Every row has its own copy of the speaker's name.
         let mut speakers = DecodeBudget::new(64 * 1024 * 1024);
-        for file in Self::scene_files(path) {
-            let scene = Self::read_scene(&file)?;
-            let relative = Self::relative(root, &file);
+        let files = Self::scene_files(path);
+        for file in &files {
+            let relative = Self::relative(root, file);
+            let scene = match Self::read_scene(file) {
+                Ok(scene) => scene,
+                // The other scenes are of use without this one.
+                Err(error) if files.len() > 1 => {
+                    warnings.push(format!("skipped scene {relative}: {error}"));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            read += 1;
             // A repeated line is one pool string: offer it once, at its first
             // use, so that editing one row never changes another.
             let mut offered = HashSet::new();
@@ -563,13 +655,15 @@ impl FormatPlugin for KirikiriScnPlugin {
                 {
                     continue;
                 }
-                let mut entry = StringEntry::new(
-                    format!("{relative}#{}:{}:{}", text.scene, text.text, text.line),
-                    source,
-                    file.clone(),
-                )
-                .with_format_id(FORMAT_ID);
-                entry.tags = vec!["dialogue".to_string()];
+                let mut entry =
+                    StringEntry::new(format!("{relative}#{}", text.place), source, file.clone())
+                        .with_format_id(FORMAT_ID);
+                let tag = if text.place.choice {
+                    "choice"
+                } else {
+                    "dialogue"
+                };
+                entry.tags = vec![tag.to_string()];
                 if let Some(speaker) = text.speaker.map(|index| &scene.strings[index]) {
                     if !speaker.trim().is_empty() {
                         speakers.consume(speaker.len() as u64)?;
@@ -581,7 +675,14 @@ impl FormatPlugin for KirikiriScnPlugin {
                 entries.push(entry);
             }
         }
-        Ok(entries)
+        if read == 0 && !warnings.is_empty() {
+            return Err(parse_err(&path.display().to_string(), warnings.join("; ")));
+        }
+        Ok(Extraction {
+            complete: warnings.is_empty(),
+            entries,
+            warnings,
+        })
     }
 
     fn inject_revision(
@@ -611,16 +712,11 @@ impl FormatPlugin for KirikiriScnPlugin {
         let mut by_file: BTreeMap<&str, Vec<LocatedRow<'_>>> = BTreeMap::new();
         for entry in entries {
             let located = entry.id.rsplit_once('#').and_then(|(file, locator)| {
-                let mut parts = locator.split(':').map(str::parse::<usize>);
-                let key = (
-                    parts.next()?.ok()?,
-                    parts.next()?.ok()?,
-                    parts.next()?.ok()?,
-                );
-                (parts.next().is_none() && files.contains_key(file)).then_some((file, key))
+                let place = Place::parse(locator)?;
+                files.contains_key(file).then_some((file, place))
             });
             match located {
-                Some((file, key)) => by_file.entry(file).or_default().push((key, entry)),
+                Some((file, place)) => by_file.entry(file).or_default().push((place, entry)),
                 None => report.skip("target_missing", 1),
             }
         }
@@ -628,22 +724,30 @@ impl FormatPlugin for KirikiriScnPlugin {
         let mut prepared = Vec::new();
         for (relative, rows) in by_file {
             let file = &files[relative];
-            let mut scene = Self::read_scene(file)?;
+            let mut scene = match Self::read_scene(file) {
+                Ok(scene) => scene,
+                Err(error) => {
+                    let warning = format!("scene {relative} was left as it is: {error}");
+                    report.warnings.push(warning);
+                    report.skip("decode_error", rows.len());
+                    continue;
+                }
+            };
             let slots: HashMap<_, _> = scene
                 .texts
                 .iter()
-                .map(|text| ((text.scene, text.text, text.line), text.string))
+                .map(|text| (text.place, text.string))
                 .collect();
             // Repeated lines share one pool string: the first translation
             // decides, and a different one for the same string is refused.
             let mut decided: HashMap<usize, &str> = HashMap::new();
-            for (key, entry) in rows {
+            for (place, entry) in rows {
                 let Some(translation) = entry.translation.as_deref().filter(|t| !t.is_empty())
                 else {
                     report.skip("untranslated", 1);
                     continue;
                 };
-                let Some(&string) = slots.get(&key).filter(|s| !scene.shared.contains(s)) else {
+                let Some(&string) = slots.get(&place).filter(|s| !scene.shared.contains(s)) else {
                     report.skip("target_missing", 1);
                     continue;
                 };
@@ -797,7 +901,9 @@ mod tests {
     }
 
     fn psb(root: &Value) -> Vec<u8> {
-        let names = ["scenes", "texts", "label", "name", "data"];
+        let names = [
+            "scenes", "texts", "label", "name", "data", "selects", "text", "language", "target",
+        ];
         let mut strings = vec![String::new()];
         let mut tree = Vec::new();
         encode(root, &names, &mut strings, &mut tree);
@@ -950,6 +1056,132 @@ mod tests {
             [row(0, "Wake up.", Some("Runa")), row(1, "%150;Bang!", None),],
             "a repeated line is offered once; a text that is also an identifier is not offered"
         );
+    }
+
+    /// Choices, rows of older games and lines that repeat their text for searches.
+    fn scene_with_choices() -> Vec<u8> {
+        use Value::{Int, List, Null, Object, Str};
+        let language = |text| List(vec![Null, Object(vec![("text", Str(text))])]);
+        psb(&Object(vec![(
+            "scenes",
+            List(vec![Object(vec![
+                (
+                    "texts",
+                    List(vec![
+                        List(vec![Str("Runa"), Str("Girl"), Str("Good morning."), Int(3)]),
+                        List(vec![Null, Null, Str("The sun is up."), Null]),
+                        List(vec![
+                            Str("Runa"),
+                            Null,
+                            List(vec![List(vec![Str("Girl"), Str("Two languages.")])]),
+                        ]),
+                        List(vec![
+                            Null,
+                            List(vec![List(vec![
+                                Null,
+                                Str("Spoken."),
+                                Str("Spoken."),
+                                Str("spoken"),
+                            ])]),
+                            // What a voice is called is no text.
+                            Str("voice_01"),
+                        ]),
+                    ]),
+                ),
+                (
+                    "selects",
+                    List(vec![
+                        Object(vec![("text", Str("Go home")), ("target", Str("*home"))]),
+                        Object(vec![
+                            ("text", Str("Stay")),
+                            ("language", language("Bleiben")),
+                            ("target", Str("*stay")),
+                        ]),
+                        // The game compares this one.
+                        Object(vec![("text", Str("*home"))]),
+                    ]),
+                ),
+            ])]),
+        )]))
+    }
+
+    #[test]
+    fn choices_and_older_rows_are_translated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.scn");
+        std::fs::write(&path, scene_with_choices()).unwrap();
+        let plugin = KirikiriScnPlugin::new();
+        let mut rows = plugin.extract(dir.path()).unwrap();
+        let offered: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let speaker = row.metadata.get("speaker").and_then(|name| name.as_str());
+                (
+                    row.id.as_str(),
+                    row.source.as_str(),
+                    row.tags[0].as_str(),
+                    speaker,
+                )
+            })
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                ("a.scn#0:0:0", "Good morning.", "dialogue", Some("Runa")),
+                ("a.scn#0:1:0", "The sun is up.", "dialogue", None),
+                ("a.scn#0:2:0", "Two languages.", "dialogue", Some("Runa")),
+                ("a.scn#0:3:0", "Spoken.", "dialogue", None),
+                ("a.scn#0:choice:0:0", "Go home", "choice", None),
+                ("a.scn#0:choice:1:0", "Stay", "choice", None),
+                ("a.scn#0:choice:1:2", "Bleiben", "choice", None),
+            ]
+        );
+        for row in &mut rows {
+            row.translation = Some(format!("{} [es]", row.source));
+        }
+        let report = plugin.inject(dir.path(), &rows).unwrap();
+        assert_eq!(report.strings_written, 7, "{report:?}");
+        let scene = Scene::parse(std::fs::read(&path).unwrap(), "a.scn").unwrap();
+        for kept in ["Runa", "Girl", "spoken", "voice_01", "*home", "*stay"] {
+            assert!(scene.strings.iter().any(|text| text == kept), "{kept}");
+        }
+        let again: Vec<_> = plugin.extract(dir.path()).unwrap();
+        assert_eq!(again.len(), 7);
+        assert!(again.iter().all(|row| row.source.ends_with(" [es]")));
+        assert_eq!(again[4].id, "a.scn#0:choice:0:0");
+    }
+
+    #[test]
+    fn a_damaged_scene_is_named_and_the_others_are_read() {
+        let dir = game_dir();
+        let damaged = dir.path().join(OVERRIDE_DIR).join("a_bad.scn");
+        std::fs::write(&damaged, b"PSB\0 but no scene").unwrap();
+        let plugin = KirikiriScnPlugin::new();
+        let found = plugin.extract_with_diagnostics(dir.path()).unwrap();
+        assert_eq!(found.entries.len(), 2);
+        assert!(!found.complete, "saved rows of that file must stay");
+        assert_eq!(found.warnings.len(), 1);
+        assert!(
+            found.warnings[0].contains("a_bad.scn"),
+            "{:?}",
+            found.warnings
+        );
+        // Its saved rows do not stop the translation of the others either.
+        let mut rows = found.entries;
+        let mut saved = rows[0].clone();
+        saved.id = "unencrypted/a_bad.scn#0:0:0".into();
+        rows.push(saved);
+        rows[0].translation = Some("Arriba.".into());
+        let report = plugin.inject(dir.path(), &rows).unwrap();
+        assert_eq!((report.strings_written, report.files_modified), (1, 1));
+        assert_eq!(report.skip_reasons["decode_error"], 1);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|text| text.contains("a_bad.scn")));
+        assert_eq!(std::fs::read(&damaged).unwrap(), b"PSB\0 but no scene");
+        // With nothing readable there is no project to open.
+        assert!(plugin.extract_with_diagnostics(&damaged).is_err());
     }
 
     #[test]
