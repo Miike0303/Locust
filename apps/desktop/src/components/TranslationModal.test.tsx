@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { registerHooks } from "node:module";
 import { setLocale, t } from "../lib/i18n";
-import { buildTranslationStartParams } from "../lib/translationDefaults";
+import { buildTranslationStartParams, readProjectLanguages } from "../lib/translationDefaults";
 
 const project = { name: "Fixture", path: "game", database_path: "game/project.db", format_id: "rpgmaker_mv" };
 const h = {
@@ -104,6 +104,28 @@ for (const locale of ["en", "es"] as const) {
     assert.equal(start(tree).props.disabled, false);
   });
 }
+
+test("starting a translation keeps its languages for this project", async () => {
+  const stored = new Map<string, string>();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => { stored.set(key, value); },
+  } });
+  try {
+    await start(render()).props.onClick();
+    const { source_lang, target_lang } = h.calls[0].options;
+    assert.deepEqual(readProjectLanguages(JSON.stringify([project.database_path, project.path, project.format_id])),
+      { source: source_lang, target: target_lang });
+    // Another game does not change what this one proposes.
+    stored.set("locust.translation.langs", JSON.stringify({ source: "ko", target: "de" }));
+    h.states = []; h.calls = []; h.editor.isTranslating = false;
+    await start(render()).props.onClick();
+    assert.deepEqual([h.calls[0].options.source_lang, h.calls[0].options.target_lang], [source_lang, target_lang]);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+});
 
 for (const locale of ["en", "es"] as const) {
   test(`nearby-line context is on by default in ${locale}`, async () => {

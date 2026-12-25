@@ -5,6 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { setLocale, t } from "../lib/i18n/index.ts";
 import * as a11y from "../lib/modalA11y.ts";
 import { queryClient } from "../lib/queryClient.ts";
+import { draftProjectKey } from "../lib/projectScope.ts";
+import { saveProjectLanguages } from "../lib/translationDefaults.ts";
 import { useLogStore } from "../stores/logStore.ts";
 
 // Follow the existing modal tests: run real callbacks and SSR with a small
@@ -648,6 +650,14 @@ test("Inject defaults the target language from the last-used translation target"
   remount({ "locust.translation.langs": "not json" });
   assert.deepEqual(checkedLanguages(), ["Español"]);
   assert.equal(calls.length, 0, "choosing a default must not call the backend");
+});
+
+test("Inject proposes the target of the open project before that of the last game", () => {
+  reset("en", "add");
+  remount({ "locust.translation.langs": JSON.stringify({ target: "fr" }) });
+  saveProjectLanguages(draftProjectKey(h.project as never), { source: "ja", target: "de" });
+  saveProjectLanguages("another project", { source: "ja", target: "ko" });
+  assert.deepEqual(checkedLanguages(), ["Deutsch"]);
 });
 
 test("Reopening Inject picks up a translation target chosen while it was closed, but keeps a choice while open", () => {

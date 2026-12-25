@@ -507,6 +507,7 @@ const { fastWorkflowAdapter, useFastWorkflowStore } = await import("../stores/fa
 transport.workflowStore = useFastWorkflowStore;
 const { setLocale, t } = await import("./i18n");
 const { ApiError, localizeApiError } = await import("./apiError");
+const { readProjectLanguages } = await import("./translationDefaults");
 const { default: FastWorkflowModal, FastWorkflowView, initialOptions } = await import("../components/FastWorkflowModal");
 after(() => { setLocale("en"); hooks.deregister(); Reflect.deleteProperty(globalThis, "__fastWorkflowTransport"); });
 for (const locale of ["en", "es"] as const) {
@@ -1331,6 +1332,11 @@ for (const [limit, providerId, free, sent] of [
   });
 }
 
+const stored = new Map<string, string>();
+Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+  getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => { stored.set(key, value); },
+} });
+after(() => { Reflect.deleteProperty(globalThis, "localStorage"); });
 for (const [spent, complete, sent] of [[0.4, true, 1.1], [2, true, 0], [0.4, false, "fastWorkflow.spendUnknown"]]) {
   test(`the second step of an English pivot gets what is left of the limit after ${spent} (${complete})`, async () => {
     resetTransport();
@@ -1343,6 +1349,7 @@ for (const [spent, complete, sent] of [[0.4, true, 1.1], [2, true, 0], [0.4, fal
     stage(receipt, "pivot").result = { pivotDatabasePath: receipt.project.database_path!, project: receipt.project };
     transport.calls.length = 0;
     transport.subscriptions.length = 0;
+    assert.deepEqual(readProjectLanguages(receipt.projectKey), { source: receipt.options.sourceLang, target: "en" });
     const target = fastWorkflowAdapter.execute("translateTarget", receipt, contextFor(receipt, "translateTarget"));
     if (typeof sent === "string") {
       await assert.rejects(target, { message: sent });
@@ -1352,6 +1359,7 @@ for (const [spent, complete, sent] of [[0.4, true, 1.1], [2, true, 0], [0.4, fal
     await target;
     const started = transport.calls.find(([name]) => name === "startTranslation") as any;
     assert.equal(started[1].options.cost_limit_usd, sent);
+    assert.deepEqual(readProjectLanguages(receipt.projectKey), { source: "en", target: receipt.options.targetLang });
   });
 }
 

@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { getConfig, getMemorySuggestions, type StringEntry } from "../lib/api";
 import { useLocale, useT } from "../lib/i18n";
 import { memoryLanguagePair, memoryOriginLabel, memoryScorePercent } from "../lib/memorySuggestions";
-import { readLastUsedTranslationPrefs } from "../lib/translationDefaults";
+import { readLastUsedTranslationPrefs, readProjectLanguages } from "../lib/translationDefaults";
 import { draftProjectKey } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
 import DiffView from "./DiffView";
@@ -24,7 +24,7 @@ export default function MemorySuggestions({ projectKey, entry, sampleSources, bu
   // DetailPanel has no stored language pair. Reuse the translation form's
   // project sample, last-used languages and Settings defaults once loaded.
   const langPair = config.isFetched || config.isError
-    ? memoryLanguagePair(config.data, readLastUsedTranslationPrefs(), sampleSources ?? [entry.source], locale) : null;
+    ? memoryLanguagePair(config.data, readLastUsedTranslationPrefs(), sampleSources ?? [entry.source], locale, readProjectLanguages(projectKey)) : null;
   const suggestions = useQuery({
     queryKey: ["memory-suggestions", projectKey, entry.id, langPair, entry.source, entry.translation],
     queryFn: ({ signal }) => getMemorySuggestions(entry.id, langPair!, signal),

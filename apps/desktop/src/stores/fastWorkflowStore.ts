@@ -18,6 +18,7 @@ import { projectInfoAfterPivotOpen } from "../lib/pivot";
 import { qaIsAdvisoryKind } from "../lib/qaDashboard";
 import { draftProjectKey } from "../lib/projectScope";
 import { invalidateProjectData, queryClient } from "../lib/queryClient";
+import { saveProjectLanguages } from "../lib/translationDefaults";
 import { subscribeToJob } from "../lib/ws";
 import { useEditorStore } from "./editorStore";
 import { useProjectStore } from "./projectStore";
@@ -186,11 +187,14 @@ async function translateStage(
     const spent = limit === null ? 0 : (english?.spentUsd ?? 0) + await spentInProject(receipt);
     assertNotCancelled(context);
     assertScope(receipt);
+    const source = id === "translateTarget" ? "en" : receipt.options.sourceLang;
+    const target = id === "translate" && receipt.options.englishPivot ? "en" : receipt.options.targetLang;
+    saveProjectLanguages(draftProjectKey(assertScope(receipt)), { source, target });
     const job = await startTranslation({
       provider_id: receipt.options.providerId,
       options: {
-        source_lang: id === "translateTarget" ? "en" : receipt.options.sourceLang,
-        target_lang: id === "translate" && receipt.options.englishPivot ? "en" : receipt.options.targetLang,
+        source_lang: source,
+        target_lang: target,
         cost_limit_usd: limit === null ? null : Math.max(0, limit - spent), game_context: null, use_glossary: true,
         use_memory: true, skip_approved: true,
       },

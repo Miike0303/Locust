@@ -52,15 +52,15 @@ import {
 } from "../lib/modalA11y";
 import { localizeApiError } from "../lib/apiError";
 import { operationalShortcutTarget } from "../lib/settingsNav";
-import { readLastUsedTranslationPrefs } from "../lib/translationDefaults";
+import { readTranslationTarget } from "../lib/translationDefaults";
 import { useT, type TranslateFn, type TranslateKey } from "../lib/i18n";
 
 const INJECT_LANG_KEY = "locust.inject.langs";
 const FOCUS_RING = "focus:outline-none focus:ring-2 focus:ring-accent-fg";
 
-/** Last translation target first (as the font patch dialog does), then the last injected language, then Spanish. */
-function defaultInjectLanguages(): string[] {
-	const target = readLastUsedTranslationPrefs().target;
+/** The project's translation target, then that of the last game, the last injected language and Spanish. */
+function defaultInjectLanguages(projectKey: string): string[] {
+	const target = readTranslationTarget(projectKey);
 	if (typeof target === "string" && LANGUAGES.some((l) => l.code === target)) return [target];
 	try {
 		const saved = JSON.parse(localStorage.getItem(INJECT_LANG_KEY) || "null") as unknown;
@@ -126,7 +126,7 @@ export default function InjectModal({
 	useEffect(() => {
 		setMode((m) => coerceInjectMode(m, project?.supported_modes, project?.format_id));
 	}, [project?.supported_modes, project?.format_id]);
-	const [selectedLangs, setSelectedLangs] = useState<string[]>(defaultInjectLanguages);
+	const [selectedLangs, setSelectedLangs] = useState<string[]>(() => defaultInjectLanguages(project ? draftProjectKey(project) : ""));
 	const [outputDir, setOutputDir] = useState("");
 	const [loading, setLoading] = useState(false);
 	const [result, setResult] = useState<NativeInjectReport | null>(null);
@@ -149,7 +149,7 @@ export default function InjectModal({
 	useEffect(() => {
 		if (!open || loading || regLoading) return;
 		setSelectedLangs((current) => {
-			const next = defaultInjectLanguages();
+			const next = defaultInjectLanguages(project ? draftProjectKey(project) : "");
 			return current.join(",") === next.join(",") ? current : next;
 		});
 		// Only the open transition re-derives the default; later renders keep the user's choice.
