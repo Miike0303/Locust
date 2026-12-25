@@ -244,7 +244,7 @@ fn cmd_extract_with_registry(
     println!("Format: {} ({})", plugin.name(), plugin.id());
 
     let extraction = plugin.extract_with_diagnostics(&path)?;
-    let extraction_warnings = extraction.bounded_warnings();
+    let mut extraction_warnings = extraction.bounded_warnings();
     let entries = extraction.entries;
     let total = entries.len();
     let kind = if extraction.complete {
@@ -291,6 +291,7 @@ fn cmd_extract_with_registry(
             preserve_missing,
             force,
         )?;
+        extraction_warnings.extend(merge.pivot_warning());
         db.set_project_metadata(
             "extraction_warnings",
             &serde_json::json!(extraction_warnings),
@@ -305,6 +306,9 @@ fn cmd_extract_with_registry(
         }
         merge
     };
+    if let Some(warning) = merge.pivot_warning() {
+        eprintln!("warning: {warning}");
+    }
 
     let mut table = Table::new();
     table.set_header(vec!["Property", "Value"]);

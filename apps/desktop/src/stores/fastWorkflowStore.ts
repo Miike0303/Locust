@@ -14,7 +14,7 @@ import {
 import { availableInjectModes } from "../lib/injectModes";
 import { classifyInjectReport } from "../lib/injectOutcome";
 import { openProjectTransition } from "../lib/openProjectFlow";
-import { projectInfoAfterPivotOpen } from "../lib/pivot";
+import { pivotDatabasePath, projectInfoAfterPivotOpen } from "../lib/pivot";
 import { otherTranslationTarget } from "../lib/projectTarget";
 import { qaIsAdvisoryKind } from "../lib/qaDashboard";
 import { draftProjectKey } from "../lib/projectScope";
@@ -312,7 +312,7 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
     if (stage === "pivot") {
       let databasePath = stageResult(receipt, "pivot")?.pivotDatabasePath;
       if (!databasePath) {
-        const pivot = await runPivot(options.pivotOutputPath, true);
+        const pivot = await runPivot(pivotDatabasePath(options.pivotOutputPath), true);
         databasePath = pivot.database_path;
         context.checkpoint({
           pivotDatabasePath: databasePath,

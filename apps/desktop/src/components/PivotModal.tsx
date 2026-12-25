@@ -8,6 +8,7 @@ import {
 	defaultPivotFileName,
 	errorMessage,
 	isExistingOutputError,
+	pivotDatabasePath,
 	pivotOpenDbArgs,
 	projectInfoAfterPivotOpen,
 } from "../lib/pivot";
@@ -91,7 +92,7 @@ export default function PivotModal({
 				path = typed;
 			}
 
-			const created = await runPivot(path, true);
+			const created = await runPivot(pivotDatabasePath(path), true);
 			setResult(created);
 			addLog(
 				"info",

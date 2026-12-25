@@ -1385,6 +1385,7 @@ impl Database {
         }
         incoming.retain(|id, _| !skipped_saved_ids.contains(id));
         replaced_ids.retain(|id| !skipped_saved_ids.contains(id));
+        let mut not_in_pivot = 0;
         if database_is_pivoted {
             let mut validation_originals = OriginalCache::new();
             let mut matched = 0usize;
@@ -1440,7 +1441,9 @@ impl Database {
             }
             // Do not mix newly extracted physical-language rows into a DB whose
             // source language is the prior pivot translation.
+            let extracted = incoming.len();
             incoming.retain(|id, _| existing.contains_key(id));
+            not_in_pivot = extracted - incoming.len();
         }
         let mut format_to_record = None;
         let mut other_format_left_rows = false;
@@ -1491,6 +1494,7 @@ impl Database {
                 .iter()
                 .filter(|id| has_saved_translation(&existing[*id].translation))
                 .count(),
+            not_in_pivot,
             ..MergeStats::default()
         };
 

@@ -864,6 +864,7 @@ fn merge_game(
         }
     };
     let project_copy = copy.finish(merge.removed_translations);
+    extraction_warnings.extend(merge.pivot_warning());
     candidate.set_project_metadata(
         "extraction_warnings",
         &serde_json::json!(extraction_warnings),
@@ -2190,6 +2191,41 @@ mod tests {
         assert_eq!(outcome.database_path, project);
         assert_eq!((outcome.added, outcome.total_strings), (1, 2));
         assert!(!fixture.path().join("Game.locust.db").exists());
+    }
+
+    #[test]
+    fn a_pivot_project_says_which_new_lines_it_lacks() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config = fixture.path().join("config");
+        let game = w10_game(fixture.path(), "Game", "hero\tHello");
+        let first = fixture.path().join("first.locust.db");
+        save_folder_translation(&first, &game);
+        let pivot = fixture.path().join("pivot.locust.db");
+        Database::open(&first).unwrap().pivot_to(&pivot).unwrap();
+
+        let live = Database::open_in_memory().unwrap();
+        let same = update(&live, &config, &pivot, &game, &game).unwrap();
+        assert!(same.extraction_warnings.is_empty());
+
+        std::fs::write(
+            game.join("extract.tsv"),
+            "hero\tHello\nvillain\tEvil\nend\tBye",
+        )
+        .unwrap();
+        let outcome = update(&live, &config, &pivot, &game, &game).unwrap();
+        assert_eq!((outcome.added, outcome.total_strings), (0, 1));
+        let [warning] = &outcome.extraction_warnings[..] else {
+            panic!("{:?}", outcome.extraction_warnings);
+        };
+        assert!(
+            warning.starts_with("2 text(s) of the game are not in this pivot project"),
+            "{warning}"
+        );
+        assert!(saved_extraction_warnings(&live).unwrap() == [warning.as_str()]);
+        // A project of the game itself takes them.
+        let own = update(&live, &config, &first, &game, &game).unwrap();
+        assert_eq!(own.added, 2);
+        assert!(own.extraction_warnings.is_empty());
     }
 
     #[test]

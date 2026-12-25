@@ -394,6 +394,30 @@ async fn cli_partial_reextract_preserves_missing_rows_until_complete() {
 }
 
 #[tokio::test]
+async fn cli_extract_names_the_lines_that_a_pivot_lacks() {
+    let dir = renpy_fixture();
+    let project = dir.path().join("project.db");
+    let pivot = dir.path().join("pivot.db");
+    extract(dir.path(), &project);
+    let db = Database::open(&project).unwrap();
+    approve(&db, "script.rpy#2", "¡Hola, mundo!").await;
+    db.pivot_to(&pivot).unwrap();
+    drop(db);
+    for dry_run in [true, false] {
+        let (_, warning) = extract_output(dir.path(), &pivot, dry_run);
+        assert!(
+            warning.contains("warning: 1 text(s) of the game are not in this pivot project"),
+            "{warning}"
+        );
+        let db = Database::open(&pivot).unwrap();
+        let saved = locust_core::project::saved_extraction_warnings(&db).unwrap();
+        assert_eq!(saved.len(), usize::from(!dry_run));
+    }
+    let (_, quiet) = extract_output(dir.path(), &project, false);
+    assert!(!quiet.contains("pivot"), "{quiet}");
+}
+
+#[tokio::test]
 async fn cli_extract_dry_run_previews_lost_translations_without_writing() {
     let dir = renpy_fixture();
     let project = dir.path().join("project.db");

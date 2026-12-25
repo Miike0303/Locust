@@ -58,6 +58,12 @@ export function defaultPivotFileName(projectName: string): string {
   return `${stem}-pivot.locust.db`;
 }
 
+/** The file to write: Locust offers only `.locust.db` files when a project is opened. */
+export function pivotDatabasePath(chosen: string): string {
+  const path = chosen.trim();
+  return /\.locust\.db$/i.test(path) ? path : `${path.replace(/\.db$/i, "")}.locust.db`;
+}
+
 export function isExistingOutputError(message: string): boolean {
   const m = message.toLowerCase();
   return /already exists|file exists|output (file )?exists|eexist|ya existe/.test(m);
@@ -81,5 +87,7 @@ export function projectInfoAfterPivotOpen(
       ? opened.supported_modes
       : previous.supported_modes,
     database_path: opened.database_path || previous.database_path,
+    extraction_warnings: opened.extraction_warnings,
+    persistence_warning: opened.persistence_warning,
   };
 }
