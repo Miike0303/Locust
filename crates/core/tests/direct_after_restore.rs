@@ -78,13 +78,17 @@ impl Fixture {
     }
 
     fn inject(&self) -> Result<DirectInjectReport> {
+        self.inject_into("game")
+    }
+
+    fn inject_into(&self, folder: &str) -> Result<DirectInjectReport> {
         let mut registry = FormatRegistry::new();
         registry.register(Box::new(SourceMatchWriter));
         inject_direct(
             &registry,
             &self.db,
             &self.manager,
-            &self.root.path().join("game"),
+            &self.root.path().join(folder),
             "source-match",
             &["es".into()],
         )
@@ -136,6 +140,108 @@ fn direct_after_verified_restore_records_new_output_and_pristine_baseline() {
             (file.hash.clone(), file.size)
         );
     }
+}
+
+/// The player moved the old folder away and put the new version in its place.
+fn install_new_version(fixture: &Fixture, one: &[u8], two: Option<&[u8]>) {
+    let game = fixture.root.path().join("game");
+    fs::rename(&game, fixture.root.path().join("old version")).unwrap();
+    fs::create_dir(&game).unwrap();
+    fs::write(game.join("one.html"), one).unwrap();
+    if let Some(two) = two {
+        fs::write(game.join("two.html"), two).unwrap();
+    }
+}
+
+#[test]
+fn direct_accepts_a_new_version_in_a_new_folder_as_the_original() {
+    let fixture = Fixture::new();
+    let first = fixture.inject().unwrap();
+    install_new_version(&fixture, b"ONE", Some(b"NEW TWO"));
+    fixture.translate("two", "NEW TWO", "Dos nuevo");
+
+    let second = fixture
+        .inject()
+        .expect("the folder holds nothing of the earlier injection");
+    let game = fixture.root.path().join("game");
+    assert_eq!(fs::read(game.join("one.html")).unwrap(), b"Uno");
+    assert_eq!(fs::read(game.join("two.html")).unwrap(), b"Dos nuevo");
+    assert_ne!(first.backup_id, second.backup_id);
+    assert_eq!(second.pristine_backup_id.as_ref(), Some(&second.backup_id));
+    // The project now knows the new files, and the undo gives the new version back.
+    let recording = fixture.db.get_injection(Some("es")).unwrap().unwrap();
+    assert_eq!(recording.files.len(), 2);
+    assert_eq!(
+        recording.pristine_backup.map(|backup| backup.id),
+        Some(second.backup_id.clone())
+    );
+    fixture.manager.restore(&second.backup_id).unwrap();
+    assert_eq!(fs::read(game.join("one.html")).unwrap(), b"ONE");
+    assert_eq!(fs::read(game.join("two.html")).unwrap(), b"NEW TWO");
+}
+
+#[test]
+fn direct_accepts_a_new_version_without_one_of_the_files() {
+    let fixture = Fixture::new();
+    fixture.inject().unwrap();
+    install_new_version(&fixture, b"ONE", None);
+    let row = StringEntry::new("one", "ONE", "one.html".into());
+    fixture
+        .db
+        .merge_extraction("source-match", &[row], true, true)
+        .unwrap();
+    fixture
+        .inject()
+        .expect("a removed file is not a changed one");
+    let recording = fixture.db.get_injection(Some("es")).unwrap().unwrap();
+    assert_eq!(recording.files.len(), 1);
+}
+
+#[test]
+fn direct_never_takes_an_edited_translated_copy_as_the_original() {
+    let fixture = Fixture::new();
+    fixture.inject().unwrap();
+    let first = fixture.db.get_injection(Some("es")).unwrap().unwrap();
+    // A translated copy has no history, and its backup is of the game.
+    let copy = fixture.root.path().join("copy");
+    fs::create_dir(&copy).unwrap();
+    let files = [copy.join("one.html"), copy.join("two.html")];
+    for file in &files {
+        fs::write(file, "translated").unwrap();
+    }
+    let backup = first.pristine_backup.as_ref();
+    fixture
+        .db
+        .record_injection_with_backup(Some("es"), &copy, &files, backup)
+        .unwrap();
+    for file in &files {
+        fs::write(file, "translated and corrected").unwrap();
+    }
+    let before = fixture.db.get_injection(Some("es")).unwrap();
+    let error = fixture.inject_into("copy").unwrap_err().to_string();
+    assert!(error.contains("no longer matches its recorded"), "{error}");
+    assert_eq!(fixture.db.get_injection(Some("es")).unwrap(), before);
+}
+
+#[test]
+fn direct_refuses_a_new_folder_with_an_installed_patch() {
+    let fixture = Fixture::new();
+    fixture.inject().unwrap();
+    install_new_version(&fixture, b"ONE", Some(b"NEW TWO"));
+    fs::create_dir(fixture.root.path().join("game/.locust")).unwrap();
+    fixture.assert_refused_at("one.html");
+}
+
+#[test]
+fn direct_refuses_a_new_folder_that_still_holds_injected_text() {
+    let fixture = Fixture::new();
+    fixture.inject().unwrap();
+    install_new_version(&fixture, b"ONE", Some(b"Dos"));
+    fixture.assert_refused_at("one.html");
+    assert_eq!(
+        fs::read(fixture.root.path().join("game/one.html")).unwrap(),
+        b"ONE"
+    );
 }
 
 #[test]

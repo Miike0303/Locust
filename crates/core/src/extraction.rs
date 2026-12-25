@@ -575,9 +575,19 @@ fn prepare_direct_backup(
     let prior = db
         .get_injection(languages.first().map(String::as_str))?
         .filter(|record| crate::database::paths_identical(&record.root, recording_root));
-    let (prior, outdated) = match prior {
+    let prior = match prior {
         Some(record) => {
             refuse_incompatible_direct_scope(selection, &record)?;
+            if folder_was_replaced(selection, recording_root, &record)? {
+                None
+            } else {
+                Some(record)
+            }
+        }
+        None => None,
+    };
+    let (prior, outdated) = match prior {
+        Some(record) => {
             let (record, outdated) =
                 crate::injection_transaction::with_reinstated_direct_files(recording_root, record)?;
             (Some(record), outdated)
@@ -606,6 +616,41 @@ fn prepare_direct_backup(
         entry,
         prior: merge,
     })
+}
+
+/// Whether the folder is another one than the folder that `recording` describes:
+/// the history that the injection left there is gone, and none of the recorded
+/// files has the recorded content. This is what a new version of the game looks
+/// like after it took the place of the old folder. Its files are the original of
+/// this injection. A translated copy never had a history, and its backup is of the
+/// game that it was made from.
+fn folder_was_replaced(
+    selection: &Path,
+    root: &Path,
+    recording: &crate::database::InjectionRecording,
+) -> Result<bool> {
+    let injected_here = recording.pristine_backup.as_ref().is_some_and(|backup| {
+        [selection, root]
+            .iter()
+            .any(|path| crate::database::paths_identical(&backup.source_path, path))
+    });
+    if !injected_here
+        || crate::injection_transaction::store_root(root)?.is_some()
+        || root.join(".locust").try_exists()?
+    {
+        return Ok(false);
+    }
+    for file in &recording.files {
+        let relative = Path::new(&file.rel);
+        ensure_injection_path(root, relative)?;
+        match crate::database::sha256_file(&root.join(relative)) {
+            Ok((hash, size)) if hash == file.hash && size == file.size => return Ok(false),
+            Ok(_) => {}
+            Err(_) if !root.join(relative).try_exists()? => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 fn prepare_same_root_direct_merge(
@@ -699,7 +744,7 @@ pub(crate) fn verify_recorded_injection_member(
     match crate::database::sha256_file(&absolute) {
         Ok((hash, size)) if hash == file.hash && size == file.size => Ok(absolute),
         Ok(_) => Err(LocustError::InjectionError(format!(
-            "source_changed: previously injected file \"{}\" no longer matches its recorded hash/size; refusing to install new output until that file is restored",
+            "source_changed: previously injected file \"{}\" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again",
             file.rel
         ))),
         Err(error) => Err(LocustError::InjectionError(format!(
