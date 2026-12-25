@@ -1359,6 +1359,7 @@ export const en = {
   "patch.cancelling": "Cancelling…",
   "patch.toast.rollbackForce": "Rollback aborted: {count} edited file(s) need Force",
   "patch.toast.rollback": "Rollback: restored {restored}, deleted {deleted}",
+  "patch.toast.rollbackLeft": "These compiled scripts are still in the game: {files}. If the translation still shows, delete them, unless your copy of the game came with them.",
   "patch.toast.rollbackFailed": "Rollback failed: {error}",
   "patch.toast.selectRecorded": "Select the recorded game folder to pack",
   "patch.toast.chooseOutput": "Choose an output zip path",

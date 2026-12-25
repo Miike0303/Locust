@@ -103,7 +103,10 @@ fn undoing_a_patch_removes_the_compiled_picker_and_names_the_rest() {
         assert!(game.join("game/tl/es/script.rpyc").exists());
         let named = |file: &str| report.messages.iter().any(|text| text.contains(file));
         assert!(named("game/locust_languages.rpyc"), "{:?}", report.messages);
-        assert!(named("game/tl/es/script.rpyc is still there"));
+        // The desktop looks for these words (`SCRIPT_LEFT` in PatchModal.tsx).
+        assert!(named(
+            "game/tl/es/script.rpyc is still there without its script."
+        ));
         // The game compiles this one again: its script is the original now.
         assert!(!named("game/script.rpyc"), "{:?}", report.messages);
         let script = std::fs::read_to_string(game.join("game/script.rpy")).unwrap();

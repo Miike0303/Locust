@@ -2,8 +2,8 @@
 
 use locust_core::database::sha256_hex;
 use locust_core::patch::{
-    apply, rollback, ApplyOptions, PatchFileEntry, PatchManifest, PatchStatus, PatchStore,
-    RollbackOptions,
+    apply, preview_rollback, rollback, ApplyOptions, PatchFileEntry, PatchManifest, PatchStatus,
+    PatchStore, RollbackOptions,
 };
 use std::{
     fs,
@@ -129,13 +129,57 @@ fn a_backup_without_records_is_still_unknown_and_kept() {
     let root = dir.path();
     let saved = root.join(".locust/backup/files/story.txt");
     fs::create_dir_all(saved.parent().unwrap()).unwrap();
-    fs::write(&saved, b"orig").unwrap();
-    assert_eq!(
-        PatchStore::new(root).status().unwrap(),
-        PatchStatus::Unknown
-    );
+    for kept in [
+        &b"older"[..],
+        b"orig and more",
+        b"or\0x",
+        b"\0\0\0\0\0",
+        b"xx",
+    ] {
+        fs::write(&saved, kept).unwrap();
+        assert_eq!(
+            PatchStore::new(root).status().unwrap(),
+            PatchStatus::Unknown
+        );
+        assert!(rollback(root, RollbackOptions::default()).is_err());
+        assert_eq!(fs::read(&saved).unwrap(), kept);
+    }
+    // Only the last copy can be unfinished: with two, the game has other files.
+    let second = saved.with_file_name("second.txt");
+    fs::write(root.join("second.txt"), b"whole and a patch").unwrap();
+    fs::write(&second, b"whole").unwrap();
+    fs::write(&saved, b"or").unwrap();
     assert!(rollback(root, RollbackOptions::default()).is_err());
-    assert_eq!(fs::read(&saved).unwrap(), b"orig");
+    assert_eq!(fs::read(&second).unwrap(), b"whole");
+    fs::remove_file(&second).unwrap();
+    // Nor is a store without any saved file a proof of anything.
+    fs::remove_file(&saved).unwrap();
+    assert!(rollback(root, RollbackOptions::default()).is_err());
+}
+
+/// The originals are saved before the first file of the game changes.
+#[test]
+fn an_install_killed_while_it_saved_the_originals_can_be_undone() {
+    // The copy that was being written may be short, or have its full size
+    // with zeros where nothing was written yet.
+    for last in [&b"orig"[..], b"or", b"", b"or\0\0"] {
+        let dir = game();
+        let root = dir.path();
+        fs::write(root.join("first.txt"), b"whole").unwrap();
+        let files = root.join(".locust/backup/files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("first.txt"), b"whole").unwrap();
+        fs::write(files.join("story.txt"), last).unwrap();
+
+        let preview = preview_rollback(root, RollbackOptions::default()).unwrap();
+        assert!(preview.messages[0].contains("before it changed the game"));
+        assert!(files.exists(), "a preview changes nothing");
+        let report = rollback(root, RollbackOptions::default()).unwrap();
+        assert_eq!((report.restored, report.deleted), (0, 0));
+        assert_eq!(fs::read(root.join("first.txt")).unwrap(), b"whole");
+        assert_undone(root);
+        install(root);
+    }
 }
 
 #[test]
