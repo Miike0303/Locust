@@ -107,7 +107,7 @@ for (const section of ["appearance", "defaults", "providers"]) {
   test(`${section}: loaded content retains saved values and controls`, () => {
     seed();
     const { html } = render(section);
-    assert.doesNotMatch(html, /role="(status|alert)"/);
+    assert.doesNotMatch(html, /role="alert"|role="status"[^>]*>(?!<\/)/);
     for (const value of section === "appearance" ? ['name="theme"', 'value="16"', 'value="40"']
       : section === "defaults" ? ['value="ja"', 'value="es"', 'value="23"', 'value="4"', '>Ollama</option>']
         : ['value="saved-model"', 'value="http://saved-host:11434"', t("settings.providers.testConnection")]) {

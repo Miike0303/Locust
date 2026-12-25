@@ -413,7 +413,7 @@ export default function GlossarySection() {
                           <button
                             onClick={() => setEntryToEdit({ entry: { ...e }, expectedEntry: { ...e }, projectScope, expectedDatabase })}
                             disabled={entryToEdit !== null || saving || editSaving}
-                            aria-label={t("settings.glossary.editTitle")}
+                            aria-label={`${t("settings.glossary.editTitle")}: ${e.term}`}
                             title={t("settings.glossary.editTitle")}
                             className="inline-flex items-center justify-center rounded-md p-2 text-accent-fg hover:bg-accent-muted disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg"
                           >
@@ -423,7 +423,7 @@ export default function GlossarySection() {
                             onClick={() => setEntryToDelete({ entry: e, projectScope, expectedDatabase })}
                             disabled={editSaving}
                             className="inline-flex items-center justify-center rounded-md p-2 text-danger hover:bg-danger-muted disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger"
-                            aria-label={t("settings.glossary.deleteTitle")}
+                            aria-label={`${t("settings.glossary.deleteTitle")}: ${e.term}`}
                             title={t("settings.glossary.deleteTitle")}
                           >
                             <Trash2 size={14} />

@@ -140,11 +140,11 @@ function RecentProjectRow({ project, opening, onOpen, onUpdate, onQueue }: {
 				</span>
 			</button>
 			{shouldOpenProjectDb(project.database_path) && (
-				<button type="button" onClick={onUpdate} disabled={opening} title={t("welcome.updateGameHint")} aria-label={t("welcome.updateGame")} className="rounded p-1 text-text-muted hover:bg-accent-muted hover:text-accent-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg disabled:opacity-50 disabled:cursor-not-allowed">
+				<button type="button" onClick={onUpdate} disabled={opening} title={t("welcome.updateGameHint")} aria-label={`${t("welcome.updateGame")}: ${project.name}`} className="rounded p-1 text-text-muted hover:bg-accent-muted hover:text-accent-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg disabled:opacity-50 disabled:cursor-not-allowed">
 					<RefreshCw size={14} />
 				</button>
 			)}
-			<button type="button" onClick={onQueue} title={t("welcome.addToQueue")} aria-label={t("welcome.addToQueue")} className="mr-3 rounded p-1 text-text-muted hover:bg-accent-muted hover:text-accent-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg">
+			<button type="button" onClick={onQueue} title={t("welcome.addToQueue")} aria-label={`${t("welcome.addToQueue")}: ${project.name}`} className="mr-3 rounded p-1 text-text-muted hover:bg-accent-muted hover:text-accent-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg">
 				<Plus size={14} />
 			</button>
 		</div>
@@ -637,6 +637,7 @@ export default function Welcome() {
 						<div className="space-y-1.5 max-h-64 overflow-y-auto mb-4">
 							{!openDbDraft && picker?.reason !== "detect-failed" && (
 								<button
+									aria-pressed={selectedFormat === "auto"}
 									onClick={() => setSelectedFormat("auto")}
 									className={`w-full text-left p-3 rounded-lg border transition-colors flex items-center gap-3 ${
 										selectedFormat === "auto"
@@ -665,6 +666,7 @@ export default function Welcome() {
 									return (
 										<button
 											key={f.id}
+											aria-pressed={selectedFormat === f.id}
 											onClick={() => setSelectedFormat(f.id)}
 											className={`w-full text-left p-3 rounded-lg border transition-colors flex items-center gap-3 ${
 												selectedFormat === f.id

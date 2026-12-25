@@ -10,7 +10,8 @@ import { placeholderParts, placeholderCheck } from "../lib/placeholders";
 import { buildReviewContextIndex, type ReviewContextIndex } from "../lib/reviewContext";
 import DiffView from "../components/DiffView";
 import EmptyState from "../components/EmptyState";
-import { REVIEW_KEYS, reviewKeyAction, shouldHandleEscape, shouldRunActionHotkey } from "../lib/hotkeyPolicy";
+import ProgressBar from "../components/ProgressBar";
+import { REVIEW_KEYS, refuseHeldEnter, reviewKeyAction, shouldHandleEscape, shouldRunActionHotkey } from "../lib/hotkeyPolicy";
 import { useProjectStore } from "../stores/projectStore";
 import { acknowledgeDraft, draftEntryKey, editDraft, loadLatestDraft, saveDraft, useDraftStore } from "../stores/draftStore";
 import { draftProjectKey, isProjectScopedQueryEnabled } from "../lib/projectScope";
@@ -564,7 +565,7 @@ export default function Review() {
       {/* Header */}
       <div className="p-4 border-b border-border space-y-2">
         <div className="flex justify-between items-center">
-          <span className="text-body font-medium inline-flex items-center gap-3">
+          <span aria-live="polite" className="text-body font-medium inline-flex items-center gap-3">
             {t("review.progress", {
               current: progress.current,
               total: progress.total,
@@ -577,9 +578,7 @@ export default function Review() {
           </button>
         </div>
         {scopePicker}
-        <div className="w-full bg-border rounded-full h-2">
-          <div className={`${statusStyles.approved.bar} h-2 rounded-full transition-all`} style={{ width: `${bar}%` }} />
-        </div>
+        <ProgressBar label={t("common.progress")} percent={bar} className="w-full h-2" barClassName={statusStyles.approved.bar} />
       </div>
 
       {loadError && (
@@ -695,19 +694,19 @@ export default function Review() {
         </div>
       )}
 
-      {/* Bottom bar */}
-      <div className="p-4 border-t border-border flex justify-center gap-3">
-        <button onClick={handlePrev} disabled={approving || queue.index === 0}
-          className="flex items-center gap-1.5 px-4 py-2 bg-surface-muted hover:bg-surface rounded text-body font-medium disabled:opacity-50">
+      {/* Bottom bar. While a row is saved the buttons keep the focus, and a held Enter must not press them again. */}
+      <div className="p-4 border-t border-border flex justify-center gap-3" onKeyDown={refuseHeldEnter}>
+        <button onClick={handlePrev} disabled={queue.index === 0} aria-disabled={approving}
+          className="flex items-center gap-1.5 px-4 py-2 bg-surface-muted hover:bg-surface rounded text-body font-medium disabled:opacity-50 aria-disabled:opacity-50">
           <ArrowLeft size={16} /> {t("review.previous")} <kbd className="text-caption text-text-muted ml-1">{REVIEW_KEYS.previous.toUpperCase()}</kbd>
         </button>
-        <button onClick={handleSkip} disabled={approving || atEnd}
-          className="flex items-center gap-1.5 px-4 py-2 bg-surface-muted hover:bg-surface rounded text-body font-medium disabled:opacity-50">
+        <button onClick={handleSkip} disabled={atEnd} aria-disabled={approving}
+          className="flex items-center gap-1.5 px-4 py-2 bg-surface-muted hover:bg-surface rounded text-body font-medium disabled:opacity-50 aria-disabled:opacity-50">
           <SkipForward size={16} /> {t("review.skip")} <kbd className="text-caption text-text-muted ml-1">{REVIEW_KEYS.skip.toUpperCase()}</kbd>
         </button>
-        <button onClick={() => { void handleApprove(); }} disabled={approving || !!draft?.saving || !!draft?.conflict}
-          className="flex items-center gap-1.5 px-6 py-2 bg-accent hover:bg-accent-hover text-white rounded text-body font-medium disabled:opacity-50">
-          <Check size={16} /> {t("review.approve")} <kbd className="text-caption text-white/70 ml-1">{REVIEW_KEYS.approve.toUpperCase()}</kbd>
+        <button onClick={() => { void handleApprove(); }} disabled={!!draft?.conflict} aria-disabled={approving || !!draft?.saving}
+          className="flex items-center gap-1.5 px-6 py-2 bg-accent hover:bg-accent-hover text-white rounded text-body font-medium disabled:opacity-50 aria-disabled:opacity-50">
+          <Check size={16} /> {t("review.approve")} <kbd className="text-caption text-white ml-1">{REVIEW_KEYS.approve.toUpperCase()}</kbd>
         </button>
       </div>
     </div>

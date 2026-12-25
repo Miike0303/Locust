@@ -1,6 +1,7 @@
 import { useTranslationSettings } from "../lib/useTranslationSettings";
 import { useTranslationEstimate } from "../lib/useTranslationEstimate";
 import TranslationEstimate from "./TranslationEstimate";
+import ProgressBar from "./ProgressBar";
 import { localizeApiError, normalizeProviderHealth } from "../lib/apiError";
 import { formatObservedCost } from "../lib/translationCost";
 import { useState, useEffect, useRef } from "react";
@@ -442,7 +443,7 @@ export default function TranslationModal({
 											</button>
 										</div>
 									)}
-								{healthResult && (
+								<div role="status">{healthResult && (
 									<div
 										className={`mt-2 p-2 rounded border text-body ${
 											healthResult.ok
@@ -452,7 +453,7 @@ export default function TranslationModal({
 									>
 										{healthResult.message}
 									</div>
-								)}
+								)}</div>
 								<button
 									type="button"
 									onClick={() => openSettings("provider-settings")}
@@ -655,12 +656,8 @@ export default function TranslationModal({
 
 					{step === "progress" && (
 						<div className="space-y-4">
-							<div className="w-full bg-border rounded-full h-3">
-								<div
-									className={`h-3 rounded-full transition-all ${outcomeUnknown || completedWithErrors ? "bg-warning" : error ? "bg-danger" : "bg-accent"}`}
-									style={{ width: `${progressPercent}%` }}
-								/>
-							</div>
+							<ProgressBar label={t("common.progress")} percent={progressPercent} className="w-full h-3"
+								barClassName={outcomeUnknown || completedWithErrors ? "bg-warning" : error ? "bg-danger" : "bg-accent"} />
 							<div className={`text-center text-body ${outcomeUnknown || completedWithErrors ? "text-warning" : error ? "text-danger" : ""}`}>
 								{error
 									? t(outcomeUnknown ? "translate.outcomeUnknown" : "translate.failed")

@@ -568,7 +568,16 @@ test("pending approval disables actions and synchronously blocks stale clicks an
     for (const key of ["a", "s", "p", "e", "Escape", "Enter"]) {
       h.keydown?.({ key, ctrlKey: key === "Enter", target: null, preventDefault() {} });
     }
-    for (const key of actions) assert.equal(button(t(key)).props.disabled, true, key);
+    // The row buttons keep the focus while the row is saved.
+    for (const key of actions) assert.equal(button(t(key)).props[key === "common.exit" ? "disabled" : "aria-disabled"], true, key);
+    // So a held Enter would press one again on a row that nobody has read.
+    const bar = nodes(render()).find(node => node.type === "div" && node.props?.onKeyDown);
+    const held = [["Enter", true], ["Enter", false], ["Tab", true]].map(([key, repeat]) => {
+      let refused = false;
+      bar!.props.onKeyDown({ key, repeat, preventDefault() { refused = true; } });
+      return refused;
+    });
+    assert.deepEqual(held, [true, false, false]);
     assert.equal(textarea().props.disabled, true, "pending edits must not be lost on advance");
     assert.equal(textarea().props.value, "Translation B");
     assert.deepEqual(h.navigations, []);
@@ -603,7 +612,7 @@ test("Review header uses the shared status badge and success progress color", as
   const header = () => render().props.children[0];
   const badge = () => nodes(header()).find(node => node.type === StatusBadge);
   assert.equal(badge()?.props.status, "translated");
-  assert.ok(nodes(header()).some(node => node.props?.className?.includes("bg-success")));
+  assert.ok(nodes(header()).some(node => node.props?.barClassName?.includes("bg-success")));
   await approve();
   button(t("review.previous")).props.onClick();
   assert.equal(badge()?.props.status, "approved");

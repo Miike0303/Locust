@@ -421,6 +421,7 @@ export const en = {
   "common.copy": "Copy",
   "common.copied": "Copied",
   "common.later": "Later",
+  "common.progress": "Progress",
 
   // ── nav ─────────────────────────────────────────────────────────────────
   "nav.home": "Home",
@@ -461,6 +462,8 @@ export const en = {
   "nav.settings": "Settings",
   "nav.queue": "Queue",
   "nav.activityLog": "Activity Log",
+  "nav.activityLogErrors.one": "Activity Log, {count} new error",
+  "nav.activityLogErrors.other": "Activity Log, {count} new errors",
   "nav.shortcuts": "Shortcuts",
   "nav.github": "GitHub",
   "nav.appName": "Project Locust",
@@ -733,6 +736,7 @@ export const en = {
   "settings.providers.removeKey": "Remove key",
   "settings.providers.baseUrl": "Base URL",
   "settings.providers.model": "Model",
+  "settings.providers.testing": "Testing…",
   "settings.providers.testConnection": "Test Connection",
   "settings.providers.connected": "Connected",
   "settings.providers.signIn": "Sign in",

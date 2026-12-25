@@ -111,7 +111,7 @@ function InlineEdit({
 	return (
 		<div onClick={e => e.stopPropagation()}>
 		<button type="button" disabled={!project || saving}
-			aria-label={t("table.editTranslation")}
+			aria-label={value ? `${t("table.editTranslation")}: ${value}` : t("table.editTranslation")}
 			title={t("table.inlineKeyboardHelp")}
 			data-inline-edit
 			tabIndex={-1}

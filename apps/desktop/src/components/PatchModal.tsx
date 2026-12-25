@@ -757,6 +757,7 @@ export default function PatchModal({
 	const tabBtn = (id: Tab, label: string) => (
 		<button
 			type="button"
+			aria-pressed={tab === id}
 			onClick={() => {
 				setTab(id);
 				setError(null);

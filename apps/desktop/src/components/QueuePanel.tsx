@@ -1,6 +1,7 @@
 import { useTranslationSettings } from "../lib/useTranslationSettings";
 import { useTranslationEstimate } from "../lib/useTranslationEstimate";
 import TranslationEstimate from "./TranslationEstimate";
+import ProgressBar from "./ProgressBar";
 import { IS_TAURI } from "../lib/runtime";
 import { addToast } from "../stores/toastStore";
 import { localizeApiError } from "../lib/apiError";
@@ -75,7 +76,7 @@ const statusRowStyles: Record<string, string> = {
 	validating: "bg-warning-muted border-l-warning",
 	done: "bg-surface-muted border-l-success/60",
 	error: "bg-danger-muted border-l-danger",
-	cancelled: "opacity-60 border-l-text-muted",
+	cancelled: "border-l-text-muted",
 };
 
 const STATUS_LABEL_KEYS: Record<QueueItemStatus, MessageKey> = {
@@ -722,19 +723,7 @@ function QueueItemRow({
 						</span>
 					) : showProgress && item.progress.total > 0 ? (
 						<>
-							<div className="flex-1 h-1.5 bg-border rounded-full overflow-hidden">
-								<div
-									className={clsx(
-										"h-full rounded-full transition-all duration-300",
-										item.status === "done"
-											? "bg-accent"
-											: "bg-accent",
-									)}
-									style={{
-										width: `${item.status === "done" ? 100 : percent}%`,
-									}}
-								/>
-							</div>
+							<ProgressBar label={item.projectName} percent={item.status === "done" ? 100 : percent} className="flex-1 h-1.5" />
 							<span className="text-caption text-text-muted tabular-nums w-24 text-right shrink-0">
 								{item.progress.completed}/{item.progress.total} ·{" "}
 								{item.status === "done" ? 100 : percent}%
@@ -784,7 +773,7 @@ function QueueItemRow({
 						type="button"
 						onClick={onMoveUp}
 						disabled={index === 0}
-						aria-label={t("queue.moveUp")}
+						aria-label={`${t("queue.moveUp")}: ${item.projectName}`}
 						className="p-1 text-text-muted hover:text-text disabled:opacity-30 focus:outline-none focus:ring-2 focus:ring-accent-fg rounded"
 					>
 						<ChevronUp size={14} />
@@ -793,7 +782,7 @@ function QueueItemRow({
 						type="button"
 						onClick={onMoveDown}
 						disabled={index === total - 1}
-						aria-label={t("queue.moveDown")}
+						aria-label={`${t("queue.moveDown")}: ${item.projectName}`}
 						className="p-1 text-text-muted hover:text-text disabled:opacity-30 focus:outline-none focus:ring-2 focus:ring-accent-fg rounded"
 					>
 						<ChevronDown size={14} />
@@ -801,7 +790,7 @@ function QueueItemRow({
 					<button
 						type="button"
 						onClick={onRemove}
-						aria-label={t("queue.remove")}
+						aria-label={`${t("queue.remove")}: ${item.projectName}`}
 						className="p-1 text-text-muted hover:text-danger focus:outline-none focus:ring-2 focus:ring-danger rounded"
 					>
 						<Trash2 size={14} />
@@ -819,7 +808,7 @@ function QueueItemRow({
 				<button
 					type="button"
 					onClick={onRemove}
-					aria-label={t("queue.dismiss")}
+					aria-label={`${t("queue.dismiss")}: ${item.projectName}`}
 					className="shrink-0 px-2 py-1 text-caption font-medium text-text-muted hover:text-text border border-border rounded focus:outline-none focus:ring-2 focus:ring-accent-fg"
 				>
 					{t("common.dismiss")}

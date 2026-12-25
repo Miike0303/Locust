@@ -314,7 +314,7 @@ test("recent row activation reuses saved-folder and database open flows", async 
 test("a recent row with a saved project can take a new version of the game", async () => {
   renderWelcome("recent");
   actions.updates = [];
-  const rows = actions.buttons.filter(p => p["aria-label"] === t("welcome.updateGame"));
+  const rows = actions.buttons.filter(p => p["aria-label"]?.startsWith(`${t("welcome.updateGame")}: `));
   assert.equal(rows.length, 1, "only the row that names its project");
   actions.picked = null;
   await rows[0].onClick();
@@ -327,7 +327,7 @@ test("a recent row with a saved project can take a new version of the game", asy
 test("a recent row is queued with its own saved project", () => {
   renderWelcome("recent");
   useQueueStore.setState({ items: [] });
-  const rows = actions.buttons.filter(p => p["aria-label"] === t("welcome.addToQueue"));
+  const rows = actions.buttons.filter(p => p["aria-label"]?.startsWith(`${t("welcome.addToQueue")}: `));
   assert.equal(rows.length, 2);
   for (const row of rows) row.onClick();
   assert.deepEqual(useQueueStore.getState().items.map(i => [i.projectPath, i.databasePath, i.formatId]), [
