@@ -92,6 +92,43 @@ fn digits_of_other_scripts_are_the_same_numbers() {
     assert!(numeric_issues("1,000 gems", "١٬٠٠٠ جوهرة").is_empty());
 }
 
+/// Each language writes thousands in its own way, and Japanese also with letters.
+#[test]
+fn the_same_number_can_be_written_in_another_way() {
+    for (source, translation) in [
+        ("10000 gems", "10.000 gemas"),
+        ("10,000 gems", "10000 gemas"),
+        ("1000000", "1\u{a0}000\u{a0}000"),
+        ("三人", "3 people"),
+        ("二十五歳", "25 years old"),
+        ("百二〇", "120"),
+        ("10万G", "100000 G"),
+        ("１万２千円", "12000 yen"),
+        ("一億", "100000000"),
+        ("十", "10"),
+        // Digits that are read one by one.
+        ("二〇二六年", "2026"),
+        // Not a number, but nothing to complain about either.
+        ("一緒に", "Together"),
+        ("万", "10000"),
+    ] {
+        assert!(
+            numeric_issues(source, translation).is_empty(),
+            "{source} {translation}"
+        );
+        assert!(
+            numeric_issues(translation, source).is_empty(),
+            "{translation} {source}"
+        );
+    }
+    assert_mismatch("10000 gems", "1.000 gemas", &["10000"], &[]);
+    assert_mismatch("三人", "4 people", &[], &["4"]);
+    assert_mismatch("二十五歳", "20 years, 5", &[], &["20", "5"]);
+    // Longer than any number.
+    let long = "九".repeat(200) + &"億".repeat(9);
+    assert_mismatch(&long, "7", &[], &["7"]);
+}
+
 #[test]
 fn ambiguous_numeric_forms_are_skipped() {
     for source in [
