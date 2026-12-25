@@ -40,6 +40,13 @@ const TEXT_DISPLAY_PLUGINS: &[&str] = &[
     "SHOW_TEXT", // Various show-text plugins
     "T_TEXT",    // Text plugins
     "GN_TEXT",   // Game Note text
+    // Gab Window (Yanfly), Destination Window and a plugin with moving texts.
+    "GabText",
+    "DW_SET_DESTINATION",
+    "DW_目標設定",
+    "DW_SET_DESTINATION_WITH_ICON",
+    "DW_アイコン付き目標設定",
+    "SlidingText_unit",
 ];
 
 /// Argument keys in MZ plugin commands (code 357) that contain translatable text.
@@ -182,6 +189,18 @@ fn has_plugin_display_text(text: &str) -> bool {
     true
 }
 
+/// Where the text of `<Help Description>` is in a note. VisuStella shows it instead
+/// of the description, and it is the only description of a state.
+fn help_in_note(note: &str) -> Option<std::ops::Range<usize>> {
+    const OPEN: &str = "<help description>";
+    let lower = note.to_ascii_lowercase();
+    let start = lower.find(OPEN)? + OPEN.len();
+    let inside = &note[start..start + lower[start..].find("</help description>")?];
+    let start = start + inside.len() - inside.trim_start().len();
+    let text = inside.trim();
+    has_plugin_display_text(text).then(|| start..start + text.len())
+}
+
 /// Split the non-D_TEXT display commands into dispatcher, original prefix
 /// (including separator whitespace), and body. D_TEXT has its own size grammar.
 fn parse_mv_display_command(command: &str) -> Option<(&str, &str, &str)> {
@@ -189,7 +208,22 @@ fn parse_mv_display_command(command: &str) -> Option<(&str, &str, &str)> {
     if dispatcher == "D_TEXT" || !TEXT_DISPLAY_PLUGINS.contains(&dispatcher) {
         return None;
     }
-    let body = rest.trim_start();
+    let mut body = rest.trim_start();
+    // The word between the command and its text.
+    let is_argument: Option<fn(&str) -> bool> = match dispatcher {
+        "DW_SET_DESTINATION_WITH_ICON" | "DW_アイコン付き目標設定" => {
+            Some(|word| word.bytes().all(|b| b.is_ascii_digit()))
+        }
+        "SlidingText_unit" => Some(|word| word == "move"),
+        _ => None,
+    };
+    if let Some(is_argument) = is_argument {
+        let (word, text) = body.split_once(char::is_whitespace)?;
+        if !is_argument(word) {
+            return None;
+        }
+        body = text.trim_start();
+    }
     let prefix = &command[..command.len() - body.len()];
     Some((dispatcher, prefix, body.trim_end()))
 }
@@ -537,6 +571,15 @@ impl RpgMakerMvPlugin {
                     let mut entry = StringEntry::new(id, val, file_path.to_path_buf())
                         .with_format_id("rpgmaker-mv");
                     entry.tags = vec![tag.to_string()];
+                    entries.push(entry);
+                }
+            }
+            if let Some(note) = obj.get("note").and_then(|v| v.as_str()) {
+                if let Some(range) = help_in_note(note) {
+                    let id = format!("{filename}#{idx}#note_help");
+                    let mut entry = StringEntry::new(id, &note[range], file_path.to_path_buf())
+                        .with_format_id("rpgmaker-mv");
+                    entry.tags = vec!["description".to_string()];
                     entries.push(entry);
                 }
             }
@@ -979,7 +1022,15 @@ impl RpgMakerMvPlugin {
                 if let Some(arr) = json.as_array_mut() {
                     if let Some(item) = arr.get_mut(idx) {
                         if let Some(obj) = item.as_object_mut() {
-                            if obj.contains_key(field) {
+                            if field == "note_help" {
+                                let Some(serde_json::Value::String(note)) = obj.get_mut("note")
+                                else {
+                                    return;
+                                };
+                                if let Some(range) = help_in_note(note) {
+                                    note.replace_range(range, translation);
+                                }
+                            } else if obj.contains_key(field) {
                                 obj.insert(
                                     field.to_string(),
                                     serde_json::Value::String(translation.to_string()),
@@ -4171,6 +4222,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mv_pop_up_and_destination_commands_roundtrip() {
+        for (prefix, english, spanish) in [
+            (
+                "GabText ",
+                "- Party healed for \\V[2] HP!",
+                "- ¡El grupo cura \\V[2] PV!",
+            ),
+            ("DW_SET_DESTINATION ", "Go home", "Ve a casa"),
+            (
+                "DW_アイコン付き目標設定 89 ",
+                "山へ\\n行こう",
+                "Ve al\\nmonte",
+            ),
+            ("DW_SET_DESTINATION_WITH_ICON 89 ", "2 mushrooms", "2 setas"),
+            (
+                "SlidingText_unit move ",
+                "She waits\nfor him.",
+                "Ella lo\nespera aquí.",
+            ),
+        ] {
+            for filename in ["Map001.json", "CommonEvents.json", "Troops.json"] {
+                assert_mv_plugin_roundtrip(
+                    filename,
+                    &format!("{prefix}{english}"),
+                    english,
+                    spanish,
+                    &format!("{prefix}{spanish}"),
+                    &["plugin_cmd"],
+                );
+            }
+        }
+        for command in [
+            "GabFaceName Yoshiko_Faces",
+            "SlidingText_unit Init",
+            "SlidingText_unit moveTo Hello",
+            "DW_SET_DESTINATION_WITH_ICON home sweet home",
+            "DW_SET_DESTINATION_WITH_ICON 89",
+        ] {
+            assert_eq!(extract_plugin_command_text(command), None, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn the_help_text_in_a_note_roundtrip() {
+        let game = tempfile::tempdir().unwrap();
+        let file = game.path().join("States.json");
+        let note = |text: &str| {
+            format!("<Icon: 4>\n<Help Description>\n{text}\n</Help Description>\n<Turns: 3>")
+        };
+        let states = |first: &str| {
+            serde_json::json!([
+                null,
+                {"id": 1, "name": "Poison", "note": note(first)},
+                {"id": 2, "name": "Rage", "note": "<Help Description>\n</Help Description>"},
+                {"id": 3, "name": "Calm", "note": "<Help Description>\nNo end"},
+                {"id": 4, "name": "Fear", "note": "<help description>Shaking</help description>"}
+            ])
+        };
+        let english = states("Lose \\c[6]HP\\c[0].\nEach turn.");
+        fs::write(&file, english.to_string()).unwrap();
+        let plugin = RpgMakerMvPlugin::new();
+        let mut entries = plugin.extract(&file).unwrap();
+        entries.retain(|entry| entry.id.contains("note"));
+        let found: Vec<_> = entries.iter().map(|e| (&*e.id, &*e.source)).collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "States.json#1#note_help",
+                    "Lose \\c[6]HP\\c[0].\nEach turn."
+                ),
+                ("States.json#4#note_help", "Shaking"),
+            ]
+        );
+        assert_eq!(entries[0].tags, ["description"]);
+        let spanish = "Pierde \\c[6]PV\\c[0].\nCada turno.";
+        entries[0].translation = Some(spanish.into());
+        assert_eq!(plugin.inject(&file, &entries).unwrap().strings_written, 1);
+        let written = fs::read(&file).unwrap();
+        let written: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(written, states(spanish));
     }
 
     #[test]

@@ -317,7 +317,7 @@ def expected_layout(engine, entry, actual):
         return literal
     identifier = entry["id"]
     message = re.fullmatch(r".+#cmd_[0-9]+#msg", identifier) is not None
-    field = re.fullmatch(r".+#[0-9]+#(?:description|profile)", identifier) is not None
+    field = re.fullmatch(r".+#[0-9]+#(?:description|profile|note_help)", identifier) is not None
     if not (message or field):
         return literal
     metadata = entry.get("metadata", {})
