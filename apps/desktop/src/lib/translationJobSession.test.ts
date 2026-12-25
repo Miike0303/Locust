@@ -9,6 +9,8 @@ const h = {
   snapshot: null as any, jobId: null as string | null, translating: false,
   handlers: null as any, toasts: [] as any[], logs: [] as any[], unsubscribed: 0,
   cancellations: [] as string[],
+  active: async () => ({ translation: null as string | null, patches: [] }),
+  queueRunning: false, progress: null as any,
   subscriptions: [] as { jobId: string; handlers: any; projectKey?: string }[],
 };
 (globalThis as any).__sessionHarness = h;
@@ -21,10 +23,11 @@ registerHooks({
         export async function estimateTranslation(){throw new Error('estimate was not explicitly requested');}
         export async function getProviders(){return [];}
         export async function getConfig(){return {};}
+        export async function getActiveJobs(){return globalThis.__sessionHarness.active();}
         export async function checkProviderHealth(){return {ok:true};}`,
       "/src/lib/ws.ts": `export const JOB_STREAM_LOST_MESSAGE='stream lost'; export function subscribeToJob(id,handlers,channel,projectKey){const h=globalThis.__sessionHarness;h.handlers=handlers;h.subscriptions.push({jobId:id,handlers,projectKey});return()=>{h.unsubscribed++;};}`,
       "/src/stores/editorStore.ts": `const h=globalThis.__sessionHarness; export const useEditorStore=Object.assign(()=>({isTranslating:h.translating,jobSnapshot:h.snapshot}),{getState:()=>({resetView:()=>{},jobId:h.jobId,isTranslating:h.translating,jobSnapshot:h.snapshot,setJob:id=>{h.jobId=id;},setTranslating:v=>{h.translating=v;},setJobSnapshot:v=>{h.snapshot=v;},patchJobSnapshot:v=>{h.snapshot={...h.snapshot,...v};}})});`,
-      "/src/stores/queueStore.ts": `export const useQueueStore={getState:()=>({setGlobalProgress:()=>{},globalProgress:null})};`,
+      "/src/stores/queueStore.ts": `export const useQueueStore={getState:()=>({setGlobalProgress:p=>{globalThis.__sessionHarness.progress=p;},globalProgress:null,isRunning:globalThis.__sessionHarness.queueRunning})};`,
       "/src/stores/logStore.ts": `export function addLog(...args){globalThis.__sessionHarness.logs.push(args);}`,
       "/src/stores/toastStore.ts": `export function addToast(...args){globalThis.__sessionHarness.toasts.push(args);}`,
     };
@@ -62,6 +65,55 @@ test("the end of a job refreshes its project wherever the user is", async () => 
     assert.equal(queryClient.getQueryState(other)?.isInvalidated, false);
   }
   queryClient.clear();
+});
+
+test("after a reload the running translation is followed and can be cancelled", async () => {
+  const { resumeRunningTranslation } = await import("./resumeTranslation.ts");
+  const { useProjectStore } = await import("../stores/projectStore.ts");
+  const { createFastWorkflowReceipt } = await import("./fastWorkflow.ts");
+  const active = h.active, count = () => h.subscriptions.length;
+  const before = count();
+  try {
+    h.active = async () => ({ translation: "still-running", patches: [] });
+    await resumeRunningTranslation();
+    assert.equal(count(), before, "no project is open");
+    useProjectStore.getState().setProject({ name: "Fixture", path: "/game", format_id: "renpy" } as any);
+    h.active = async () => ({ translation: null, patches: [] });
+    await resumeRunningTranslation();
+    assert.equal(count(), before, "nothing runs");
+    // A job that the user starts while the answer is on its way stays the one followed.
+    h.active = async () => { attach("started-meanwhile"); return { translation: "still-running", patches: [] }; };
+    await resumeRunningTranslation();
+    assert.equal(session.subscribedTranslationJobId(), "started-meanwhile");
+    h.handlers.onFailed({ type: "failed", error: "cancelled" });
+    h.active = async () => ({ translation: "still-running", patches: [] });
+    // The queue and the quick workflow follow their own jobs.
+    h.queueRunning = true;
+    await resumeRunningTranslation();
+    h.queueRunning = false;
+    const workflow = createFastWorkflowReceipt(useProjectStore.getState().project!, {
+      sourceLang: "ja", targetLang: "es", englishPivot: false, providerId: "google",
+      injectMode: "direct", compression: "fast", outputDir: "", patchOutputPath: "/out.zip", pivotOutputPath: "",
+    });
+    workflow.stages[0].result = { jobId: "still-running" };
+    const { localStorage } = globalThis;
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => JSON.stringify(workflow), setItem() {}, removeItem() {} } });
+    await resumeRunningTranslation();
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: localStorage });
+    assert.equal(session.subscribedTranslationJobId(), null);
+    await resumeRunningTranslation();
+    assert.equal(session.subscribedTranslationJobId(), "still-running");
+    h.handlers.onStarted({ type: "started", total: 9 });
+    assert.deepEqual([h.progress.total, h.progress.startedAt], [9, null], "no made-up remaining time");
+    assert.equal(h.translating, true);
+    await session.requestTranslationCancel();
+    assert.ok(h.cancellations.includes("still-running"));
+    h.handlers.onFailed({ type: "failed", error: "cancelled" });
+    assert.equal(h.translating, false);
+  } finally {
+    h.active = active;
+    useProjectStore.getState().clearProject();
+  }
 });
 
 for (const locale of ["en", "es"] as const) {

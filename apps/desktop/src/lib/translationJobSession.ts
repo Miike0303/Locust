@@ -186,6 +186,8 @@ export function attachTranslationJob(opts: {
   jobId: string;
   projectName: string;
   providerLabel: string;
+  /** Followed after a reload: when it began is unknown, so no remaining time is shown. */
+  resumed?: boolean;
 }): void {
   if (!shouldSubscribeToJob(opts.jobId, subscribedJob?.jobId ?? null)) {
     return;
@@ -233,7 +235,7 @@ export function attachTranslationJob(opts: {
         completed: 0,
         total: e.total,
         costSoFar: 0,
-        startedAt: Date.now(),
+        startedAt: opts.resumed ? null : Date.now(),
       });
     },
     onBatchCompleted: (e) => {
@@ -249,7 +251,7 @@ export function attachTranslationJob(opts: {
         costSoFar: e.cost_so_far,
         costIsComplete: e.cost_is_complete === true,
         startedAt:
-          useQueueStore.getState().globalProgress?.startedAt ?? Date.now(),
+          useQueueStore.getState().globalProgress?.startedAt ?? (opts.resumed ? null : Date.now()),
       });
     },
     onStringTranslated: (e) => {
