@@ -75,6 +75,7 @@ const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
 const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 let stringsWritten = 3;
 let binaryCount = 0;
+let fontsMissing: string[][] = [];
 let injectGate: Promise<void> | undefined;
 let injectFailure: string | Error | undefined;
 let injectExtra: Record<string, unknown> = {};
@@ -83,7 +84,10 @@ Object.defineProperty(globalThis, "window", { configurable: true, value: {
   addEventListener() {},
   __TAURI_INTERNALS__: { invoke: async (command: string, args: any) => {
     calls.push({ command, params: args?.params });
-    if (command === "run_validation") return { validation: { by_kind: { ExceedsBinarySlot: binaryCount } } };
+    if (command === "run_validation") return {
+      validation: { by_kind: { ExceedsBinarySlot: binaryCount } },
+      fonts: fontsMissing.map(missing_chars => ({ missing_chars })),
+    };
     if (command === "run_inject") await injectGate;
     if (command === "get_server_port") return 7842;
     if (command === "run_inject" && injectFailure !== undefined) throw injectFailure;
@@ -160,7 +164,7 @@ function selectMode(mode: "add" | "direct" | "replace") {
 }
 function reset(locale: "en" | "es", mode: "add" | "direct" | "replace", autoRegister = true) {
   storage.clear();
-  injectFailure = undefined; binaryCount = 0; injectGate = undefined; injectExtra = {};
+  injectFailure = undefined; binaryCount = 0; fontsMissing = []; injectGate = undefined; injectExtra = {};
   h.navigations = []; h.closeCalls = 0;
   globalThis.fetch = originalFetch;
   h.setTauri(true);
@@ -207,6 +211,16 @@ for (const locale of ["en", "es"] as const) {
     nodes(french).find(node => node.type === "input").props.onChange();
     assert.ok(text(summary()).startsWith(t("inject.selected", { langs: "Français" })));
     assert.equal(calls.length, 0);
+  });
+
+  test(`${locale} Inject names the letters that no font of the game has`, async () => {
+    const start = locale === "en" ? "None of the font files in the game folder has these characters: ñ ¿." : "Ninguno de los archivos de fuente de la carpeta del juego tiene estos caracteres: ñ ¿.";
+    for (const [missing, shown] of [[[["ñ", "¿"], ["ñ", "¿", "a"]], true], [[["ñ"], []], false]] as const) {
+      reset(locale, "add", false);
+      fontsMissing = missing.map(letters => [...letters]);
+      await inject("add");
+      assert.equal(renderToStaticMarkup(render()).includes(start), shown);
+    }
   });
 
   test(`${locale} Inject warns only for known empty translation counts without gating injection`, () => {

@@ -19,6 +19,7 @@ import {
 	defaultInjectMode,
 	type InjectUiMode,
 } from "../lib/injectModes";
+import { lettersWithoutFont } from "../lib/fontCoverage";
 import {
 	classifyInjectReport,
 	collectFilesWritten,
@@ -131,6 +132,7 @@ export default function InjectModal({
 	const [loading, setLoading] = useState(false);
 	const [result, setResult] = useState<NativeInjectReport | null>(null);
 	const [capacityRecovery, setCapacityRecovery] = useState<{ projectKey: string; message: string } | null>(null);
+	const [lettersMissing, setLettersMissing] = useState<string[]>([]);
 	const [regLoading, setRegLoading] = useState(false);
 	const [regReports, setRegReports] = useState<
 		{ lang: string; label: string; report: RegisterLangReport }[]
@@ -295,9 +297,11 @@ export default function InjectModal({
 		setLoading(true);
 		setResult(null);
 		setCapacityRecovery(null);
+		setLettersMissing([]);
 		try {
 			try {
 				const pre = await validate();
+				setLettersMissing(lettersWithoutFont(pre));
 				const binary = pre.validation.by_kind?.ExceedsBinarySlot ?? 0;
 				if (binary > 0) {
 					setCapacityRecovery({ projectKey: draftProjectKey(project), message: t("inject.toast.binarySlots", { count: binary }) });
@@ -783,6 +787,14 @@ export default function InjectModal({
 									))}
 								</ul>
 							</div>
+						)}
+
+						{lettersMissing.length > 0 && resultKind !== "empty" && (
+							<p className="p-3 bg-warning-muted border border-warning rounded text-body text-warning break-words">
+								{t("inject.lettersWithoutFont", {
+									letters: `${lettersMissing.slice(0, 40).join(" ")}${lettersMissing.length > 40 ? " …" : ""}`,
+								})}
+							</p>
 						)}
 
 						{removedRedundantBackup && (
