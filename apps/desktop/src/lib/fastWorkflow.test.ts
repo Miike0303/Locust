@@ -34,7 +34,7 @@ const project: ProjectInfo = {
 const options: FastWorkflowOptions = {
   sourceLang: "ja", targetLang: "es", englishPivot: true, providerId: "google",
   injectMode: "direct", compression: "fast", outputDir: "",
-  patchOutputPath: "C:/exports/fixture-run-1.zip", pivotOutputPath: "C:/projects/fixture/run-1-pivot.db",
+  patchOutputPath: "C:/exports/fixture-run-1.zip", pivotOutputPath: "C:/projects/fixture/run-1-pivot.locust.db",
 };
 const pivotProject: ProjectInfo = { ...project, database_path: options.pivotOutputPath };
 const activeStages = (r: FastWorkflowReceipt) => r.stages.filter(s => s.status !== "skipped").map(s => s.id);
@@ -1291,7 +1291,8 @@ test("actual adapter uncertain pack read failure retains receipt and does not wr
 
 test("actual adapter strict pivot checkpoints the new DB then opens it against the original game", async () => {
   resetTransport();
-  const receipt = completedPrefix("pivot");
+  const receipt = fresh({ pivotOutputPath: "C:/projects/fixture/run-1-pivot.db" });
+  receipt.stages = completedPrefix("pivot").stages;
   const result = await fastWorkflowAdapter.execute("pivot", receipt, contextFor(receipt, "pivot"));
   assert.deepEqual(transport.calls, [
     ["runPivot", options.pivotOutputPath, true],

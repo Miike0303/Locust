@@ -140,6 +140,24 @@ pub struct MergeStats {
     /// The removed rows among `lost_translations`: a reset row keeps its text.
     #[serde(default)]
     pub removed_translations: usize,
+    /// Extracted rows that a pivot project does not have. It holds another
+    /// language than the game, so it cannot take them.
+    #[serde(default)]
+    pub not_in_pivot: usize,
+}
+
+impl MergeStats {
+    /// What to tell about `not_in_pivot`.
+    pub fn pivot_warning(&self) -> Option<String> {
+        (self.not_in_pivot > 0).then(|| {
+            format!(
+                "{} text(s) of the game are not in this pivot project and stay untranslated. \
+                 Translate them in the project that it was made from, and pivot again: \
+                 the new pivot starts without the translations of this one.",
+                self.not_in_pivot
+            )
+        })
+    }
 }
 
 /// Result of [`super::Database::merge_extraction`].

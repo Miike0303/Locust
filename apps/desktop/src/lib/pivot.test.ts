@@ -12,6 +12,7 @@ import {
   pivotOpenDbArgs,
   pivotOpenDbHttpBody,
   pivotOpenDbTauriArgs,
+  pivotDatabasePath,
   projectInfoAfterPivotOpen,
 } from "./pivot.ts";
 
@@ -138,5 +139,21 @@ const openedFromOpenDb = projectInfoAfterPivotOpen(previous, {
 });
 assert.equal(openedFromOpenDb.path, previous.path, "open-db returns the original game folder");
 assert.equal(openedFromOpenDb.format_id, previous.format_id);
+
+const warned = projectInfoAfterPivotOpen(previous, {
+  format_id: previous.format_id, format_name: "RPG Maker MV", total_strings: 12,
+  project_path: previous.path, project_name: "Title", supported_modes: ["replace"],
+  added: 0, updated: 0, stale_source_reset: 0, removed: 0, preserved_translations: 12,
+  extraction_warnings: ["unreadable"], persistence_warning: "disk",
+});
+assert.equal(warned.extraction_warnings?.join(), "unreadable");
+assert.equal(warned.persistence_warning, "disk");
+
+// Only `.locust.db` files are offered when a project is opened.
+for (const [typed, saved] of [
+  ["C:\\Games\\es.locust.db", "C:\\Games\\es.locust.db"], ["es.LOCUST.DB", "es.LOCUST.DB"],
+  ["C:/Games/es.db", "C:/Games/es.locust.db"], ["C:/Games.db/es", "C:/Games.db/es.locust.db"],
+  [" es v1.2 ", "es v1.2.locust.db"],
+]) assert.equal(pivotDatabasePath(typed), saved);
 
 console.log("pivot.test.ts: ok");

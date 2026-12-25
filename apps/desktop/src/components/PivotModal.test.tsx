@@ -108,8 +108,8 @@ async function create(count: number | null = 1) {
 }
 function assertStrict(tauri: boolean) {
   assert.deepEqual(h.calls, [tauri
-    ? ["run_pivot", { outputPath: h.output, requireComplete: true }]
-    : ["/api/pivot", { output_path: h.output, require_complete: true }]]);
+    ? ["run_pivot", { outputPath: "synthetic/pivot.locust.db", requireComplete: true }]
+    : ["/api/pivot", { output_path: "synthetic/pivot.locust.db", require_complete: true }]]);
 }
 function assertStatusCount(count: number, locale: "en" | "es", totalEntries = 2) {
   const view = render(count, totalEntries);
