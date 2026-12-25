@@ -383,6 +383,9 @@ export default function Welcome() {
 		setOpening(true);
 		try {
 			showMergedProject(await completeUpdateProject(p.database_path!.trim(), p.path, path, p.format_id, { setProject, queryClient }));
+		} catch (error: unknown) {
+			if (!await offerRecovery(path)) throw error;
+			addLog("error", t("activity.project.openFailed"), error instanceof Error ? error.message : String(error), "project");
 		} finally {
 			setOpening(false);
 		}

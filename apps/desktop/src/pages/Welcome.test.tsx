@@ -11,11 +11,12 @@ import { APP_VERSION } from "../lib/appVersion.ts";
 import { readFileSync } from "node:fs";
 import { useProjectStore } from "../stores/projectStore.ts";
 import { useQueueStore } from "../stores/queueStore.ts";
+import { useToastStore } from "../stores/toastStore.ts";
 import { setLocale, t, type TranslateKey } from "../lib/i18n/index.ts";
 import type { AppConfig, PluginInfo, ProviderInfo } from "../lib/api.ts";
 
 // Capture rendered native controls, then exercise their real Welcome handlers.
-const actions = { buttons: [] as any[], opens: [] as any[], databases: [] as any[], updates: [] as any[], picked: "/games/New" as string | null };
+const actions = { buttons: [] as any[], opens: [] as any[], databases: [] as any[], updates: [] as any[], updateError: null as Error | null, status: async (_path: string): Promise<any> => { throw new Error("Unexpected status request"); }, picked: "/games/New" as string | null };
 (globalThis as any).__welcomeActions = actions;
 const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
   if (context.parentURL?.endsWith("/pages/Welcome.tsx")) {
@@ -28,8 +29,11 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
         ? `export * from ${JSON.stringify(actual)};
           export const completeOpenProject=async(...args)=>{globalThis.__welcomeActions.opens.push(args);return null;};
           export const pickGameSource=async()=>globalThis.__welcomeActions.picked;
-          export const completeUpdateProject=async(...args)=>{globalThis.__welcomeActions.updates.push(args);return {project_name:'New',format_name:'X',total_strings:1};};
-          export const completeOpenProjectDb=async(...args)=>{globalThis.__welcomeActions.databases.push(args);return {project_name:'Saved Project',total_strings:1};};` : null;
+          export const completeUpdateProject=async(...args)=>{globalThis.__welcomeActions.updates.push(args);if(globalThis.__welcomeActions.updateError)throw globalThis.__welcomeActions.updateError;return {project_name:'New',format_name:'X',total_strings:1};};
+          export const completeOpenProjectDb=async(...args)=>{globalThis.__welcomeActions.databases.push(args);return {project_name:'Saved Project',total_strings:1};};`
+        : specifier === "../lib/api"
+          ? `export * from ${JSON.stringify(actual)};
+            export const getInjectionStatus=path=>globalThis.__welcomeActions.status(path);` : null;
     if (source) return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(source)}` };
   }
   return nextResolve(specifier, context);
@@ -322,6 +326,31 @@ test("a recent row with a saved project can take a new version of the game", asy
   actions.picked = "/games/New";
   await rows[0].onClick();
   assert.deepEqual(actions.updates[0].slice(0, 4), ["/projects/Saved.locust.db", "/games/Saved", "/games/New", "unknown-format"]);
+});
+
+test("an update of a game with an unfinished injection offers its recovery", async () => {
+  const noStatus = actions.status;
+  try {
+    for (const pending of [true, false]) {
+      renderWelcome("recent");
+      useToastStore.setState({ toasts: [] });
+      actions.updateError = new Error("injection recovery required");
+      const asked: string[] = [];
+      actions.status = async path => {
+        asked.push(path);
+        return { game_root: path, pending: pending ? { transaction_id: "a" } : null, applied: [] };
+      };
+      await actions.buttons.find(p => p["aria-label"]?.startsWith(`${t("welcome.updateGame")}: `)).onClick();
+      assert.deepEqual(asked, ["/games/New"]);
+      assert.deepEqual(useToastStore.getState().toasts.map(toast => toast.message), [
+        pending ? t("recovery.pending") : t("welcome.toast.failedOpen", { error: "injection recovery required" }),
+      ]);
+    }
+  } finally {
+    actions.status = noStatus;
+    actions.updateError = null;
+    useToastStore.setState({ toasts: [] });
+  }
 });
 
 test("a recent row is queued with its own saved project", () => {
