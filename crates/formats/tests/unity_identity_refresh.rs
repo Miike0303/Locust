@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use locust_core::database::{Database, EntryFilter};
 use locust_core::extraction::FormatPlugin;
 use locust_core::models::{StringEntry, StringStatus, STALE_TRANSLATION_METADATA_KEY};
+use locust_core::project::UpdateCopy;
 use locust_formats::unity::UnityPlugin;
 
 struct Fixture {
@@ -266,7 +267,13 @@ async fn same_local_id_in_replacement_file_never_inherits_saved_translation() {
     f.translate("textmesh/42", "Traducción de A").await;
     fs::remove_file(f.game.join("Test_Data/A.assets")).unwrap();
     f.mesh("B.assets", "Welcome traveler!");
-    let stats = f.db.merge_entries(&f.extract()).unwrap();
+    let entries = f.extract();
+    let copy = UpdateCopy::before_merge(&f.db, &entries, true).unwrap();
+    let stats = f.db.merge_entries(&entries).unwrap();
+    let copy = copy.finish(stats.removed_translations).unwrap();
+    let saved = Database::open(&copy).unwrap();
+    let saved = saved.get_entry("textmesh/42").unwrap().unwrap();
+    assert_eq!(saved.translation.as_deref(), Some("Traducción de A"));
     let b = f.row("B.assets");
     assert_eq!(b.translation, None);
     assert_eq!(b.status, StringStatus::Pending);

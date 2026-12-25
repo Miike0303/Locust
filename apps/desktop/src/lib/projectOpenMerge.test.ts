@@ -75,6 +75,12 @@ assert.match(removedOnly.toastMessage, /4/);
 assert.match(removedOnly.toastMessage, /no longer exist/);
 assert.doesNotMatch(removedOnly.toastMessage, /pending/);
 
+const savedCopy = projectOpenMergeNotice(
+  { ...open({ removed: 4 }), project_copy: "C:/Games/Demo-before-20260101-100000.locust.db" },
+  t,
+);
+assert.match(savedCopy.toastMessage ?? "", /Demo-before-20260101-100000/);
+
 const unchangedReopen = projectOpenMergeNotice(
   open({ preserved_translations: 100 }),
   t,

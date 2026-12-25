@@ -17,6 +17,7 @@ export type ProjectOpenMergeInput = {
   project_name: string;
   format_name: string;
   total_strings: number;
+  project_copy?: string | null;
 } & Partial<ProjectOpenMergeCounts>;
 
 export type ProjectOpenMergeNotice = {
@@ -79,6 +80,9 @@ export function projectOpenMergeNotice(
   }
   if (removed > 0) {
     parts.push(translateToast("welcome.toast.removed", { count: removed }));
+  }
+  if (result.project_copy) {
+    parts.push(translateToast("welcome.toast.projectCopy", { path: result.project_copy }));
   }
   return { toast: true, logMessage, toastMessage: parts.join(" ") };
 }

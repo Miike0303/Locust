@@ -529,6 +529,7 @@ export const en = {
   "welcome.toast.staleReset.other": "{count} translations were sent back to pending so you can check them again.",
   "welcome.toast.removed.one": "{count} line no longer exists and was removed.",
   "welcome.toast.removed.other": "{count} lines no longer exist and were removed.",
+  "welcome.toast.projectCopy": "Some removed lines had a translation. The project from before is saved in {path}.",
   "welcome.toast.addedToQueue": "Added to queue",
   "welcome.toast.failedOpen": "Failed to open: {error}",
 

@@ -131,6 +131,8 @@ async fn http_open_current_and_saved_db_surface_zero_row_diagnostics_then_clear(
     assert_eq!(result["total_strings"], 0);
     assert_eq!(result["removed"], 2);
     assert_eq!(result["extraction_warnings"], json!([]));
+    let copy = result["project_copy"].as_str().unwrap();
+    assert!(copy.contains("-before-") && std::path::Path::new(copy).is_file());
     assert!(saved_extraction_warnings(&state.db).unwrap().is_empty());
     server.shutdown().await;
 }

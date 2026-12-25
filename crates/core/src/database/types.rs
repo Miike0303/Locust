@@ -137,6 +137,9 @@ pub struct MergeStats {
     /// Rows removed or reset to pending that currently have a non-empty translation.
     #[serde(default)]
     pub lost_translations: usize,
+    /// The removed rows among `lost_translations`: a reset row keeps its text.
+    #[serde(default)]
+    pub removed_translations: usize,
 }
 
 /// Result of [`super::Database::merge_extraction`].
