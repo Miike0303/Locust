@@ -34,7 +34,7 @@ write.
   `http://127.0.0.1:7842/#token=<secret>`. The fragment is not sent to any
   server and not logged. The browser UI reads it once, stores it in
   `sessionStorage`, removes it from the address bar, and sends the bearer
-  header from then on. `GET /api/health` stays open so launchers can probe it.
+  header from then on. `GET /health` stays open so launchers can probe it.
 - **WebSockets.** Browsers cannot set headers on a WebSocket. The UI first
   calls `POST /api/ws-ticket` (bearer required), receives a single-use ticket
   valid for about 30 seconds, and opens `/ws/...?ticket=<ticket>`. The server

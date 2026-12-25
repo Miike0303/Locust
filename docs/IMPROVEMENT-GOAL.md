@@ -32,7 +32,7 @@ Added by `/fleet-explore` 2026-09-25, ranked. Format: [category · area · size]
 
 ## In flight
 
-Release v0.2.0: project source delivered through main/tag candidate `eddbab8` after exact-candidate CI39074936843 passed Windows/Ubuntu; signed installer/CLI/updater delivery is **blocked**, not complete: release39095491337 failed all5desktop signing steps ("incorrect updater private key password: Missing comment in secret key"), CLI skipped. Priorv0.1.0 remains latest observed release; owner must repair existing GitHub signing credentials, no secret reads/key rotation/signing bypass authorized. [Release owner](../odd/tasks/release-v0.2.0.md).
+Release v0.3.0 was published on 2026-11-29 with signed installers, the CLI and the updater manifest ([task index](../odd/TASKS.md)). The attempt with v0.2.0 failed at signing and is history ([release owner](../odd/tasks/release-v0.2.0.md)).
 
 Other-engine continuation: HTML safe wrapper `ee352ca` delivered through that candidate; [owner/evidence](../odd/tasks/engine-pipeline-expansion.md). Parent wrapper83pass/1 Windows skip, oracle13pass and independent verification; no runtime/live-provider claim. RGSS bounded independent Marshal fixture-wire proof source `6d1e68f` is also delivered through that candidate: parent8pass, separate verifier; EN/ES full injected artifacts and ES patch/install/rollback/reapply only. Generic XP/VX/Ace wrapper still needs selected-alias/continuation/shrink/encoding proof or hard exclusions; no label-only admission.
 

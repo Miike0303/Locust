@@ -142,7 +142,3 @@ never modified. These results establish resource preservation and recovery:
 **Not verified:** running the game, fonts/glyph coverage, line length/layout,
 linguistic quality, other Godot/Dialogic versions, or custom Dialogic indexers.
 These checks do not establish that a translated game runs or displays correctly.
-
-**Known XLIFF issue:** files saved with CRLF line endings currently fail to import
-multi-line sources, reported as outdated. Save XLIFF with **LF** line endings;
-the CRLF issue is being fixed separately.

@@ -17,11 +17,10 @@ manifest job is **not** proof that every desktop or CLI platform shipped.
   existing `TAURI_SIGNING_PRIVATE_KEY` and optional
   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` GitHub Actions secrets, with the public key
   configured in `tauri.conf.json`. **Owner prerequisite:** the private key and
-  password must be usable together and match that configured public key. The
-  v0.2.0 release was never published: all five desktop signing steps failed
-  because the configured credentials could not be decoded; see
-  [`odd/tasks/release-v0.2.0.md`, L15–L17](odd/tasks/release-v0.2.0.md).
-  The owner must repair the existing secrets before another delivery attempt.
+  password must be usable together and match that configured public key. They
+  did for v0.3.0, which was signed and published on 2026-11-29 (see
+  [`odd/TASKS.md`](odd/TASKS.md)). v0.2.0 was never published, because its
+  credentials could not be decoded.
   Do not print/read secrets, rotate the identity or disable signing as part of
   an ordinary release. Missing signing configuration is a release issue,
   not permission to publish unsigned updater bundles.
@@ -42,15 +41,13 @@ manifest job is **not** proof that every desktop or CLI platform shipped.
 - [ ] Keep `CHANGELOG.md`'s Unreleased heading; add the dated release with honest
   user-facing changes and unresolved support/verification limits. Exclude private
   game contents, local game paths, credentials and internal raw logs.
-  An undated `## [0.3.0]` heading is accepted by `scripts/release-gate.py` while
-  the release date is unknown. Set it to `## [0.3.0] - YYYY-MM-DD` with the actual
+  An undated `## [X.Y.Z]` heading is accepted by `scripts/release-gate.py` while
+  the release date is unknown. Set it to `## [X.Y.Z] - YYYY-MM-DD` with the actual
   date in the release commit right before tagging.
-  Because v0.2.0 was never published, the 0.3.0 section includes its user-facing
-  highlights as well as subsequent changes. Keep the historical 0.2.0 section;
-  the gate extracts only the matching 0.3.0 section for the release body, so the
+  The gate extracts only the section of that version for the release body, so the
   new release notes must stand on their own.
 - [ ] Check the intended tag and extract its notes offline before delivery:
-  `python -X utf8 scripts/release-gate.py prepare --ref refs/tags/v0.3.0`.
+  `python -X utf8 scripts/release-gate.py prepare --ref refs/tags/vX.Y.Z`.
   Use the intended release tag; UTF-8 mode supports Unicode notes when Windows
   redirects Python output through a legacy code page.
 - [ ] Review the complete diff and stage **only explicitly reviewed paths**.

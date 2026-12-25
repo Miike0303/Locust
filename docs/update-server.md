@@ -135,11 +135,9 @@ running version is already current, the Tauri plugin simply does not prompt.
 **Tauri updater signatures** (minisign): configured. The public key lives in
 `tauri.conf.json` → `plugins.updater.pubkey`. The private key is the GitHub
 secret `TAURI_SIGNING_PRIVATE_KEY` (optional password:
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`). **Owner prerequisite:** restore/validate
-a usable existing private key and matching password corresponding to the
-configured public key before delivery. All five v0.2.0 signing jobs failed to
-decode the configured credentials; the owner dependency is recorded in
-[`odd/tasks/release-v0.2.0.md`, L15–L17](../odd/tasks/release-v0.2.0.md).
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`). **Owner prerequisite:** the private key and
+its password must match the configured public key. They did for v0.3.0, which was
+signed and published on 2026-11-29 (see [`odd/TASKS.md`](../odd/TASKS.md)).
 Configuration and signature shape/equality checks alone do not prove key
 correspondence. Verify signed assets against that public key and test an older
 installation before claiming updater acceptance. Ordinary release preparation
