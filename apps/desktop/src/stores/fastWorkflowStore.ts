@@ -4,7 +4,7 @@ import {
   openProjectDb, patchPack, patchStatus, patchVerify, runPivot, startTranslation, validate, validationKindLabel,
   type ProjectInfo, type ProgressEventCompleted,
 } from "../lib/api";
-import { ApiError, isCopyRefusal, isPackRefusal } from "../lib/apiError";
+import { ApiError, isCopyRefusal, isGameRefusal, isPackRefusal } from "../lib/apiError";
 import {
   canResumeFastWorkflow, createFastWorkflowReceipt, readFastWorkflowReceipt,
   hasUncertainWorkflowWrite, runFastWorkflow, writeFastWorkflowReceipt,
@@ -16,7 +16,7 @@ import { classifyInjectReport } from "../lib/injectOutcome";
 import { openProjectTransition } from "../lib/openProjectFlow";
 import { pivotDatabasePath, projectInfoAfterPivotOpen } from "../lib/pivot";
 import { otherTranslationTarget } from "../lib/projectTarget";
-import { qaIsAdvisoryKind } from "../lib/qaDashboard";
+import { openValidation, qaIsAdvisoryKind } from "../lib/qaDashboard";
 import { draftProjectKey } from "../lib/projectScope";
 import { invalidateProjectData, queryClient } from "../lib/queryClient";
 import { saveProjectLanguages } from "../lib/translationDefaults";
@@ -24,6 +24,9 @@ import { subscribeToJob } from "../lib/ws";
 import { useEditorStore } from "./editorStore";
 import { useProjectStore } from "./projectStore";
 import { useQueueStore } from "./queueStore";
+
+/** The injection writes texts with these issues; it refuses the others, also when the user ignored them. */
+const writableIssue = (kind: string) => qaIsAdvisoryKind(kind) || ["ExceedsCharLimit", "EmptyTranslation"].includes(kind);
 
 interface FastWorkflowStore {
   receipt: FastWorkflowReceipt | null;
@@ -335,8 +338,15 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
       await proveTranslationComplete(receipt);
       const report = await validate();
       assertScope(receipt);
-      const textIssues = report.validation.issues_found;
-      const counts = Object.entries(report.validation.by_kind);
+      // An issue that the user ignored does not count. But ignoring a text that the
+      // injection cannot write does not change that.
+      const { issues: found, ignored } = report.validation;
+      const validation = openValidation({
+        ...report.validation,
+        ignored: ignored?.filter(position => writableIssue(validationKindLabel(found[position].kind))),
+      });
+      const textIssues = validation.issues_found;
+      const counts = Object.entries(validation.by_kind);
       if (!Number.isSafeInteger(textIssues) || textIssues < 0 ||
         counts.some(([, count]) => !Number.isSafeInteger(count) || count < 0)) throw failure("validationFailed");
       const fontIssues = (report.font_issues?.length ?? 0) + report.fonts.filter(font => !font.has_full_coverage).length;
@@ -347,7 +357,7 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
       // inconsistent summary counts retain their blocking interpretation.
       if (fontIssues > 0 || advisory > textIssues || counts.reduce((sum, [, count]) => sum + count, 0) > textIssues ||
         textIssues - advisory > 0 || counts.some(([kind, count]) => count > 0 && !qaIsAdvisoryKind(kind)) ||
-        report.validation.issues.some(issue => !qaIsAdvisoryKind(validationKindLabel(issue.kind)))) {
+        validation.issues.some(issue => !qaIsAdvisoryKind(validationKindLabel(issue.kind)))) {
         throw failure("validationFailed");
       }
       const after = await readContentRevision(receipt);
@@ -380,7 +390,8 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
         ...(isCopy ? { require_binary_slot_fit: true } : {}),
       }).catch((error: unknown) => {
         const cancelled = error instanceof ApiError && error.key === "api.error.injectionCancelled";
-        if (cancelled || (isCopy && isCopyRefusal(error))) context.checkpoint({ writeStarted: false });
+        const refused = isCopy ? isCopyRefusal(error) : isGameRefusal(error);
+        if (cancelled || refused) context.checkpoint({ writeStarted: false });
         throw error;
       }).finally(() => {
         ended = true;
@@ -391,10 +402,12 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
       // Preserve the response before optional postflight reads can fail.
       context.checkpoint({ backupId, injectedRoot: reportedRoot });
       const refused = report.languages_failed?.[0];
-      if (isCopy && refused && !report.languages_processed.length) {
+      if (refused && !report.languages_processed.length) {
         // The original is untouched and an incomplete copy was removed.
-        context.checkpoint({ writeStarted: false });
-        throw new Error(refused[1]);
+        if (isCopy || isGameRefusal(new ApiError(refused[1]))) {
+          context.checkpoint({ writeStarted: false });
+          throw new Error(refused[1]);
+        }
       }
       if (classifyInjectReport(report) !== "success") throw failure("injectionFailed");
       const { root } = await recordingOf(receipt);
