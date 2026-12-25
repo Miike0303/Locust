@@ -25,15 +25,25 @@ export function showSourceColumnEnabled(value: unknown): boolean {
   return value !== false;
 }
 
+let stopFollowingSystem = () => {};
+
 export function applyAppearance(ui: AppearanceConfig | null | undefined): void {
   const root = document.documentElement;
   const theme = ui?.theme ?? "system";
-  root.classList.remove("dark", "light");
-  if (
-    theme === "dark" ||
-    (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches)
-  ) {
-    root.classList.add("dark");
+  const paint = (dark: boolean) => {
+    root.classList.remove("dark", "light");
+    if (dark) root.classList.add("dark");
+  };
+  stopFollowingSystem();
+  stopFollowingSystem = () => {};
+  if (theme === "system") {
+    const system = window.matchMedia("(prefers-color-scheme: dark)");
+    const follow = () => paint(system.matches);
+    system.addEventListener("change", follow);
+    stopFollowingSystem = () => system.removeEventListener("change", follow);
+    follow();
+  } else {
+    paint(theme === "dark");
   }
   const size = ui?.font_size;
   if (typeof size === "number" && Number.isFinite(size) && size > 0) {
