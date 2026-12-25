@@ -147,7 +147,7 @@ impl Database {
     }
 }
 
-fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     path.with_file_name(name)

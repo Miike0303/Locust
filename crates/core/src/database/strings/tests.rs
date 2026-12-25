@@ -3089,6 +3089,37 @@ fn translated_entry(id: &str, source: &str, file: &str, translation: &str) -> St
 }
 
 #[test]
+fn a_failed_pivot_leaves_no_file_and_can_be_repeated() {
+    let src = Database::open_in_memory().unwrap();
+    let row = translated_entry("a", "Hello", "data/Actors.json", "Hola");
+    src.save_entries(&[row]).unwrap();
+    let metadata = |value: &str| {
+        lock_connection(&src.conn)
+            .execute(
+                "INSERT OR REPLACE INTO project_metadata (key, value) VALUES ('broken', ?1)",
+                params![value],
+            )
+            .unwrap()
+    };
+    metadata("not json");
+    let dir = recording_tempdir();
+    let out = dir.path().join("pivoted.locust.db");
+    assert!(src.pivot_to(&out).is_err());
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    metadata("true");
+    assert_eq!(src.pivot_to(&out).unwrap().entries, 1);
+    // A file that was there before belongs to the user, however its path is written.
+    let mut same = out.clone().into_os_string();
+    same.push(std::path::MAIN_SEPARATOR_STR);
+    metadata("not json");
+    for path in [out.as_path(), Path::new(&same)] {
+        assert!(src.pivot_to(path).is_err());
+        assert!(out.exists(), "{}", path.display());
+    }
+}
+
+#[test]
 fn test_pivot_to_uses_translations_as_sources_and_skips_pending() {
     let src = Database::open_in_memory().unwrap();
     let mut done = translated_entry("a", "Hello", "data/Actors.json", "Hola");

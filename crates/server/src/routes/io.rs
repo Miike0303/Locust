@@ -219,7 +219,7 @@ pub(crate) async fn export_source_language(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ExportLanguageQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let _guard = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
+    let read = ProjectRead::begin(&state)?;
     if state.current_project.read().await.is_none() {
         return Err(err(StatusCode::BAD_REQUEST, "no project open"));
     }
@@ -228,7 +228,7 @@ pub(crate) async fn export_source_language(
         .db
         .resolve_export_source_lang(&query.lang, &config.default_source_lang)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(serde_json::json!({ "source_lang": source })))
+    read.finish(&state, Json(serde_json::json!({ "source_lang": source })))
 }
 
 // Call under the project reservation so the published identity and live
