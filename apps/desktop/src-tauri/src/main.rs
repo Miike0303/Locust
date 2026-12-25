@@ -222,13 +222,19 @@ fn main() {
             commands::get_glossary,
             commands::add_glossary_entry,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .unwrap_or_else(|error| {
             write_startup_note(&format!("Cannot run Locust desktop application: {error}"));
             std::process::exit(1);
+        })
+        // This never returns: the process ends right after `Exit`, also before a
+        // restart. The server ends with it; to join it could wait for its work.
+        .run(move |_, event| {
+            let backend = &backend;
+            if matches!(event, tauri::RunEvent::Exit)
+                && !backend.state.db.close(std::time::Duration::from_secs(3))
+            {
+                tracing::warn!("The project file is still in use while Locust closes");
+            }
         });
-    if let Err(error) = backend.shutdown() {
-        write_startup_note(&format!("Cannot stop the embedded server: {error:#}"));
-        std::process::exit(1);
-    }
 }

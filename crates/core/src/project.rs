@@ -954,15 +954,21 @@ fn update_project_with(
     }
 
     let project = folder_open_db_path_with(&path, config_dir, writable)?;
-    if project.try_exists()? {
-        return Err(LocustError::IoError(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "the new version already has a Locust project: \"{}\". Close Locust, move that \
-                 file to another folder and update again",
-                project.display()
-            ),
-        )));
+    // SQLite reads the log of another project into a new one with the same name.
+    for suffix in ["", "-wal", "-journal"] {
+        let mut file = project.as_os_str().to_os_string();
+        file.push(suffix);
+        let file = PathBuf::from(file);
+        if file.try_exists()? {
+            return Err(LocustError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "the new version already has a Locust project: \"{}\". Close Locust, move \
+                     that file to another folder and update again",
+                    file.display()
+                ),
+            )));
+        }
     }
     if let Some(parent) = project.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2251,6 +2257,26 @@ mod tests {
         );
         assert_eq!(std::fs::read(&other).unwrap(), before);
         assert_eq!(live.path(), PathBuf::from(":memory:"));
+    }
+
+    #[test]
+    fn an_update_never_joins_the_rest_of_another_project() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config = fixture.path().join("config");
+        let old = w10_game(fixture.path(), "Game 1", "hero\tHello");
+        let new = w10_game(fixture.path(), "Game 2", "hero\tHello");
+        let project = fixture.path().join("Game 1.locust.db");
+        save_folder_translation(&project, &old);
+        // SQLite would read it into any project with this name.
+        let rest = fixture.path().join("Game 2.locust.db-wal");
+        std::fs::write(&rest, b"saved work").unwrap();
+
+        let live = Database::open_in_memory().unwrap();
+        let error = update(&live, &config, &project, &old, &new).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains(&rest.display().to_string()), "{error}");
+        assert_eq!(std::fs::read(&rest).unwrap(), b"saved work");
+        assert!(!fixture.path().join("Game 2.locust.db").exists());
     }
 
     #[test]
