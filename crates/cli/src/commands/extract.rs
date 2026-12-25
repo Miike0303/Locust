@@ -190,8 +190,9 @@ fn warn_or_refuse_direct_injection(
     }
     anyhow::bail!(
         "{reason} Keep using the project database that injected it, restore the original \
-         first (`locust backups`, then `locust restore-backup <id>`), or pass --force to \
-         extract the translated files anyway."
+         first (`locust backups`, then `locust restore-backup <id>`, with `--dry-run` to see what \
+         it would replace, saved games included), or pass --force to extract the \
+         translated files anyway."
     )
 }
 

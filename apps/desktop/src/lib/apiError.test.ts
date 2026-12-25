@@ -835,7 +835,7 @@ for (const locale of ["en", "es"] as const) {
 	});
 	test(`a copy of a game with a Direct injection is explained in ${locale}`, () => {
 		setLocale(locale);
-		check('injection error: Replace copy refused: source file "game/script.rpy" is still owned by a Direct or unknown-mode injection. Restore the original backup first (locust backups, then locust restore-backup <id>), or use a fresh pristine game copy. To revise in place, use Direct with the project DB that recorded the injection. No new backup or output has been created.', locale === "es"
+		check('injection error: Replace copy refused: source file "game/script.rpy" is still owned by a Direct or unknown-mode injection. Restore the original backup first (locust backups, then locust restore-backup <id>, with --dry-run to see what it would replace, saved games included), or use a fresh pristine game copy. To revise in place, use Direct with the project DB that recorded the injection. No new backup or output has been created.', locale === "es"
 			? "Los archivos del juego ya tienen una inyección directa (por ejemplo, game/script.rpy), y una copia partiría del texto traducido. Para corregir la traducción, use Directo. Para crear una copia, restaure antes la copia de seguridad de esa inyección o abra una copia limpia del juego."
 			: "The files of the game already have a Direct injection (for example, game/script.rpy), and a copy would start from the translated text. To correct the translation, use Direct. To create a copy, first restore the backup of that injection or open a clean copy of the game.");
 	});
