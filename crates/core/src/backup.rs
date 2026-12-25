@@ -661,17 +661,26 @@ pub(crate) fn bounded_file_work<T: Sync, U: Send>(
     if workers == 1 {
         return items.iter().map(perform).collect();
     }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for worker in 0..workers {
-            let perform = &perform;
+            let (perform, failed) = (&perform, &failed);
             handles.push(scope.spawn(move || {
                 items
                     .iter()
                     .enumerate()
                     .skip(worker)
                     .step_by(workers)
-                    .map(|(index, item)| perform(item).map(|value| (index, value)))
+                    .take_while(|_| !failed.load(Ordering::Relaxed))
+                    .map(|(index, item)| match perform(item) {
+                        Ok(value) => Ok((index, value)),
+                        Err(error) => {
+                            failed.store(true, Ordering::Relaxed);
+                            Err(error)
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()
             }));
         }
@@ -1009,6 +1018,8 @@ impl BackupManager {
         let unfinished = UnfinishedBackup(Some(path.clone()));
         let payload = path.join("payload");
         fs::create_dir(&payload)?;
+        let mut copies = Vec::new();
+        let mut copy_bytes = 0u64;
         for (rel, entry) in &inventory {
             let dest = payload.join(rel);
             match entry {
@@ -1023,8 +1034,7 @@ impl BackupManager {
                         source.join(rel)
                     };
                     checked_absolute(&src)?;
-                    let mut input = fs::File::open(src)?;
-                    let permissions = input.metadata()?.permissions();
+                    let permissions = fs::metadata(&src)?.permissions();
                     if let Some(paths) = candidates.get(&(*size, sha256.clone())) {
                         if try_link_payload(
                             paths,
@@ -1037,19 +1047,25 @@ impl BackupManager {
                             continue;
                         }
                     }
-                    // Payloads are immutable once published. In particular,
-                    // create_new must never open an existing hard link to write.
-                    let mut output = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&dest)?;
-                    std::io::copy(&mut input, &mut output)?;
-                    output.sync_all()?;
-                    drop(output);
-                    fs::set_permissions(&dest, permissions)?;
+                    copy_bytes = copy_bytes.saturating_add(*size);
+                    copies.push((src, dest));
                 }
             }
         }
+        let workers = file_worker_count(copies.len(), copy_bytes);
+        bounded_file_work(&copies, workers, |(src, dest)| {
+            checked_absolute(src)?;
+            let mut input = fs::File::open(src)?;
+            let permissions = input.metadata()?.permissions();
+            // Payloads are immutable once published. In particular,
+            // create_new must never open an existing hard link to write.
+            let mut output = OpenOptions::new().write(true).create_new(true).open(dest)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+            drop(output);
+            fs::set_permissions(dest, permissions)?;
+            Ok(())
+        })?;
         let source_after = if kind == SourceKind::Directory {
             scan_source(&source)?
         } else {
@@ -3527,6 +3543,57 @@ mod tests {
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert_eq!(file_worker_count(20, 7 * 1024 * 1024), 1);
         assert_eq!(file_worker_count(20, 8 * 1024 * 1024), 4);
+    }
+
+    #[test]
+    fn a_failure_stops_the_other_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let done = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..4000).collect();
+        let result = bounded_file_work(&items, 4, |index| {
+            if *index == 0 {
+                return Err(failure("injected worker failure"));
+            }
+            done.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(done.load(Ordering::SeqCst) < 2000);
+    }
+
+    #[test]
+    #[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
+    fn a_large_backup_has_every_file_and_its_permissions() {
+        let game = tempdir();
+        let store = tempdir();
+        let content = |index: usize| vec![index as u8; 1024 * 1024 + index];
+        for index in 0..12 {
+            let file = game.path().join(format!("data/{}/{index}.bin", index % 3));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, content(index)).unwrap();
+        }
+        let locked = game.path().join("data/1/4.bin");
+        let mut permissions = fs::metadata(&locked).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&locked, permissions.clone()).unwrap();
+        let manager = BackupManager::new(store.path().to_owned());
+        let entry = manager.create_backup(game.path()).unwrap();
+        let payload = store.path().join(&entry.id).join("payload");
+        for index in 0..12 {
+            let copy = payload.join(format!("data/{}/{index}.bin", index % 3));
+            assert_eq!(fs::read(&copy).unwrap(), content(index), "{index}");
+            assert_eq!(
+                fs::metadata(copy).unwrap().permissions().readonly(),
+                index == 4
+            );
+        }
+        #[cfg(windows)]
+        for file in [locked, payload.join("data/1/4.bin")] {
+            // So that the temporary folders can be removed.
+            permissions.set_readonly(false);
+            fs::set_permissions(file, permissions.clone()).unwrap();
+        }
     }
 
     #[test]

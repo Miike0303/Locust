@@ -6,7 +6,7 @@
 //! costs a full work copy plus changed-file originals, in addition to the legacy
 //! user backup. No hardlinks are used. Recovery never writes a project database.
 use crate::{
-    backup::BackupManager,
+    backup::{bounded_file_work, file_worker_count, BackupManager},
     database::sha256_file,
     error::{LocustError, Result},
     extraction::InjectionReport,
@@ -1511,6 +1511,8 @@ pub fn status(game_path: &Path) -> Result<InjectionStatus> {
 
 fn inventory(root: &Path, selection: &Path, skip_recovery: bool) -> Result<Inventory> {
     let mut result = Inventory::default();
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
     for item in walkdir::WalkDir::new(selection)
         .follow_links(false)
         .into_iter()
@@ -1541,7 +1543,9 @@ fn inventory(root: &Path, selection: &Path, skip_recovery: bool) -> Result<Inven
         let rel = safe_game_rel(&key)?;
         ensure_no_links(root, &rel)?;
         if item.file_type().is_file() {
-            result.files.insert(key, fingerprint(item.path())?);
+            let size = item.metadata().map_err(|e| error(e.to_string()))?.len();
+            bytes = bytes.saturating_add(size);
+            files.push((key, rel));
         } else if item.file_type().is_dir() {
             result.dirs.insert(key);
         } else {
@@ -1550,10 +1554,21 @@ fn inventory(root: &Path, selection: &Path, skip_recovery: bool) -> Result<Inven
                 item.path().display()
             )));
         }
-        if result.files.len() + result.dirs.len() > MAX_FILES {
+        if files.len() + result.dirs.len() > MAX_FILES {
             return Err(error("injection inventory exceeds file limit"));
         }
     }
+    let workers = file_worker_count(files.len(), bytes);
+    let prints = bounded_file_work(&files, workers, |(_, rel)| {
+        // Again, directly before the file is opened.
+        ensure_no_links(root, rel)?;
+        fingerprint(&root.join(rel))
+    })?;
+    result.files = files
+        .into_iter()
+        .zip(prints)
+        .map(|((key, _), print)| (key, print))
+        .collect();
     Ok(result)
 }
 
@@ -2234,13 +2249,21 @@ fn prepare(
     for dir in &before.dirs {
         fs::create_dir_all(work.join(safe_game_rel(dir)?))?;
     }
+    let mut copies = Vec::new();
+    let mut bytes = 0u64;
     for (path, value) in &before.files {
         let rel = safe_game_rel(path)?;
         if let Some(parent) = work.join(&rel).parent() {
             fs::create_dir_all(parent)?;
         }
-        copy_verified(&operation.root.join(&rel), &work.join(&rel), value)?;
+        bytes = bytes.saturating_add(value.size);
+        copies.push((rel, value));
     }
+    let workers = file_worker_count(copies.len(), bytes);
+    bounded_file_work(&copies, workers, |(rel, value)| {
+        ensure_no_links(&operation.root, rel)?;
+        copy_verified(&operation.root.join(rel), &work.join(rel), value)
+    })?;
     let selected_copy = if selected.is_file() {
         work.join(selected.file_name().unwrap())
     } else {
@@ -2572,6 +2595,23 @@ mod tests;
 mod prepared_file_tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn a_large_inventory_names_every_file_with_its_own_hash() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("data")).unwrap();
+        for index in 0..10_u8 {
+            let bytes = vec![index; 1024 * 1024 + usize::from(index)];
+            fs::write(root.join(format!("data/{index}.bin")), bytes).unwrap();
+        }
+        let found = inventory(&root, &root, true).unwrap();
+        assert_eq!(found.dirs.len(), 1);
+        assert_eq!(found.files.len(), 10);
+        for (name, print) in &found.files {
+            assert_eq!(*print, fingerprint(&root.join(name)).unwrap(), "{name}");
+        }
+    }
 
     #[test]
     fn registration_recording_failure_restores_files_and_preserves_database() {
