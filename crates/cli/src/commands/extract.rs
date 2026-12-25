@@ -247,8 +247,13 @@ fn cmd_extract_with_registry(
     let extraction_warnings = extraction.bounded_warnings();
     let entries = extraction.entries;
     let total = entries.len();
+    let kind = if extraction.complete {
+        ""
+    } else {
+        "partial extraction: "
+    };
     for warning in &extraction_warnings {
-        eprintln!("warning: partial extraction: {warning}");
+        eprintln!("warning: {kind}{warning}");
     }
 
     let db_path = output.unwrap_or_else(|| {

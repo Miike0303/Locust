@@ -111,6 +111,10 @@ const SPANISH_ONLY_EXACT: Record<string, MessageKey> = {
 	"injection error: translation cannot be encoded as Shift-JIS for the declared YU-RIS quoted literal; injection is refused before backup or output; the original game and saved translation remain unchanged":
 		"api.error.yurisEncodingRefused",
 	"unsupported format: format not detected": "api.error.gameFormatUndetected",
+	"the texts of this game are inside its encrypted archive; unpack it into the game folder and move the archive out":
+		"api.error.encryptedArchive",
+	"unsupported format: the texts of this game are inside its encrypted archive; unpack it into the game folder and move the archive out":
+		"api.error.encryptedArchive",
 	"patch error: selected backup does not match the recorded injection; reopen Pack to use its original backup":
 		"api.error.packBackupMismatch",
 	"parse error in xliff: XLIFF parse error: empty or incomplete XLIFF document":

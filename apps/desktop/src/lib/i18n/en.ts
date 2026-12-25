@@ -1654,6 +1654,7 @@ export const en = {
   "api.error.noStrings": "No strings in this project — open a game and extract first.",
   "api.error.importEmpty": "The import file is empty.",
   "api.error.gameFormatUndetected": "Could not detect the game format. Check the selected game folder or file, or select the format manually.",
+  "api.error.encryptedArchive": "The texts of this game are inside its encrypted archive (Game.rgss3a, .rgss2a or .rgssad). Unpack it into the game folder with another tool, move the archive out of the folder, and open the game again.",
   "api.error.pivotOutputExists": "A file already exists at the pivot destination. Choose another name or location for the new database.",
   "api.error.invalidProjectDatabase": "The selected file is not a valid Locust project database. Select the project's .locust.db file.",
   "api.error.patchManifestCorrupt": "The patch manifest is damaged or invalid. Download the patch again or request a valid copy from its author.",
