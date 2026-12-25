@@ -789,7 +789,7 @@ impl RenPyPlugin {
                 ),
             });
         }
-        locust_core::patch::diskspace::ensure_free_space(
+        locust_core::patch::diskspace::ensure_room(
             temp_dir,
             declared_total,
             "extracting the RPA archive",
@@ -7634,7 +7634,7 @@ mod tests {
         )
         .unwrap();
         {
-            let _forced = ForcedSpace::set(gib - 1, 10 * gib);
+            let _forced = ForcedSpace::set(10, 10 * gib);
             let error = RenPyPlugin::new()
                 .extract_with_diagnostics(&archive)
                 .expect_err("a full volume must refuse extraction");
@@ -7643,8 +7643,8 @@ mod tests {
                 "{error}"
             );
         }
-        // The same archive extracts normally when there is room.
-        let _forced = ForcedSpace::set(10 * gib, 100 * gib);
+        // A few scripts need little room, also on a large disk that is nearly full.
+        let _forced = ForcedSpace::set(gib / 10, 1000 * gib);
         assert!(RenPyPlugin::new()
             .extract_with_diagnostics(&archive)
             .is_ok());

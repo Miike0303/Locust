@@ -59,15 +59,27 @@ impl GrowthGuard {
 
 /// Pure decision, so the rule is testable without a full disk.
 pub fn check_space(what: &str, needed: u64, free: u64, volume_total: u64) -> Result<()> {
-    let reserve = reserve_for(volume_total);
-    let required = needed.saturating_add(reserve);
-    if free < required {
+    with_reserve(what, needed, reserve_for(volume_total), free)
+}
+
+fn with_reserve(what: &str, needed: u64, reserve: u64, free: u64) -> Result<()> {
+    if free < needed.saturating_add(reserve) {
         return Err(LocustError::PatchError(format!(
             "not enough free disk space for {what}: {needed} bytes needed plus a {reserve} byte \
              reserve, but only {free} bytes are free on the target volume"
         )));
     }
     Ok(())
+}
+
+/// Like [`ensure_free_space`], for copies of the user's own files. Their size is
+/// known, so the reserve is only as much again, up to 1 GiB: a small game does not
+/// need gigabytes of free space.
+pub fn ensure_room(path: &Path, needed: u64, what: &str) -> Result<()> {
+    match volume_space(path) {
+        Some((free, _)) => with_reserve(what, needed, needed.min(MIN_RESERVE_BYTES), free),
+        None => Ok(()),
+    }
 }
 
 /// `(free, total)` bytes of the volume holding `path`, or `None` when the
@@ -270,6 +282,21 @@ pub(crate) mod tests {
         // Small volume: the 1 GiB floor applies.
         assert!(check_space("x", GIB, 2 * GIB, 10 * GIB).is_ok());
         assert!(check_space("x", GIB, 2 * GIB - 1, 10 * GIB).is_err());
+    }
+
+    #[test]
+    fn space_for_a_copy_keeps_as_much_again_up_to_one_gib() {
+        let room = |needed: u64, free: u64| {
+            let _forced = ForcedSpace::set(free, 100 * GIB);
+            ensure_room(Path::new("."), needed, "x")
+        };
+        // Half a gigabyte is enough for a small game.
+        assert!(room(GIB / 4, GIB / 2).is_ok());
+        assert!(room(GIB / 4, GIB / 2 - 1).is_err());
+        assert!(room(60 * GIB, 61 * GIB).is_ok());
+        let error = room(60 * GIB, 61 * GIB - 1).unwrap_err();
+        assert!(error.to_string().contains("not enough free disk space"));
+        assert!(room(0, 0).is_ok());
     }
 
     #[cfg(windows)]

@@ -1723,6 +1723,7 @@ export const en = {
   "api.error.copyOfInjected": "The files of the game already have a Direct injection (for example, {file}), and a copy would start from the translated text. To correct the translation, use Direct. To create a copy, first restore the backup of that injection or open a clean copy of the game.",
   "api.error.copyInsideGame": "The output folder is inside the game. Choose a folder outside it, for example the one that contains the game.",
   "api.error.patchFilesChanged": "{count} file(s) changed after the patch was installed, as after an update of the game: {files}. Nothing was changed. Force puts back the files from before the patch. If the game was updated, let its store check the files afterwards, or install the new version again.",
+  "api.error.diskSpaceIn": "There is not enough free disk space for {path}: {needed} GB are needed and {free} GB are free.",
   "api.error.diskSpace": "There is not enough free disk space: {needed} GB are needed and {free} GB are free.",
   "api.error.gamePathMustExist": "The game path must be an existing game folder or file.",
   "api.error.poMalformedString": "Invalid quoted text in the PO file, line {line}. Check the opening and closing quotation marks.",
