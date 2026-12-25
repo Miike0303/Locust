@@ -21,7 +21,7 @@ import {
 	MODAL_HEADER_CLASS, modalPanelClass, useModalA11y,
 } from "../lib/modalA11y";
 import { formatProviderOptionLabel, resolveProviderReadiness } from "../lib/providerReadiness";
-import { detectSourceLanguage } from "../lib/translationDefaults";
+import { detectSourceLanguage, readProjectLanguages } from "../lib/translationDefaults";
 import { draftProjectKey } from "../stores/draftStore";
 import { useFastWorkflowStore } from "../stores/fastWorkflowStore";
 
@@ -97,8 +97,10 @@ export function FastWorkflowView({ receipt, isRunning, cancelRequested = false, 
 }
 
 export function initialOptions(project: ProjectInfo, samples: readonly string[], locale: string): FastWorkflowOptions {
-	const sourceLang = detectSourceLanguage(samples) ?? "auto";
-	const targetLang = sourceLang === locale ? (locale === "en" ? "es" : "en") : locale;
+	const own = readProjectLanguages(draftProjectKey(project));
+	const sourceLang = own?.source ?? detectSourceLanguage(samples) ?? "auto";
+	const targetLang = own && own.target !== sourceLang ? own.target
+		: sourceLang === locale ? (locale === "en" ? "es" : "en") : locale;
 	const base = project.path.replace(/[\\/]+$/, "");
 	const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 	return {

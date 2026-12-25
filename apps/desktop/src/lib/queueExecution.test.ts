@@ -39,6 +39,8 @@ registerHooks({
         export async function resumeProject(){throw new Error('plain fixture must not resume');}
         export async function openProject(path){h.calls.push('open');h.onOpen();return {project_path:path,project_name:'Fixture',format_id:'test',total_strings:3,supported_modes:[],database_path:'fixture.db',extraction_warnings:[]};}
         export async function openProjectDb(db,path,format){h.calls.push('open-db:'+[db,path,format].join('|'));return {project_path:path,project_name:'Saved',format_id:format,total_strings:3,supported_modes:[],database_path:db,extraction_warnings:[]};}
+        export async function getStats(){return {total:3,pending:3,translated:0,reviewed:0,approved:0,error:0};}
+        export async function getTranslationRuns(){return [];}
         export async function startTranslation(){h.calls.push('start');return h.start();}
         export async function cancelTranslation(id){h.calls.push('cancel');h.cancelledIds.push(id);}
         export async function validate(){h.calls.push('validate');return {validation:{issues_found:0}};}`,
