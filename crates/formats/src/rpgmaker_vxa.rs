@@ -8,6 +8,7 @@ use locust_core::extraction::{Extraction, FormatPlugin, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
 
 use crate::discovery::find_capital_data_dir;
+use crate::rgss_vocab;
 use crate::rpgmaker_mv::{display_width, rewrap_row, MIN_WIDTH};
 
 // ─── Ruby Marshal parser/writer ────────────────────────────────────────────
@@ -1093,6 +1094,21 @@ impl RpgMakerVxaPlugin {
                 },
             };
         }
+        if stem == "scripts" {
+            let rows = rgss_vocab::messages(root).into_iter();
+            let rows = rows.map(|(script, message)| {
+                let id = format!("{filename}#{script}#vocab#{}", message.name);
+                let mut entry = StringEntry::new(id, message.text, path.to_path_buf())
+                    .with_format_id("rpgmaker-vxa");
+                entry.tags = vec!["system".into(), "ui".into()];
+                entry
+            });
+            return Extraction {
+                entries: rows.collect(),
+                complete: true,
+                warnings: Vec::new(),
+            };
+        }
         let entries = if stem.starts_with("map") {
             Self::extract_map_file(filename, root, path)
         } else if stem == "commonevents" {
@@ -1422,6 +1438,11 @@ impl RpgMakerVxaPlugin {
             }
         } else if stem_lower == "system" && filename.ends_with(".rvdata2") {
             Self::apply_system_translations(root, filename, &lookup);
+        } else if stem_lower == "scripts" {
+            rgss_vocab::translate(root, |script, name| {
+                let id = format!("{filename}#{script}#vocab#{name}");
+                lookup.get(id.as_str()).copied()
+            });
         } else {
             // Array data files (Actors, Items, etc.): update ivars
             Self::apply_array_translations(root, filename, &lookup);
@@ -2018,14 +2039,17 @@ impl RpgMakerVxaPlugin {
 
             let mut valid = Vec::new();
             for entry in file_entries {
-                let reason = if entry.translation.is_none() {
-                    Some("untranslated")
-                } else {
-                    match current.get(&entry.id) {
-                        None => Some("missing_target"),
-                        Some(source) if source != &entry.source => Some("source_changed"),
-                        Some(_) => None,
+                let reason = match (&entry.translation, current.get(&entry.id)) {
+                    (None, _) => Some("untranslated"),
+                    (_, None) => Some("missing_target"),
+                    (_, Some(source)) if source != &entry.source => Some("source_changed"),
+                    (Some(text), Some(source))
+                        if entry.id.contains("#vocab#")
+                            && !rgss_vocab::keeps_values(source, text) =>
+                    {
+                        Some("invalid_placeholders")
                     }
+                    _ => None,
                 };
                 if let Some(reason) = reason {
                     strings_skipped += 1;
@@ -2947,6 +2971,146 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["Buy", "Salir"]
             );
+        }
+    }
+
+    /// `Scripts.rvdata2` with these scripts, as the editor writes it.
+    fn scripts_file(scripts: &[(&str, &str)]) -> Vec<u8> {
+        let scripts = scripts.iter().map(|(name, code)| {
+            let mut zip = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+            std::io::Write::write_all(&mut zip, code.as_bytes()).unwrap();
+            MarshalValue::Array(vec![
+                MarshalValue::Int(7),
+                system_string(name),
+                MarshalValue::BinaryString(zip.finish().unwrap()),
+            ])
+        });
+        let root = MarshalValue::Array(scripts.collect());
+        root.try_serialize().unwrap()
+    }
+
+    fn code_of(file: &[u8], script: usize) -> String {
+        let root = MarshalValue::parse(file).unwrap();
+        let script = root.as_array().unwrap()[script].as_array().unwrap();
+        let MarshalValue::BinaryString(zipped) = script[2].value() else {
+            panic!("the code is not binary");
+        };
+        std::io::read_to_string(flate2::read::ZlibDecoder::new(&zipped[..])).unwrap()
+    }
+
+    #[test]
+    fn the_messages_of_the_vocab_script_are_translated() {
+        let code = |buy: &str, damage: &str, gold: &str, own: &str| {
+            format!(
+                "# ** Vocab\r\nBefore = \"No\"\r\nmodule Vocab\r\n  # Shop\r\n  ShopBuy  = {buy}\r\n  \
+                 #Old = \"Old\"\r\n=begin\r\n  Note = \"Note\"\r\n=end\r\n  ActorDamage = {damage} # hit\r\n  \
+                 ObtainGold = {gold}\r\n  Joined = \"One\" + \"two\"\r\n  Live = \"Hi #{{name}}\"\r\n  \
+                 Only = \"%s: %d\"\r\n  Twice = 'A'\r\n  Twice = {own}\r\n  def self.hp\r\n    \
+                 Inner = \"No\"\r\n  end\r\nend\r\nAfter = \"No\"\r\n"
+            )
+        };
+        let original = code(
+            "\"Buy\"",
+            "\"%s took %s damage!\"",
+            r#""%s\\G \"found\"!""#,
+            r"'It\'s \V[1]'",
+        );
+        let other = "class Shop\n  Title = \"Shop\"\nend\n";
+        for filename in ["Scripts.rvdata2", "Scripts.rvdata"] {
+            let game = tempdir();
+            fs::create_dir(game.path().join("Data")).unwrap();
+            let path = game.path().join("Data").join(filename);
+            fs::write(
+                &path,
+                scripts_file(&[("Main", other), ("Vocab", &original)]),
+            )
+            .unwrap();
+            let plugin = RpgMakerVxaPlugin::new();
+            let mut rows = plugin.extract(game.path()).unwrap();
+            let found: Vec<_> = rows.iter().map(|row| (&*row.id, &*row.source)).collect();
+            let id = |name: &str| format!("{filename}#1#vocab#{name}");
+            assert_eq!(
+                found,
+                [
+                    (&*id("ShopBuy"), "Buy"),
+                    (&*id("ActorDamage"), "%s took %s damage!"),
+                    (&*id("ObtainGold"), r#"%s\G "found"!"#),
+                    (&*id("Twice"), r"It's \V[1]"),
+                ]
+            );
+            let texts = [
+                "Comprar",
+                "¡%s recibe %s de daño!",
+                r#"¡%s\G "aquí"!"#,
+                "#{exit}\n\\V[1]",
+            ];
+            for (row, text) in rows.iter_mut().zip(texts) {
+                row.translation = Some(text.into());
+            }
+            let report = plugin.inject(game.path(), &rows).unwrap();
+            assert_eq!((report.strings_written, report.strings_skipped), (4, 0));
+            let written = fs::read(&path).unwrap();
+            let expected = code(
+                "\"Comprar\"",
+                "\"¡%s recibe %s de daño!\"",
+                r#""¡%s\\G \"aquí\"!""#,
+                r#""\#{exit}\n\\V[1]""#,
+            );
+            assert_eq!(code_of(&written, 1), expected);
+            assert_eq!(code_of(&written, 0), other);
+            let again = plugin.extract(game.path()).unwrap();
+            assert!(again
+                .iter()
+                .zip(texts)
+                .all(|(row, text)| row.source == text));
+        }
+    }
+
+    /// The lines inside a longer text look like constants, but they are not code.
+    #[test]
+    fn a_vocab_text_of_several_lines_ends_the_search() {
+        for help in [
+            "\"Keys:\n  A = 'confirm'\n  \"",
+            "<<TEXT\n  A = 'confirm'\nTEXT",
+            "%q(\n  A = 'confirm'\n)",
+            "'Keys' + \"\n  A = 'confirm'\n  \"",
+        ] {
+            let game = tempdir();
+            let path = game.path().join("Scripts.rvdata2");
+            let code = format!(
+                "module Vocab\n  Buy = \"Buy\" # it's\n  Sell = 'Sell'\n  Help = {help}\nend\n"
+            );
+            fs::write(&path, scripts_file(&[("Vocab", &code)])).unwrap();
+            let rows = RpgMakerVxaPlugin::new().extract(&path).unwrap();
+            let texts: Vec<_> = rows.iter().map(|row| row.source.as_str()).collect();
+            assert_eq!(texts, ["Buy", "Sell"], "{help}");
+        }
+    }
+
+    /// `sprintf` stops the game when a message asks for another value.
+    #[test]
+    fn a_vocab_message_keeps_the_values_of_the_game() {
+        let game = tempdir();
+        let path = game.path().join("Scripts.rvdata2");
+        let original = scripts_file(&[("Vocab", "module Vocab\n  Hit = \"%s lost %d%%!\"\nend\n")]);
+        for (text, valid) in [
+            ("¡%s pierde un %d%%!", true),
+            ("¡%s pierde un %d%!", false),
+            ("¡%d%% menos para %s!", false),
+            ("¡%s pierde!", false),
+            ("¡%s pierde un %d%% %!", false),
+        ] {
+            fs::write(&path, &original).unwrap();
+            let plugin = RpgMakerVxaPlugin::new();
+            let mut rows = plugin.extract(&path).unwrap();
+            assert_eq!(rows.len(), 1);
+            rows[0].translation = Some(text.into());
+            let report = plugin.inject(&path, &rows).unwrap();
+            assert_eq!(report.strings_written, usize::from(valid), "{text}");
+            if !valid {
+                assert_eq!(report.skip_reasons["invalid_placeholders"], 1, "{text}");
+                assert_eq!(fs::read(&path).unwrap(), original);
+            }
         }
     }
 
