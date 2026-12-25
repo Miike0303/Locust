@@ -213,14 +213,25 @@ fn cli_can_list_and_restore_an_injection_backup() {
     let listed_game = std::path::Path::new(fields[1]).canonicalize().unwrap();
     assert_eq!(listed_game, game.canonicalize().unwrap(), "{listed}");
 
-    assert_cmd::Command::cargo_bin("locust")
+    let restored = assert_cmd::Command::cargo_bin("locust")
         .unwrap()
         .env("LOCUST_DATA_DIR", root.path().join("profile"))
         .env("LOCUST_BACKUP_ROOT", &backup_root)
         .args(["restore-backup", &backup.id])
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .stdout
+        .clone();
     assert_eq!(std::fs::read(script).unwrap(), b"original");
+    let restored = String::from_utf8(restored).unwrap();
+    assert!(
+        restored.contains(
+            "1 file(s) had changed after the backup without an injection, as after an update of \
+             the game. Their old version is back:\n  script.rpy\n"
+        ),
+        "{restored}"
+    );
 }
 
 #[test]
