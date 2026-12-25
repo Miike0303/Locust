@@ -16,6 +16,9 @@ struct Fixture {
 fn row(id: &str, source: &str, target: Option<&str>) -> StringEntry {
     let mut row = StringEntry::new(id, source, "story.rpy".into());
     row.translation = target.map(str::to_owned);
+    if target.is_some_and(|text| !text.trim().is_empty()) {
+        row.status = StringStatus::Translated;
+    }
     row.context = Some("Synthetic context".into());
     row.tags = vec!["dialogue".into()];
     row.char_limit = Some(200);

@@ -613,7 +613,10 @@ async fn legacy_raw_import_still_applies_without_preview_and_confirmations_keep_
             .unwrap();
         let (base, server) = start_test_server(state.clone()).await;
         let client = client();
-        let content = catalog_rows(format, &[confirm]);
+        // The translator accepted it: a pending row exports as unfinished.
+        let mut accepted = confirm;
+        accepted.status = StringStatus::Translated;
+        let content = catalog_rows(format, &[accepted]);
         let plan = preview(&client, &base, format, &content, true).await;
         assert_eq!(plan["imported"], 1);
         assert_eq!(plan["unchanged"], 0);

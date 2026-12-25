@@ -245,7 +245,8 @@ though hex could physically transport them. No Unicode normalization occurs.
 
 ### Stale provenance is not approval
 
-Export emits `x-locust-needs-review=true` whenever the row contains the existing
+Export emits `x-locust-needs-review=true` for a pending row that has a text (its
+reviewer set it back), and whenever the row contains the existing
 stale-translation metadata key, regardless of its stored value. The old target
 text remains visible for review. Import retains that marker as `needs_review`;
 the adapter skips it even if its target text was edited. Empty targets also skip.

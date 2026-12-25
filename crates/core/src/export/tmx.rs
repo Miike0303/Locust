@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     error::{LocustError, Result},
-    models::{StringEntry, STALE_TRANSLATION_METADATA_KEY},
+    models::StringEntry,
 };
 use quick_xml::{events::BytesStart, events::Event, Reader};
 use std::collections::{BTreeMap, HashSet};
@@ -102,7 +102,7 @@ pub fn export_tmx(entries: &[StringEntry], source_lang: &str, target_lang: &str)
                 }
                 other => other,
             })?;
-        let review = if entry.metadata.contains_key(STALE_TRANSLATION_METADATA_KEY) {
+        let review = if super::needs_review(entry) {
             "<prop type=\"x-locust-needs-review\">true</prop>"
         } else {
             ""

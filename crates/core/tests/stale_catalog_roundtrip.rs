@@ -1,8 +1,9 @@
 use locust_core::{
     database::Database,
     export::{
-        export_po, export_xliff, import_counts_after_batch, import_po, import_xliff,
-        po_entries_for_batch, xliff_units_for_batch, ImportedTranslation,
+        export_po, export_tmx, export_xliff, import_counts_after_batch, import_po, import_tmx,
+        import_xliff, po_entries_for_batch, tmx_units_for_batch, xliff_units_for_batch,
+        ImportedTranslation,
     },
     models::{StringEntry, StringStatus, STALE_TRANSLATION_METADATA_KEY},
 };
@@ -302,11 +303,40 @@ fn xliff_unfinished_targets_are_skipped_without_leaking_state() {
     }
 }
 
+/// "Pending" keeps the text of a translation that somebody rejected. The file must
+/// not bring it back as finished when nobody touched that row.
+#[tokio::test]
+async fn a_row_set_back_to_pending_is_not_confirmed_by_its_own_export() {
+    let db = Database::open_in_memory().unwrap();
+    let mut entry = StringEntry::new("a", "Hello", "story.json".into());
+    entry.translation = Some("Hola".into());
+    entry.status = StringStatus::Translated;
+    db.save_entries(&[entry]).unwrap();
+    db.update_entry_status("a", StringStatus::Pending)
+        .await
+        .unwrap();
+    let rejected = [db.get_entry("a").unwrap().unwrap()];
+    assert_eq!(rejected[0].translation.as_deref(), Some("Hola"));
+
+    let tmx = export_tmx(&rejected, "en", "es").unwrap();
+    let units = import_tmx(&tmx, "en", "es").unwrap();
+    for (updates, skipped) in [
+        Catalog::Po.parse(&Catalog::Po.export(&rejected)),
+        Catalog::Xliff.parse(&Catalog::Xliff.export(&rejected)),
+        tmx_units_for_batch(&units),
+    ] {
+        assert_eq!((updates.len(), skipped), (0, 1));
+    }
+    let po = Catalog::Po.export(&rejected);
+    assert!(po.contains("msgstr \"Hola\""), "{po}");
+}
+
 fn non_stale_fixture() -> Vec<StringEntry> {
     let mut translated =
         StringEntry::new("story#0#message", "Hello & \"world\"", "story.json".into());
     translated.context = Some("greeting".into());
     translated.translation = Some("Hola <mundo>\n".into());
+    translated.status = StringStatus::Translated;
     translated
         .metadata
         .insert("custom".into(), serde_json::json!(true));

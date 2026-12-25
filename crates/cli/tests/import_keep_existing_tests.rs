@@ -57,13 +57,14 @@ fn import(
 }
 
 fn write_catalog(input: &Path, format: &str, entries: &[StringEntry]) {
-    // A translator's catalog carries no project metadata; stale markers on the
-    // fixtures describe DB state and would otherwise export as fuzzy entries.
+    // A translator's catalog carries no project state; stale markers and pending
+    // rows of the fixtures would otherwise export as fuzzy entries.
     let entries: Vec<StringEntry> = entries
         .iter()
         .cloned()
         .map(|mut entry| {
             entry.metadata.clear();
+            entry.status = StringStatus::Translated;
             entry
         })
         .collect();
