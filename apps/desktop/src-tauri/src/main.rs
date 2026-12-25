@@ -6,6 +6,7 @@ use anyhow::Context;
 use human_panic::setup_panic;
 use tauri_plugin_dialog::DialogExt;
 
+mod close_guard;
 mod commands;
 mod self_test;
 
@@ -184,7 +185,10 @@ fn main() {
         .plugin(tauri_plugin_process::init())
         .manage(commands::AppStateWrapper(backend.state.clone()))
         .manage(commands::ServerPort(backend.port))
+        .manage(close_guard::CloseGuard::default())
+        .on_window_event(close_guard::on_window_event)
         .invoke_handler(tauri::generate_handler![
+            close_guard::set_shell_language,
             commands::get_server_port,
             commands::text_fit,
             commands::preflight_project_open,
