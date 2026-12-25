@@ -1058,7 +1058,7 @@ test("actual adapter saves inject baseline before its write and packs with fast 
     writeIntentSeen = true;
     assert.deepEqual(params, {
       project_path: project.path, format_id: "renpy", mode: undefined,
-      direct: true, languages: ["es"], output_dir: undefined,
+      direct: true, languages: ["es"],
     });
     return { mode: "direct", languages_processed: ["es"], languages_failed: [], backup_id: "backup", pristine_backup_id: "exact-pristine", strings_written: 4, reports: {} };
   };
@@ -1091,7 +1091,7 @@ for (const mode of ["add", "replace"] as const) for (const originals of [true, f
     const injectArgs = transport.calls.find(([name]) => name === "inject")![1];
     assert.equal(injectArgs.mode, mode);
     assert.equal(injectArgs.direct, false);
-    assert.equal(injectArgs.output_dir, receipt.options.outputDir);
+    assert.equal(injectArgs.output_dir, mode === "replace" ? receipt.options.outputDir : undefined, "Add writes into the game");
     assert.equal(injectArgs.require_binary_slot_fit, mode === "replace" ? true : undefined);
     const packArgs = transport.calls.find(([name]) => name === "patchPack")![1];
     assert.equal(packArgs.game_path, root);
@@ -1110,12 +1110,46 @@ for (const report of [
     resetTransport();
     transport.responses.inject = { ...report, backup_id: "backup", mode: "direct", reports: {} };
     const { result } = await run(directReceipt("inject"), fastWorkflowAdapter);
-    assert.equal(result.error, "fastWorkflow.injectionFailed");
+    assert.equal(result.error, report.languages_processed.length ? "fastWorkflow.injectionFailed" : "failed");
     assert.equal(stage(result, "inject").status, "failed");
     assert.ok(!transport.calls.some(([name]) => name === "patchPack"));
-    assert.equal(hasUncertainWorkflowWrite(result), true);
+    assert.equal(hasUncertainWorkflowWrite(result), false, "the game has no new injection");
   });
 }
+
+test("both spellings of a Windows path are the same game", async () => {
+  for (const [plain, long] of [["C:\\Games\\Fixture", "\\\\?\\C:\\Games\\Fixture"], ["\\\\server\\games", "\\\\?\\UNC\\server\\games"]]) {
+    for (const mode of ["direct", "add"] as const) {
+      resetTransport();
+      transport.responses.getInjectionStatus = { game_root: long, pending: null, applied: [] };
+      transport.responses.inject = { mode, languages_processed: ["es"], languages_failed: [], backup_id: "backup", strings_written: 4, reports: {}, ...(mode === "add" ? { injected_roots: { es: long } } : {}) };
+      transport.responses.getPatchRecordings = { languages: ["es"], roots: { es: plain } };
+      const receipt = directReceipt("inject");
+      receipt.options.injectMode = mode;
+      receipt.optionsHash = fastWorkflowOptionsHash(receipt.options);
+      assert.deepEqual(await fastWorkflowAdapter.execute("inject", receipt, contextFor(receipt, "inject")), { injectedRoot: plain, backupId: "backup" });
+    }
+  }
+});
+
+test("an injection that finds every text in the game goes on to the patch", async () => {
+  resetTransport();
+  const done = { files_modified: 0, strings_written: 0, strings_skipped: 4, warnings: [], skip_reasons: { unchanged: 4 } };
+  transport.responses.getInjectionStatus = { game_root: project.path, pending: null, applied: [appliedInjection({ transaction_id: "earlier" })] };
+  transport.responses.inject = {
+    mode: "direct", languages_processed: ["es"], languages_failed: [], backup_id: "", pristine_backup_id: "earlier-backup",
+    ...done, reports: { es: done }, outcomes: [["es", { KeptPrevious: { recorded_at: "2026-01-01T00:00:00Z" } }]],
+  };
+  const { result } = await run(directReceipt("inject"), fastWorkflowAdapter);
+  assert.notEqual(stage(result, "inject").status, "failed", result.error);
+  assert.equal(transport.calls.find(([name]) => name === "patchPack")?.[1].pristine_backup_id, "earlier-backup");
+  // The project recorded another folder for this language: that one is not packed.
+  transport.calls = [];
+  transport.responses.getPatchRecordings = { languages: ["es"], roots: { es: "C:/another-copy" } };
+  const other = await run(directReceipt("inject"), fastWorkflowAdapter);
+  assert.equal(other.result.error, "fastWorkflow.reconcileBlocked");
+  assert.ok(!transport.calls.some(([name]) => name === "patchPack"));
+});
 
 function replaceReceipt() {
   const receipt = directReceipt("inject");
@@ -1169,18 +1203,30 @@ test("starting again on the English project does not translate it to English onc
 });
 
 for (const mode of ["direct", "add"] as const) {
-  test(`a refused ${mode} injection has not changed the game, another failure stays uncertain`, async () => {
-    for (const [respond, uncertain] of [
-      [() => { throw new ApiError(noSpace); }, false],
-      [() => { throw new ApiError(updatedGame); }, false],
-      [() => { throw new ApiError(busyGame); }, false],
-      [() => { throw new ApiError(unfinishedPatch); }, false],
-      [() => { throw new ApiError(changedMeanwhile); }, false],
-      [() => ({ mode, languages_processed: [], languages_failed: [["es", noSpace]], backup_id: "", reports: {} }), false],
-      [() => ({ mode, languages_processed: [], languages_failed: [["es", "injection error: failed"]], backup_id: "", reports: {} }), true],
-      [() => { throw new ApiError("500: database error: disk I/O error"); }, true],
+  test(`a failed ${mode} injection stays uncertain only while the game may have changed`, async () => {
+    const reported = (reason: string) => () => ({ mode, languages_processed: [], languages_failed: [["es", reason]], backup_id: "", reports: {} });
+    const thrown = (reason: string) => () => { throw new ApiError(reason); };
+    const old = { pending: null, applied: [appliedInjection({ transaction_id: "earlier" })] };
+    const added = { pending: null, applied: [...old.applied, appliedInjection()] };
+    const pending = { pending: { transaction_id: "new-transaction" }, applied: old.applied };
+    const unknown = "500: database error: disk I/O error";
+    for (const [respond, after, uncertain] of [
+      ...[noSpace, updatedGame, busyGame, unfinishedPatch, changedMeanwhile].map(reason => [thrown(reason), added, false] as const),
+      [reported(noSpace), added, false],
+      [reported("injection error: failed"), old, false],
+      [reported("injection error: failed"), added, true],
+      [thrown(unknown), old, false],
+      [thrown(unknown), added, true],
+      [thrown(unknown), pending, true],
+      [thrown(unknown), null, true],
     ] as const) {
       resetTransport();
+      let asked = 0;
+      transport.responses.getInjectionStatus = () => {
+        const status = asked++ ? after : old;
+        if (!status) throw new Error("status unavailable");
+        return { game_root: project.path, ...status };
+      };
       const receipt = replaceReceipt();
       receipt.options.injectMode = mode;
       receipt.optionsHash = fastWorkflowOptionsHash(receipt.options);
@@ -1191,6 +1237,14 @@ for (const mode of ["direct", "add"] as const) {
     }
   });
 }
+
+test("a patch that cannot be made can be tried again", async () => {
+  resetTransport();
+  transport.responses.patchPack = () => { throw new ApiError("500: io error: The disk is full"); };
+  const { result } = await run(directReceipt("pack"), fastWorkflowAdapter);
+  assert.equal(result.status, "failed");
+  assert.equal(hasUncertainWorkflowWrite(result), false);
+});
 
 test("a patch whose originals are damaged is refused before it is written", async () => {
   resetTransport();
@@ -1231,11 +1285,11 @@ for (const mode of ["direct", "add", "replace"] as const) {
   });
 }
 
-test("an unknown failure of a copy still blocks a second write", async () => {
+test("a copy that failed can be tried again: a folder that exists is never replaced", async () => {
   resetTransport();
   transport.responses.inject = () => { throw new ApiError("500: database error: disk I/O error"); };
   const { result } = await run(replaceReceipt(), fastWorkflowAdapter);
-  assert.equal(hasUncertainWorkflowWrite(result), true);
+  assert.equal(hasUncertainWorkflowWrite(result), false);
 });
 
 test("a new workflow proposes an output folder of its own", () => {
@@ -1267,7 +1321,6 @@ test("actual adapter reconciles a newly committed matching injection without inj
 });
 
 const injectionRejections: Array<[string, Record<string, unknown>]> = [
-  ["pre-existing transaction", { transaction_id: "old-transaction" }],
   ["wrong mode", { mode: "add" }], ["wrong language", { language: "fr" }],
   ["empty write", { changed_files: 0 }], ["missing time", { applied_at: null }],
   ["old time", { applied_at: "2000-01-01T00:00:00Z" }],
@@ -1284,18 +1337,32 @@ for (const [label, change] of injectionRejections) {
   });
 }
 
-test("actual adapter blocks pending or ambiguous transactions, unknown status and uncertain Replace", async () => {
-  for (const variant of ["pending", "statusPending", "unknown", "multiple", "replace", "noBaseline"]) {
+test("an interrupted injection that left no trace, and any interrupted copy, can run again", async () => {
+  for (const mode of ["direct", "add", "replace"] as const) {
+    resetTransport();
+    transport.responses.getInjectionStatus = { game_root: project.path, pending: null, applied: [appliedInjection({ transaction_id: "old-transaction" })] };
+    transport.responses.getPatchRecordings = { languages: [], roots: {} };
+    const receipt = uncertain("inject");
+    receipt.options.injectMode = mode;
+    receipt.optionsHash = fastWorkflowOptionsHash(receipt.options);
+    useBackendContentRevision(1);
+    const contentRevision = await fastWorkflowAdapter.getRevision!("validate", receipt, contextFor(receipt, "validate"));
+    stage(receipt, "validate").result = { contentRevision };
+    assert.deepEqual(await fastWorkflowAdapter.reconcile("inject", receipt, contextFor(receipt, "inject")), { outcome: "retry" });
+    // Texts edited since then are checked first.
+    useBackendContentRevision(2);
+    await assert.rejects(fastWorkflowAdapter.reconcile("inject", receipt, contextFor(receipt, "inject")), { message: "fastWorkflow.contentChanged" });
+    assert.equal(hasUncertainWorkflowWrite(receipt), false);
+  }
+});
+
+test("actual adapter blocks pending or ambiguous transactions and unknown status", async () => {
+  for (const variant of ["pending", "statusPending", "unknown", "multiple", "noBaseline"]) {
     resetTransport();
     const receipt = uncertain("inject");
     transport.responses.getInjectionStatus = { game_root: project.path, pending: variant === "pending" ? { transaction_id: "pending" } : null, applied: variant === "multiple" ? [appliedInjection(), appliedInjection({ transaction_id: "another" })] : [appliedInjection()] };
     if (variant === "statusPending") transport.responses.patchStatus = { status: "not_patched", injection_pending: true };
     if (variant === "unknown") transport.responses.patchStatus = { status: "unknown", injection_pending: false };
-    if (variant === "replace") {
-      receipt.options.injectMode = "replace";
-      receipt.options.outputDir = "C:/translated-copy";
-      receipt.optionsHash = fastWorkflowOptionsHash(receipt.options);
-    }
     if (variant === "noBaseline") stage(receipt, "inject").result!.injectionIds = undefined;
     const result = await fastWorkflowAdapter.reconcile("inject", receipt, contextFor(receipt, "inject"));
     assert.equal(result.outcome, "blocked", variant);
@@ -1341,14 +1408,12 @@ for (const [label, change] of [
   });
 }
 
-test("actual adapter uncertain pack read failure retains receipt and does not write again", async () => {
+test("an interrupted patch without a readable file is packed again", async () => {
   resetTransport();
   transport.responses.patchVerify = () => { throw new Error("ZIP not found"); };
   const { result } = await run(uncertain("pack"), fastWorkflowAdapter);
-  assert.equal(result.status, "failed");
-  assert.equal(result.error, "ZIP not found");
-  assert.equal(hasUncertainWorkflowWrite(result), true);
-  assert.ok(!transport.calls.some(([name]) => name === "patchPack"));
+  assert.notEqual(result.error, "ZIP not found");
+  assert.ok(transport.calls.some(([name]) => name === "patchPack"));
 });
 
 test("actual adapter strict pivot checkpoints the new DB then opens it against the original game", async () => {
