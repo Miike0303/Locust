@@ -78,6 +78,13 @@ pub fn resolve_speaker(entry: &StringEntry, project_format: &str) -> Option<Spea
             }
             identity("renpy", name)
         }
+        // The extractor stores the MZ name box of the message there, and nothing
+        // else on rows with this locator.
+        "rpgmaker-mv"
+            if entry.tags.iter().any(|tag| tag == "dialogue") && entry.id.ends_with("#msg") =>
+        {
+            identity("rpgmaker-mv", entry.context.as_deref()?)
+        }
         "godot-dialogic" => {
             let locator = entry.metadata.get("godot_dialogic")?;
             if locator.get("locator_version")?.as_u64()? != 1
