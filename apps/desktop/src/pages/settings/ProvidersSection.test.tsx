@@ -8,6 +8,7 @@ const h = {
   config: { providers: {} as Record<string, Record<string, string>> },
   providers: [{ id: "openai", name: "OpenAI", is_free: false, requires_api_key: true, configured: true }],
   saves: [] as unknown[],
+  save: async (): Promise<void> => {},
   health: async (_id: string): Promise<{ ok: boolean; message: string }> => ({ ok: true, message: "" }),
   states: [] as any[], cursor: 0, changed: false,
   state(initial: any) {
@@ -36,7 +37,7 @@ const hooks = registerHooks({
         "../../lib/api": "export const checkProviderHealth=id=>h.health(id);export const getConfig=()=>{};export const getProviders=()=>{};",
         "../../lib/xaiAuth": "export const GROK_SUB_PROVIDER_ID='grok-sub';",
         "../../components/BufferedSetting": "export const SETTINGS_INPUT_CLASS='input';",
-        "./useSettingsSave": "export default ()=>async partial=>{h.saves.push(partial);return {};};",
+        "./useSettingsSave": "export default ()=>async partial=>{h.saves.push(partial);await h.save();return {};};",
         "./GrokSubCard": "export default ()=>null;",
         "./ModelPolicySettings": "export default ()=>null;",
         "./SectionState": "export default ()=>null;",
@@ -52,7 +53,7 @@ const hooks = registerHooks({
 const { default: ProvidersSection } = await import("./ProvidersSection.tsx");
 
 beforeEach(() => {
-  h.config = { providers: {} }; h.saves = []; h.states = [];
+  h.config = { providers: {} }; h.saves = []; h.states = []; h.save = async () => {};
   h.health = async () => ({ ok: true, message: "" });
   setLocale("en");
 });
@@ -107,6 +108,49 @@ test("Remove key clears the saved key explicitly", async () => {
 test("without a saved key there is nothing to remove", () => {
   assert.equal(removeButton(), undefined);
   assert.equal(keyInput().props.placeholder, t("settings.providers.enterApiKey"));
+});
+
+const connected = () => render().some(node => node.type === "span" && text(node) === t("settings.providers.connected"));
+
+test("a saved change needs a new connection test", async () => {
+  h.config.providers.openai = { api_key: "***", model: "gpt-6-luna" };
+  for (const change of [
+    () => keyInput().props.onBlur({ target: { value: "sk-new" } }),
+    () => modelInput().props.onBlur({ target: { value: "gpt-6.2-sol" } }),
+    () => removeButton().props.onClick(),
+  ]) {
+    await testButton().props.onClick();
+    assert.ok(connected());
+    await change();
+    assert.ok(!connected());
+  }
+});
+
+test("the result of a test does not appear for settings that changed meanwhile", async () => {
+  let answer = () => {};
+  h.health = () => new Promise(resolve => { answer = () => resolve({ ok: true, message: "" }); });
+  const testing = testButton().props.onClick();
+  await flush();
+  await keyInput().props.onBlur({ target: { value: "sk-new" } });
+  answer();
+  await testing;
+  assert.ok(!connected());
+  assert.ok(!testButton().props.disabled);
+});
+
+test("the connection test waits for the change that is being saved", async () => {
+  let saved = () => {};
+  h.save = () => new Promise<void>(resolve => { saved = resolve; });
+  let tests = 0;
+  h.health = async () => { tests += 1; return { ok: true, message: "" }; };
+  const saving = keyInput().props.onBlur({ target: { value: "sk-new" } });
+  const testing = testButton().props.onClick();
+  await flush();
+  assert.equal(tests, 0);
+  saved();
+  await Promise.all([saving, testing]);
+  assert.equal(tests, 1);
+  assert.ok(connected());
 });
 
 const modelInput = () => render().find(node => node.props?.id === "provider-openai-model");

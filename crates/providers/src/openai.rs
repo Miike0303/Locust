@@ -442,16 +442,16 @@ impl TranslationProvider for OpenAiProvider {
             ));
         }
 
-        if self.id == "lmstudio" {
-            #[derive(Deserialize)]
-            struct ModelsResponse {
-                data: Vec<Model>,
-            }
-            #[derive(Deserialize)]
-            struct Model {
-                id: String,
-            }
+        #[derive(Deserialize)]
+        struct ModelsResponse {
+            data: Vec<Model>,
+        }
+        #[derive(Deserialize)]
+        struct Model {
+            id: String,
+        }
 
+        if self.id == "lmstudio" {
             let model_guidance = || {
                 LocustError::ProviderError(format!(
                     "LM Studio could not verify configured model '{}'. Load the model in LM Studio or update the configured model ID, then test the connection again.",
@@ -461,6 +461,28 @@ impl TranslationProvider for OpenAiProvider {
             let models: ModelsResponse = resp.json().await.map_err(|_| model_guidance())?;
             if !models.data.iter().any(|model| model.id == self.model) {
                 return Err(model_guidance());
+            }
+        } else if let Ok(ModelsResponse { data }) = resp.json().await {
+            // The list can leave out other names of a model, so only a
+            // translation tells whether this one exists. Gemini adds `models/`.
+            let named = |model: &Model| {
+                model.id == self.model
+                    || model.id.strip_prefix("models/") == Some(self.model.as_str())
+            };
+            if !data.is_empty() && !data.iter().any(named) {
+                let request = TranslationRequest {
+                    entry_id: "connection-test".into(),
+                    source: "Hello".into(),
+                    source_lang: "en".into(),
+                    target_lang: "es".into(),
+                    context: None,
+                    glossary_hint: None,
+                };
+                // A server that needs longer loads the model: the caller's limit is 30 s.
+                let limit = std::time::Duration::from_secs(20);
+                if let Ok(answer) = tokio::time::timeout(limit, self.translate(&[request])).await {
+                    answer?;
+                }
             }
         }
 
@@ -1046,13 +1068,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloud_health_checks_remain_status_only() {
+    async fn cloud_health_checks_ask_a_model_that_is_not_in_the_list() {
+        for (status, works) in [(200, true), (404, false)] {
+            let server = MockServer::start();
+            let list = server.mock(|when, then| {
+                when.method(GET).path("/v1/models");
+                then.status(200).body(r#"{"data":[{"id":"other"}]}"#);
+            });
+            let answer = server.mock(|when, then| {
+                when.method(POST)
+                    .path("/v1/chat/completions")
+                    .body_contains("selected-model");
+                then.status(status).json_body(serde_json::json!({
+                    "choices": [{"message": {"content": "[\"Hola\"]"}}],
+                    "error": {"message": "unknown model"}
+                }));
+            });
+            let provider = OpenAiProvider::compatible(
+                "grok".into(),
+                "Grok".into(),
+                "test-key".into(),
+                server.base_url(),
+                "selected-model".into(),
+            );
+            let result = provider.health_check().await;
+            assert_eq!(result.is_ok(), works, "{result:?}");
+            list.assert();
+            answer.assert();
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_health_checks_only_list_a_known_model() {
         for (id, name) in [
             ("openai", "OpenAI"),
             ("deepseek", "DeepSeek"),
             ("grok", "Grok"),
         ] {
-            for body in [r#"{"data":[]}"#, "not JSON", r#"{"data":[{"id":"other"}]}"#] {
+            for body in [
+                r#"{"data":[]}"#,
+                "not JSON",
+                r#"{"data":[{"id":"other"},{"id":"selected-model"},{"id":"gpt-4o-mini"}]}"#,
+                r#"{"data":[{"id":"models/selected-model"},{"id":"models/gpt-4o-mini"}]}"#,
+            ] {
                 let server = MockServer::start();
                 let mut mock = server.mock(|when, then| {
                     when.method(GET).path("/v1/models");
