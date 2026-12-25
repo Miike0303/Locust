@@ -233,3 +233,23 @@ fn copy_rejects_missing_source_or_destination_without_creating_files() {
         assert_eq!(sha256_path(&fixture.dest).unwrap(), dest_before);
     }
 }
+
+#[test]
+fn import_reads_a_file_with_a_byte_order_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("game.locust.db");
+    drop(Database::open(&project).unwrap());
+    let input = dir.path().join("glossary.json");
+    let terms = [entry("Guild", "Gremio", "en-es")];
+    let json = serde_json::to_string(&terms).unwrap();
+    std::fs::write(&input, format!("\u{feff}{json}")).unwrap();
+    locust()
+        .args(["glossary", "import"])
+        .arg(&project)
+        .arg("-i")
+        .arg(&input)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("added=1"));
+    assert_glossary(&project, "en-es", &terms);
+}

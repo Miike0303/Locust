@@ -128,7 +128,9 @@ fn read_glossary_import(input: &Path) -> anyhow::Result<Vec<GlossaryEntry>> {
         bytes.len() as u64 <= MAX_GLOSSARY_BYTES,
         "glossary input exceeds 32 MiB"
     );
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    // Some Windows editors begin a UTF-8 file with this mark.
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let value: serde_json::Value = serde_json::from_slice(json)?;
     let rows = value
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("glossary input must be a JSON array"))?;
