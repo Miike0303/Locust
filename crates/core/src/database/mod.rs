@@ -11,6 +11,7 @@ mod glossary;
 mod history;
 mod html_ids;
 mod memory;
+mod moved_rows;
 mod provenance;
 mod runs;
 mod schema;

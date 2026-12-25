@@ -1479,6 +1479,250 @@ async fn test_merge_entries_stale_source_keeps_translation_resets_status() {
     assert_eq!(npc.provider_used.as_deref(), Some("mock"));
 }
 
+/// Rows of one script, `first` lines from its beginning.
+fn script(first: usize, lines: &[&str]) -> Vec<StringEntry> {
+    let rows = lines.iter().enumerate();
+    rows.map(|(line, text)| make_entry(&format!("script.rpy#{}", first + line), text))
+        .collect()
+}
+
+async fn translated_script(lines: &[&str]) -> Database {
+    let db = Database::open_in_memory().unwrap();
+    let rows = script(1, lines);
+    db.merge_entries(&rows).unwrap();
+    for row in &rows {
+        let text = format!("es:{}:{}", row.id, row.source);
+        assert!(db.save_translation(&row.id, &text, "mock").await.unwrap());
+        db.update_entry_status(&row.id, StringStatus::Approved)
+            .await
+            .unwrap();
+    }
+    db
+}
+
+fn translation(db: &Database, id: &str) -> Option<String> {
+    db.get_entry(id).unwrap().unwrap().translation
+}
+
+#[tokio::test]
+async fn an_update_moves_translations_with_their_lines() {
+    let lines = ["One", "...", "Two", "...", "Three", "Four"];
+    for place in 0..=lines.len() {
+        let db = translated_script(&lines).await;
+        let mut updated = lines.to_vec();
+        updated.insert(place, "New line");
+        let stats = db.merge_entries(&script(1, &updated)).unwrap();
+        assert_eq!(
+            (stats.added, stats.updated, stats.removed),
+            (1, lines.len() - place, 0),
+            "{place}"
+        );
+        assert_eq!((stats.stale_source_reset, stats.lost_translations), (0, 0));
+        assert_eq!(stats.preserved_translations, lines.len());
+        for (line, text) in lines.iter().enumerate() {
+            let now = line + 1 + usize::from(line >= place);
+            let row = db.get_entry(&format!("script.rpy#{now}")).unwrap().unwrap();
+            let before = format!("es:script.rpy#{}:{text}", line + 1);
+            assert_eq!(row.source, *text);
+            assert_eq!(row.translation.as_deref(), Some(before.as_str()), "{place}");
+            assert_eq!(row.status, StringStatus::Approved);
+            assert_eq!(row.provider_used.as_deref(), Some("mock"));
+            // The first translation and its approval.
+            let history = db.get_string_history(&row.id, 50).unwrap();
+            assert_eq!(history.len(), 2, "{place}");
+            assert!(history.iter().all(|step| step.entry_id == row.id));
+        }
+        let new = format!("script.rpy#{}", place + 1);
+        assert_eq!(translation(&db, &new), None);
+        assert!(db.get_string_history(&new, 50).unwrap().is_empty());
+        // Nothing moves the second time.
+        let stats = db.merge_entries(&script(1, &updated)).unwrap();
+        assert_eq!((stats.added, stats.updated, stats.removed), (0, 0, 0));
+    }
+}
+
+#[tokio::test]
+async fn an_update_with_removed_edited_and_moved_lines_keeps_each_translation_in_its_place() {
+    let db = translated_script(&["One", "Two", "Three", "Four", "Five", "Six"]).await;
+    let issue = |line: usize| crate::models::ValidationIssue {
+        entry_id: format!("script.rpy#{line}"),
+        kind: crate::models::ValidationKind::EmptyTranslation,
+        message: format!("about {line}"),
+        source: None,
+    };
+    db.save_validation_issues(&[issue(3), issue(6)])
+        .await
+        .unwrap();
+
+    // "Two" is gone, "Three" was edited, "Five" comes after "Six", and there is a new end.
+    let stats = db
+        .merge_entries(&script(
+            1,
+            &["One", "Three!", "Four", "Six", "Five", "End", "Credits"],
+        ))
+        .unwrap();
+    let text = |id| translation(&db, id);
+    assert_eq!(text("script.rpy#1").unwrap(), "es:script.rpy#1:One");
+    assert_eq!(text("script.rpy#3").unwrap(), "es:script.rpy#4:Four");
+    assert_eq!(text("script.rpy#4").unwrap(), "es:script.rpy#6:Six");
+    assert_eq!(text("script.rpy#5").unwrap(), "es:script.rpy#5:Five");
+    assert_eq!(
+        (text("script.rpy#6"), text("script.rpy#7")),
+        (None, None),
+        "new lines do not get the translation of another one"
+    );
+    // Two lines were there and one is now: nothing tells which of them it was, so
+    // the one at the same place is proposed and has to be checked.
+    let edited = db.get_entry("script.rpy#2").unwrap().unwrap();
+    assert_eq!(edited.status, StringStatus::Pending);
+    assert_eq!(edited.translation.unwrap(), "es:script.rpy#2:Two");
+    assert!(edited.metadata.contains_key(STALE_TRANSLATION_METADATA_KEY));
+    assert_eq!((stats.removed, stats.removed_translations), (1, 1));
+    assert_eq!((stats.stale_source_reset, stats.added), (1, 2));
+
+    // The problem of the line that is gone does not pass to "Four", now in its place.
+    let issues = db.get_validation_issues(None).unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].entry_id, "script.rpy#4");
+}
+
+#[tokio::test]
+async fn an_update_keeps_an_edited_line_with_its_translation_when_it_also_moved() {
+    let db = translated_script(&["One", "Two", "Three"]).await;
+    let stats = db
+        .merge_entries(&script(1, &["New", "One", "Two, edited", "Three"]))
+        .unwrap();
+    assert_eq!((stats.added, stats.removed), (1, 0));
+    assert_eq!((stats.stale_source_reset, stats.lost_translations), (1, 1));
+    let edited = db.get_entry("script.rpy#3").unwrap().unwrap();
+    assert_eq!(edited.translation.as_deref(), Some("es:script.rpy#2:Two"));
+    assert_eq!(edited.status, StringStatus::Pending);
+    assert_eq!(
+        translation(&db, "script.rpy#4").unwrap(),
+        "es:script.rpy#3:Three"
+    );
+}
+
+/// Rows with ids that a change in another place does not move.
+fn stable_rows(rows: &[(&str, &str)]) -> Vec<StringEntry> {
+    let row = |(id, text): &(&str, &str)| make_entry(id, text);
+    rows.iter().map(row).collect()
+}
+
+#[tokio::test]
+async fn an_update_does_not_give_the_place_of_an_unchanged_line_to_an_equal_one() {
+    let (first, second) = ("Map001.json#event_1#msg", "Map001.json#event_2#msg");
+    let third = ("Map001.json#event_3#msg", "Good night.");
+    for others in [&[third][..], &[]] {
+        for translate_first in [false, true] {
+            for complete in [true, false] {
+                let db = Database::open_in_memory().unwrap();
+                let mut rows = vec![(first, "Locked."), (second, "Locked.")];
+                rows.extend(others);
+                db.merge_entries(&stable_rows(&rows)).unwrap();
+                assert!(db.save_translation(second, "B", "mock").await.unwrap());
+                if translate_first {
+                    assert!(db.save_translation(first, "A", "mock").await.unwrap());
+                }
+                let now = stable_rows(&rows[1..]);
+                let removes = complete && translate_first;
+                assert_eq!(db.may_remove_translations(&now, complete).unwrap(), removes);
+                let stats = if complete {
+                    db.merge_entries(&now).unwrap()
+                } else {
+                    db.merge_entries_preserving_missing(&now).unwrap()
+                };
+                assert_eq!(translation(&db, second).as_deref(), Some("B"));
+                assert_eq!(db.get_string_history(second, 9).unwrap().len(), 1);
+                assert_eq!(stats.removed_translations, usize::from(removes));
+                assert_eq!(db.get_entry(first).unwrap().is_none(), complete);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_update_keeps_equal_lines_apart_when_their_ids_are_stable() {
+    let db = Database::open_in_memory().unwrap();
+    let id = |event: usize| format!("Map001.json#event_{event}#msg");
+    let rows = |events: &[(usize, &str)]| -> Vec<StringEntry> {
+        let row = |(event, text): &(usize, &str)| make_entry(&id(*event), text);
+        events.iter().map(row).collect()
+    };
+    db.merge_entries(&rows(&[(1, "Locked."), (2, "Locked."), (3, "Good night.")]))
+        .unwrap();
+    for event in 1..=3 {
+        let text = format!("es:{event}");
+        assert!(db
+            .save_translation(&id(event), &text, "mock")
+            .await
+            .unwrap());
+    }
+    // The first event is gone, and a new one has the same text.
+    db.merge_entries(&rows(&[(2, "Locked."), (3, "Good night."), (9, "Locked.")]))
+        .unwrap();
+    assert_eq!(translation(&db, &id(2)).unwrap(), "es:2");
+    assert_eq!(translation(&db, &id(3)).unwrap(), "es:3");
+    assert_eq!(translation(&db, &id(9)).unwrap(), "es:1");
+}
+
+#[tokio::test]
+async fn an_incomplete_update_does_not_move_the_lines_of_a_part_that_was_not_read() {
+    let db = Database::open_in_memory().unwrap();
+    let (one, two) = ("scripts.rpa#ch1.rpyc#s0", "scripts.rpa#ch2.rpyc#s0");
+    db.merge_entries(&stable_rows(&[(one, "..."), (two, "...")]))
+        .unwrap();
+    assert!(db.save_translation(one, "one", "mock").await.unwrap());
+    assert!(db.save_translation(two, "two", "mock").await.unwrap());
+    // The first chapter cannot be read, and the second one has a new line.
+    let now = stable_rows(&[(two, "New"), ("scripts.rpa#ch2.rpyc#s1", "...")]);
+    db.merge_entries_preserving_missing(&now).unwrap();
+    assert_eq!(translation(&db, one).unwrap(), "one");
+    assert_eq!(translation(&db, "scripts.rpa#ch2.rpyc#s1").unwrap(), "two");
+}
+
+#[tokio::test]
+async fn an_update_moves_rows_only_inside_their_file_and_kind() {
+    let db = Database::open_in_memory().unwrap();
+    let event = |command: usize, kind: &str, text: &str| {
+        make_entry(
+            &format!("Map001.json#0#event_2#page_0#cmd_{command}{kind}"),
+            text,
+        )
+    };
+    db.merge_entries(&[
+        event(1, "#msg", "Yes"),
+        event(10, "#choice_0", "Yes"),
+        event(10, "#choice_1", "No"),
+        make_entry("Map002.json#displayName", "Forest"),
+    ])
+    .unwrap();
+    for row in db.get_entries(&EntryFilter::default()).unwrap() {
+        let text = format!("es:{}", row.id);
+        assert!(db.save_translation(&row.id, &text, "mock").await.unwrap());
+    }
+    // An incomplete extraction, without the second map.
+    let stats = db
+        .merge_entries_preserving_missing(&[
+            event(1, "#msg", "New"),
+            event(3, "#msg", "Yes"),
+            event(12, "#choice_0", "Yes"),
+            event(12, "#choice_1", "No"),
+            make_entry("Map003.json#displayName", "Forest"),
+        ])
+        .unwrap();
+    assert_eq!((stats.added, stats.removed), (2, 0));
+    let at = |command: usize, kind: &str| {
+        translation(&db, &event(command, kind, "").id).unwrap_or_default()
+    };
+    assert_eq!(at(1, "#msg"), "");
+    assert!(at(3, "#msg").ends_with("#cmd_1#msg"));
+    assert!(at(12, "#choice_0").ends_with("#cmd_10#choice_0"));
+    assert!(at(12, "#choice_1").ends_with("#cmd_10#choice_1"));
+    assert_eq!(translation(&db, "Map003.json#displayName"), None);
+    assert!(translation(&db, "Map002.json#displayName").is_some());
+}
+
 #[tokio::test]
 async fn merge_entries_counts_translations_lost_to_removal_or_pending_reset() {
     let db = Database::open_in_memory().unwrap();

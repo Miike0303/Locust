@@ -13,6 +13,7 @@ use crate::models::{
 
 use super::html_ids::{saved_html_ids, SavedRow};
 use super::memory::correct_memory;
+use super::moved_rows::{moved_rows, MovedRows};
 use super::{
     lock_connection, sha256_hex, write_transaction, Database, EntryFilter, FileStats, GuardedMerge,
     ImportApplyReport, ImportChange, ImportPreview, MergeStats, PivotResult, ProjectStats,
@@ -258,25 +259,41 @@ impl Database {
         Ok(StringFacets { file_paths, tags })
     }
 
-    /// Whether a merge of `entries` can remove a row that has a translation. In a
-    /// Unity game the same id can name another object after an update.
-    pub(crate) fn may_remove_translations(&self, entries: &[StringEntry]) -> Result<bool> {
-        let incoming: HashMap<&str, Option<&serde_json::Value>> = entries
+    /// Whether a merge of `entries` can remove a row that has a translation. The
+    /// same id can name another text after an update. Only a `complete` extraction
+    /// tells that a row is gone.
+    pub(crate) fn may_remove_translations(
+        &self,
+        entries: &[StringEntry],
+        complete: bool,
+    ) -> Result<bool> {
+        let incoming: HashMap<&str, (&str, Option<&serde_json::Value>)> = entries
             .iter()
-            .map(|entry| (entry.id.as_str(), entry.metadata.get("unity_identity")))
+            .map(|entry| {
+                let identity = entry.metadata.get("unity_identity");
+                (entry.id.as_str(), (entry.source.as_str(), identity))
+            })
             .collect();
         let conn = lock_connection(&self.conn);
-        let mut stmt = conn.prepare("SELECT id, metadata FROM strings WHERE translation <> ''")?;
+        let mut stmt =
+            conn.prepare("SELECT id, metadata, source FROM strings WHERE translation <> ''")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
-            let Some(identity) = incoming.get(id.as_str()) else {
-                return Ok(true);
+            let Some((source, identity)) = incoming.get(id.as_str()) else {
+                if complete {
+                    return Ok(true);
+                }
+                continue;
             };
-            if identity.is_some() {
+            let changed = row.get::<_, String>(2)? != *source;
+            if changed || (complete && identity.is_some()) {
                 let metadata: String = row.get(1)?;
                 let saved: serde_json::Value = serde_json::from_str(&metadata)?;
-                if saved.get("unity_identity") != *identity {
+                // A pivot keeps its rows, and its text is never the one in the game.
+                if (changed && saved.get(INJECTION_SOURCE_METADATA_KEY).is_none())
+                    || (complete && saved.get("unity_identity") != *identity)
+                {
                     return Ok(true);
                 }
             }
@@ -1461,6 +1478,44 @@ impl Database {
             ..MergeStats::default()
         };
 
+        // Unity and HTML rows were matched above, and a pivot only gets here when
+        // every row is still in its place.
+        let already_matched = entries.iter().any(|entry| {
+            ["unity_identity", "html_start"]
+                .iter()
+                .any(|key| entry.metadata.contains_key(*key))
+        });
+        let moved = if database_is_pivoted || already_matched {
+            MovedRows::default()
+        } else {
+            moved_rows(
+                existing
+                    .iter()
+                    .map(|(id, row)| (id.as_str(), row.source.as_str())),
+                incoming
+                    .iter()
+                    .map(|(id, entry)| (id.as_str(), entry.source.as_str())),
+                !preserve_missing,
+            )
+        };
+        moved.apply(&tx)?;
+        for id in &moved.replaced {
+            if let Some(row) = existing.remove(id) {
+                stats.removed += 1;
+                if has_saved_translation(&row.translation) {
+                    stats.lost_translations += 1;
+                    stats.removed_translations += 1;
+                }
+            }
+        }
+        let renamed: Vec<_> = moved
+            .renamed
+            .iter()
+            .filter_map(|(old, new)| Some((new.clone(), existing.remove(old)?)))
+            .collect();
+        existing.extend(renamed);
+        let new_ids: HashSet<&str> = moved.renamed.iter().map(|(_, new)| new.as_str()).collect();
+
         {
             let mut delete = tx.prepare_cached("DELETE FROM strings WHERE id = ?1")?;
             // A cleared translation still has its history.
@@ -1591,6 +1646,7 @@ impl Database {
                         && old.metadata == metadata
                         && old.status == status
                     {
+                        stats.updated += usize::from(new_ids.contains(id.as_str()));
                         continue;
                     }
                     stats.updated += 1;

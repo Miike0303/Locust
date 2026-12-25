@@ -724,8 +724,7 @@ pub struct UpdateCopy(Option<PathBuf>);
 
 impl UpdateCopy {
     pub fn before_merge(db: &Database, entries: &[StringEntry], complete: bool) -> Result<Self> {
-        // An incomplete extraction removes no rows.
-        if !complete || !db.may_remove_translations(entries)? {
+        if !db.may_remove_translations(entries, complete)? {
             return Ok(Self(None));
         }
         let project = db.path();
