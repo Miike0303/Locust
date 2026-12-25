@@ -37,8 +37,10 @@ function RestoreConfirmation({ open, action, preview, onConfirm, onCancel, onRet
   const { dialogRef, dialogProps, titleProps } = useModalA11y({ open, onClose: onCancel, ownEscape: true });
   if (!open || !action) return null;
   const report = preview.status === "ready" ? preview.report : null;
+  const changedOutside = report?.changed_outside ?? [];
   const categories = report ? [
     { label: t("settings.data.preview.replaced", { count: report.replaced.length }), paths: report.replaced },
+    ...(changedOutside.length ? [{ label: t("settings.data.preview.changedOutside", { count: changedOutside.length }), paths: changedOutside }] : []),
     { label: t("settings.data.preview.recreated", { count: report.recreated.length }), paths: report.recreated },
     { label: t("settings.data.preview.identical", { count: report.identical.length }), paths: report.identical },
     { label: t("settings.data.preview.removed", { count: report.removed.length }), paths: report.removed },
@@ -67,6 +69,7 @@ function RestoreConfirmation({ open, action, preview, onConfirm, onCancel, onRet
           )}
           {report && <>
             <p className="text-body text-text-muted">{t("settings.data.preview.advisory")}</p>
+            {changedOutside.length > 0 && <p role="alert" className="text-body text-warning">{t("settings.data.preview.changedOutsideHint")}</p>}
             {categories.map(category => (
               <section key={category.label} className="space-y-1">
                 <h3 className="text-body font-semibold">{category.label}</h3>

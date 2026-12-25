@@ -222,6 +222,10 @@ impl BackupReferenceIndex {
 pub struct RestorePreview {
     pub destination: PathBuf,
     pub replaced: Vec<PathBuf>,
+    /// Those of `replaced` with a content that is neither of an injection nor of an
+    /// undo: an update of the game, a patch or an editor.
+    #[serde(default)]
+    pub changed_outside: Vec<PathBuf>,
     pub recreated: Vec<PathBuf>,
     pub identical: Vec<PathBuf>,
     /// Planned removals in a preview; actual removals in a restore report.
@@ -749,6 +753,31 @@ fn totals(inventory: &BTreeMap<PathBuf, InventoryEntry>) -> Result<(usize, u64)>
         }
     }
     Ok((count, total))
+}
+
+/// The files among `replaced` whose content no injection wrote and no undo put back.
+fn changed_outside(
+    target: &Path,
+    kind: SourceKind,
+    replaced: &[PathBuf],
+    known: &BTreeMap<PathBuf, BTreeSet<(String, u64)>>,
+) -> Vec<PathBuf> {
+    let is_known = |path: &PathBuf| {
+        // The path of a single file is its own destination.
+        let (file, relative) = match kind {
+            SourceKind::File => (path.clone(), path.file_name().unwrap_or_default().into()),
+            SourceKind::Directory => (target.join(path), path.clone()),
+        };
+        let key = crate::injection_transaction::output_key(&relative);
+        let (Some(contents), Ok(meta)) = (known.get(&key), fs::metadata(&file)) else {
+            return false;
+        };
+        // Big archives are read a second time only when the size fits.
+        contents.iter().any(|(_, size)| *size == meta.len())
+            && sha256_file(&file).is_ok_and(|content| contents.contains(&content))
+    };
+    let changed = replaced.iter().filter(|path| !is_known(path));
+    changed.cloned().collect()
 }
 
 /// Complete the deletion preflight before restoring even the first original.
@@ -1367,6 +1396,7 @@ impl BackupManager {
         let mut preview = RestorePreview {
             destination: target.clone(),
             replaced: Vec::new(),
+            changed_outside: Vec::new(),
             recreated: Vec::new(),
             identical: Vec::new(),
             removed: Vec::new(),
@@ -1414,6 +1444,8 @@ impl BackupManager {
         preview.replaced.sort();
         preview.recreated.sort();
         preview.identical.sort();
+        let known = crate::injection_transaction::known_contents(&game_lock)?;
+        preview.changed_outside = changed_outside(&target, kind, &preview.replaced, &known);
         let removals = if kind == SourceKind::Directory {
             let outputs = crate::injection_transaction::created_outputs_since(
                 &game_lock,
@@ -2613,6 +2645,54 @@ mod tests {
         );
         assert!(!game.join("tl/en/clean.rpy").exists());
         assert!(game.join("tl/en").is_dir(), "non-empty directory must stay");
+    }
+
+    #[test]
+    fn preview_names_the_replaced_files_that_no_injection_wrote() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        for file in ["one.txt", "two.txt", "three.txt", "same.txt"] {
+            fs::write(game.join(file), "original").unwrap();
+        }
+        let manager = BackupManager::new(temp.path().join("backups"));
+        let backup = c127_inject(
+            &manager,
+            &game,
+            &[("one.txt", "translated"), ("two.txt", "translated")],
+        );
+        let preview = manager.preview_restore(&backup.id).unwrap();
+        assert_eq!(preview.replaced.len(), 2);
+        assert!(preview.changed_outside.is_empty(), "both are injected");
+
+        // An update of the game: a translated file and another one are new.
+        fs::write(game.join("two.txt"), "version 02").unwrap();
+        fs::write(game.join("three.txt"), "version 2, longer").unwrap();
+        let expected = [PathBuf::from("three.txt"), PathBuf::from("two.txt")];
+        let preview = manager.preview_restore(&backup.id).unwrap();
+        assert_eq!(preview.replaced.len(), 3);
+        assert_eq!(preview.changed_outside, expected);
+        let report = manager.restore_with_report(&backup.id).unwrap();
+        assert_eq!(report.changed_outside, expected);
+        assert_eq!(
+            fs::read_to_string(game.join("two.txt")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn preview_names_no_file_that_an_undo_put_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("one.txt"), "original").unwrap();
+        let manager = BackupManager::new(temp.path().join("backups"));
+        let first = c127_inject(&manager, &game, &[("one.txt", "translated")]);
+        let second = c127_inject(&manager, &game, &[("one.txt", "translated again")]);
+        manager.restore(&first.id).unwrap();
+        let preview = manager.preview_restore(&second.id).unwrap();
+        assert_eq!(preview.replaced, [PathBuf::from("one.txt")]);
+        assert!(preview.changed_outside.is_empty(), "it is the original");
     }
 
     #[test]
@@ -4087,6 +4167,7 @@ mod tests {
         let preview = mgr.preview_restore(&backup.id).unwrap();
         assert_eq!(preview.destination, destination);
         assert_eq!(preview.replaced, vec![destination]);
+        assert_eq!(preview.changed_outside, preview.replaced);
         assert!(preview.recreated.is_empty());
         assert!(preview.identical.is_empty());
         assert_eq!(fs::read(&file).unwrap(), b"modified");

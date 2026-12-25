@@ -252,6 +252,8 @@ fn restore_backup_dry_run_checks_payload_without_writing_game() {
     let expected = format!(
         "Destination: {}\n\
          Would replace 1 file(s):\n  script.rpy\n\
+         Of these, 1 changed after the backup without an injection, as after an update of the \
+         game. Restoring puts their old version back:\n  script.rpy\n\
          Would recreate 0 missing file(s):\n\
          Already identical: 0\n\
          Would remove 0 file(s) created by Locust:\n\

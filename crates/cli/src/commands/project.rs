@@ -63,6 +63,16 @@ pub(crate) fn cmd_restore_backup(id: &str, dry_run: bool) -> anyhow::Result<()> 
         for path in &preview.replaced {
             println!("  {}", path.display());
         }
+        if !preview.changed_outside.is_empty() {
+            println!(
+                "Of these, {} changed after the backup without an injection, as after an update \
+                 of the game. Restoring puts their old version back:",
+                preview.changed_outside.len()
+            );
+            for path in &preview.changed_outside {
+                println!("  {}", path.display());
+            }
+        }
         println!(
             "Would recreate {} missing file(s):",
             preview.recreated.len()

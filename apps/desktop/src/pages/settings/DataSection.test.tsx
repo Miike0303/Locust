@@ -157,6 +157,23 @@ for (const [locale, desktop] of [["en", true], ["es", false]] as const) {
   });
 }
 
+for (const locale of ["en", "es"] as const) {
+  test(`${locale}: the restore of an updated game warns that old files come back`, async () => {
+    setLocale(locale);
+    const report = { destination: backup.source_path, replaced: ["a.rpy", "b.rpy"], recreated: [], identical: [], removed: [], removed_directories: [], kept: [] };
+    h.preview = report;
+    await open();
+    assert.ok(!markup().includes(label("settings.data.preview.changedOutsideHint")));
+    h.preview = { ...report, changed_outside: ["b.rpy"] };
+    await open();
+    const html = markup();
+    assert.ok(html.includes(label("settings.data.preview.changedOutside", { count: 1 })));
+    assert.ok(html.includes(label("settings.data.preview.changedOutsideHint")));
+    assert.ok(!confirmDisabled(), "it is still the decision of the user");
+    setLocale("en");
+  });
+}
+
 test("loading disables confirmation and Cancel also blocks an awaiting confirmation callback", async () => {
   let release = () => {};
   h.wait = new Promise<void>(resolve => { release = resolve; });

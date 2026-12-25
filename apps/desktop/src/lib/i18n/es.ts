@@ -832,6 +832,8 @@ export const es: Record<keyof typeof en, string> = {
   "settings.data.preview.recovery": "Compruebe que la carpeta original del juego esté disponible y que la copia de seguridad se pueda leer. Después, vuelva a intentarlo. Si la copia está dañada, use otra copia de seguridad o una copia limpia del juego.",
   "settings.data.preview.advisory": "Esta vista previa es orientativa. Los archivos pueden cambiar antes de confirmar; al restaurar, se comprobarán de nuevo la copia de seguridad y el juego antes de escribir.",
   "settings.data.preview.replaced": "Archivos que se reemplazarán: {count}",
+  "settings.data.preview.changedOutside": "De ellos, archivos que cambió algo distinto de una inyección después de la copia: {count}",
+  "settings.data.preview.changedOutsideHint": "Algunos archivos cambiaron después de esta copia de seguridad sin una inyección, como ocurre al actualizar el juego o aplicar un parche. Si el juego se actualizó, restaurar mezcla archivos antiguos con la versión nueva.",
   "settings.data.preview.recreated": "Archivos ausentes que se volverán a crear: {count}",
   "settings.data.preview.identical": "Archivos que ya son idénticos: {count}",
   "settings.data.preview.removed": "Archivos añadidos por Locust que se eliminarán: {count}",
