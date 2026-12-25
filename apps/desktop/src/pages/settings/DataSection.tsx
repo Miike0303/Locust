@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { RotateCcw, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 import ConfirmDialog from "../../components/ConfirmDialog";
+import FileActivityLine from "../../components/FileActivity";
 import type { BackupRestoreReport } from "../../lib/api";
 import { deleteBackup, getBackupsReport, previewBackupRestore, restoreBackup } from "../../lib/api";
 import { ApiError } from "../../lib/apiError";
@@ -187,7 +188,10 @@ export default function DataSection() {
     <div className="space-y-6">
       <h2 className="text-page font-bold">{t("settings.data.title")}</h2>
       {restoringId !== null && (
-        <p role="status" className="text-body text-text-muted">{t("settings.data.restoring", { id: restoringId })}</p>
+        <div className="text-body text-text-muted">
+          <p role="status">{t("settings.data.restoring", { id: restoringId })}</p>
+          <p className="min-h-5"><FileActivityLine /></p>
+        </div>
       )}
       {restoreResult && (
         <div role="alert" className="p-4 border border-warning bg-warning-muted text-warning rounded-xl space-y-2">

@@ -2054,6 +2054,8 @@ fn copy_dir_for_inject_under_lock(
             files.push(rel.to_owned());
         }
     }
+    use crate::backup::progress::{self, Step};
+    progress::step(Step::Copy, bytes);
     crate::backup::bounded_file_work(
         &files,
         crate::backup::file_worker_count(files.len(), bytes),
@@ -2063,11 +2065,12 @@ fn copy_dir_for_inject_under_lock(
             crate::patch::zipsec::ensure_no_links(&target, rel)?;
             let mut input = std::fs::File::open(root.join(rel))?;
             let mut output = std::fs::File::create_new(target.join(rel))?;
-            std::io::copy(&mut input, &mut output)?;
+            progress::copy(&mut input, &mut output)?;
             output.set_permissions(input.metadata()?.permissions())?;
             Ok(())
         },
     )?;
+    progress::step(Step::Write, 0);
     Ok((dest_lock, copy))
 }
 

@@ -93,10 +93,13 @@ async fn inject_owned(
         let registry = state.format_registry.clone();
         let db = state.db.clone();
         let backup = state.backup_manager.clone();
+        let progress = state.file_progress.clone();
         let report = tokio::task::spawn_blocking(move || {
-            locust_core::extraction::inject_direct(
-                &registry, &db, &backup, &game_path, &format_id, &languages,
-            )
+            locust_core::backup::progress::track(&progress, || {
+                locust_core::extraction::inject_direct(
+                    &registry, &db, &backup, &game_path, &format_id, &languages,
+                )
+            })
         })
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -117,9 +120,11 @@ async fn inject_owned(
     let require_binary_slot_fit = req.require_binary_slot_fit;
     // Backing up, copying and writing a game takes minutes without an await.
     let runtime = tokio::runtime::Handle::current();
+    let progress = state.file_progress.clone();
     let report = run_blocking(move || {
-        runtime.block_on(injector.inject_with_options(
-            &PathBuf::from(&req.project_path),
+        let path = PathBuf::from(&req.project_path);
+        let injected = injector.inject_with_options(
+            &path,
             &req.format_id,
             locust_core::extraction::MultiLangInjectionOptions {
                 mode,
@@ -128,7 +133,8 @@ async fn inject_owned(
             req.languages,
             req.output_dir.map(PathBuf::from),
             tx,
-        ))
+        );
+        locust_core::backup::progress::track(&progress, || runtime.block_on(injected))
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -392,6 +398,73 @@ mod tests {
         .unwrap();
         assert!(leaves_the_runtime_free(inject_owned(state.clone(), request)).await);
         assert!(state.db.get_injection(Some("es")).unwrap().is_some());
+    }
+
+    /// Keeps what the interface can see while the plugin writes.
+    struct Watching(
+        Arc<locust_core::backup::progress::Progress>,
+        std::sync::mpsc::Sender<serde_json::Value>,
+    );
+
+    impl locust_core::extraction::FormatPlugin for Watching {
+        fn id(&self) -> &str {
+            "watching"
+        }
+        fn name(&self) -> &str {
+            "Watching"
+        }
+        fn supported_extensions(&self) -> &[&str] {
+            &["bin"]
+        }
+        fn extract(&self, _: &Path) -> locust_core::error::Result<Vec<StringEntry>> {
+            unreachable!()
+        }
+        fn inject(
+            &self,
+            path: &Path,
+            entries: &[StringEntry],
+        ) -> locust_core::error::Result<locust_core::extraction::InjectionReport> {
+            let now = serde_json::to_value(self.0.now()).unwrap();
+            self.1.send(now).unwrap();
+            CapacitySentinel.inject(path, entries)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_injection_shows_its_activity() {
+        for direct in [false, true] {
+            let mut state = create_test_state();
+            let root = state.config_path.parent().unwrap().to_path_buf();
+            let game = root.join("game");
+            std::fs::create_dir(&game).unwrap();
+            std::fs::write(game.join("story.bin"), b"original").unwrap();
+            let (sender, seen) = std::sync::mpsc::channel();
+            let mut registry = FormatRegistry::new();
+            registry.register(Box::new(Watching(state.file_progress.clone(), sender)));
+            let mutable = Arc::get_mut(&mut state).unwrap();
+            mutable.format_registry = Arc::new(registry);
+            mutable.backup_manager = Arc::new(BackupManager::new(root.join("backups")));
+            mark_project_open(&state).await;
+            let row = translated("slot", "abc", "story.bin", "fit");
+            state.db.save_entries(&[row]).unwrap();
+            let request = serde_json::from_value(serde_json::json!({
+                "project_path": game, "format_id": "watching", "direct": direct,
+                "languages": ["es"], "output_dir": root.join("output"),
+            }))
+            .unwrap();
+            let _ = inject_owned(state.clone(), request).await.unwrap();
+            let expected = serde_json::json!({"step": "write", "done": 0, "total": 0});
+            assert_eq!(seen.recv().unwrap(), expected, "direct: {direct}");
+
+            let (url, server) = start_test_server(state).await;
+            let idle = client()
+                .get(format!("{url}/api/file-activity"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(idle.text().await.unwrap(), "null");
+            server.abort();
+        }
     }
 
     #[tokio::test]

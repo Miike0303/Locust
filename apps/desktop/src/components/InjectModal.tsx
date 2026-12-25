@@ -41,6 +41,7 @@ import {
 	loadRegLabelOverride,
 	rememberRegLabelOverride,
 } from "../lib/registerLangPrefs";
+import FileActivityLine from "./FileActivity";
 import { useProjectStore } from "../stores/projectStore";
 import { addLog } from "../stores/logStore";
 import { addToast } from "../stores/toastStore";
@@ -934,7 +935,7 @@ export default function InjectModal({
 							className={`w-full py-2 bg-accent hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed text-white rounded font-medium transition-colors ${FOCUS_RING}`}
 						>
 							{loading
-								? t("inject.injecting")
+								? <FileActivityLine fallback={t("inject.injecting")} />
 								: mode === "direct"
 									? t("inject.directAction")
 									: mode === "replace"

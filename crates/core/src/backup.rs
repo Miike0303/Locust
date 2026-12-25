@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+pub mod progress;
+
 /// Resolve the same profile used by default restore/pack callers.
 pub(crate) fn reference_profile_dir() -> PathBuf {
     #[cfg(test)]
@@ -663,11 +665,12 @@ pub(crate) fn bounded_file_work<T: Sync, U: Send>(
     }
     use std::sync::atomic::{AtomicBool, Ordering};
     let failed = AtomicBool::new(false);
+    let current = progress::current();
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for worker in 0..workers {
-            let (perform, failed) = (&perform, &failed);
-            handles.push(scope.spawn(move || {
+            let (perform, failed, current) = (&perform, &failed, current.clone());
+            let work = move || {
                 items
                     .iter()
                     .enumerate()
@@ -682,7 +685,8 @@ pub(crate) fn bounded_file_work<T: Sync, U: Send>(
                         }
                     })
                     .collect::<Result<Vec<_>>>()
-            }));
+            };
+            handles.push(scope.spawn(move || progress::within(current, work)));
         }
         // Collect joins before inspecting errors: no worker escapes this scope.
         let joined: Vec<_> = handles.into_iter().map(|handle| handle.join()).collect();
@@ -1003,6 +1007,9 @@ impl BackupManager {
         if resolved_root.starts_with(&source) || source.starts_with(&resolved_root) {
             return Err(failure("backup storage and source must not overlap"));
         }
+        let game_bytes =
+            crate::injection_transaction::size_of(game_folder(&source, kind)?, &source);
+        progress::step(progress::Step::Backup, game_bytes.saturating_mul(4));
         let inventory = if kind == SourceKind::Directory {
             scan_source(&source)?
         } else {
@@ -1065,7 +1072,7 @@ impl BackupManager {
             // Payloads are immutable once published. In particular,
             // create_new must never open an existing hard link to write.
             let mut output = OpenOptions::new().write(true).create_new(true).open(dest)?;
-            std::io::copy(&mut input, &mut output)?;
+            progress::copy(&mut input, &mut output)?;
             output.sync_all()?;
             drop(output);
             fs::set_permissions(dest, permissions)?;
@@ -1237,6 +1244,7 @@ impl BackupManager {
             return Err(failure("injection backup and game overlap"));
         }
         let payload = backup_dir.join("payload");
+        progress::step(progress::Step::Check, summary.size_bytes);
         let inventory = scan(&payload, false)?;
         if inventory != manifest.inventory
             || totals(&inventory)? != (summary.file_count, summary.size_bytes)
@@ -1245,6 +1253,7 @@ impl BackupManager {
                 "injection backup inventory/hash mismatch; packing refused",
             ));
         }
+        progress::step(progress::Step::Write, 0);
         if manifest.source_kind == SourceKind::Directory {
             if !moved && !source.is_dir() {
                 return Err(failure("injection backup source type changed"));
@@ -1359,6 +1368,11 @@ impl BackupManager {
         } else {
             backup_dir.clone()
         };
+        // The backup and the game are read, and what is different is replaced.
+        progress::step(
+            progress::Step::Restore,
+            summary.size_bytes.saturating_mul(3),
+        );
         let inventory = scan(&payload, v2.is_none())?;
         // Older backups must not resurrect an insertion journal from another
         // point in time. Current backups exclude only recognized recovery data.
@@ -1481,7 +1495,12 @@ impl BackupManager {
             return Ok(preview);
         }
         for (rel, entry) in &inventory {
+            let size = match entry {
+                InventoryEntry::File { size, .. } => *size,
+                InventoryEntry::Directory => 0,
+            };
             if read_only.contains(rel) {
+                progress::add(size);
                 continue; // Windows cannot replace it, and it has the right content.
             }
             let dest = destination(rel);
@@ -1501,6 +1520,7 @@ impl BackupManager {
                 if fs::metadata(&dest)?.permissions() != permissions {
                     fs::set_permissions(&dest, permissions)?;
                 }
+                progress::add(size);
                 continue;
             }
             match entry {
@@ -1521,7 +1541,7 @@ impl BackupManager {
                         // never mutate this or another backup's shared payload.
                         let mut input = fs::File::open(payload.join(rel))?;
                         let permissions = input.metadata()?.permissions();
-                        std::io::copy(&mut input, &mut output)?;
+                        progress::copy(&mut input, &mut output)?;
                         output.sync_all()?;
                         drop(output);
                         if sha256_file(&staged)? != (sha256.clone(), *size) {

@@ -55,13 +55,14 @@ pub(crate) async fn restore_backup(
 ) -> Result<Json<locust_core::backup::RestorePreview>, ApiError> {
     let exclusive = try_project_operation(&state).map_err(|e| err(StatusCode::CONFLICT, e))?;
     let manager = state.backup_manager.clone();
+    let progress = state.file_progress.clone();
     // The blocking task owns exclusion even if its HTTP caller disconnects.
     let report = tokio::task::spawn_blocking(move || {
         let _exclusive = exclusive;
         if params.dry_run {
             manager.preview_restore(&id)
         } else {
-            manager.restore_with_report(&id)
+            locust_core::backup::progress::track(&progress, || manager.restore_with_report(&id))
         }
     })
     .await
