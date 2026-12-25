@@ -39,7 +39,7 @@ export default function Settings() {
             onClick={() => selectSection(id)}
             aria-current={section === id ? "page" : undefined}
             className={clsx(
-              "block shrink-0 whitespace-nowrap border-b-2 text-left px-3 py-2 text-body font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent-fg min-[1200px]:w-full min-[1200px]:rounded-lg min-[1200px]:border",
+              "block shrink-0 whitespace-nowrap border-b-2 text-left px-3 py-2 text-body font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent-fg min-[1200px]:w-full min-[1200px]:whitespace-normal min-[1200px]:rounded-lg min-[1200px]:border",
               section === id
                 ? "border-accent text-accent-fg font-semibold min-[1200px]:border-accent-fg min-[1200px]:bg-accent-muted"
                 : "border-transparent text-text-muted hover:bg-surface-muted hover:text-text"
