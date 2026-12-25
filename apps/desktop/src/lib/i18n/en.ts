@@ -1460,6 +1460,8 @@ export const en = {
   "validate.textPassedFontsPending": "Text checks passed; fonts need review",
   "validate.validated.one": "Validated {count} string.",
   "validate.validated.other": "Validated {count} strings.",
+  "validate.ignored.one": "{count} ignored issue is not shown. See it on the QA page.",
+  "validate.ignored.other": "{count} ignored issues are not shown. See them on the QA page.",
   "validate.issuesHeading": "Issues",
   "validate.clickHint": "Click an issue to open that string in the editor.",
   "validate.reviewInEditor": "Review in Editor",

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { QA_PAGE_SIZE, qaPagination } from "../lib/qaDashboard";
+import { openValidation, QA_PAGE_SIZE, qaPagination } from "../lib/qaDashboard";
 import { pathBasename } from "../lib/path";
 import { X, Shield, AlertTriangle, Type } from "lucide-react";
 import clsx from "clsx";
@@ -176,17 +176,18 @@ export default function ValidationResultsModal({
 	useEffect(() => {
 		setOffset(0);
 	}, [open, result]);
+	const validation = useMemo(() => result && openValidation(result.validation), [result]);
 	const worklistIds = useMemo(
-		() => uniqueIssueEntryIds(result?.validation.issues ?? []),
-		[result?.validation.issues],
+		() => uniqueIssueEntryIds(validation?.issues ?? []),
+		[validation],
 	);
 	const { dialogRef, dialogProps, titleProps } = useModalA11y({
 		open: open && !!result,
 		ownEscape: false,
 	});
-	if (!open || !result) return null;
+	if (!open || !result || !validation) return null;
 
-	const { validation, fonts } = result;
+	const { fonts } = result;
 	const issues = validation.issues ?? [];
 	const fontProblems = (fonts ?? []).filter((font) => font.missing_count > 0).length + (result.font_issues?.length ?? 0);
 	const ResultIcon = fontProblems > 0 ? AlertTriangle : Shield;
@@ -258,6 +259,7 @@ export default function ValidationResultsModal({
 							</strong>
 						</span>
 						{fontProblems > 0 && <span className="font-medium text-warning">{t("validate.fontProblems", { count: fontProblems })}</span>}
+						{!!validation.ignored?.length && <span className="text-text-muted">{t("validate.ignored", { count: validation.ignored.length })}</span>}
 					</div>
 
 					{kindEntries.length > 0 && (

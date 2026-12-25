@@ -217,7 +217,9 @@ async fn numeric_issues_persist_ignore_revalidate_and_resolve() {
         .unwrap();
     entries[0].source = "7 then 7 then 12".into();
     entries[0].translation = Some("4 y 4 y 2".into());
-    Validator::validate_and_save(&entries, &db).await.unwrap();
+    let report = Validator::validate_and_save(&entries, &db).await.unwrap();
+    // Still counted, because the injection may need it, but known as ignored.
+    assert_eq!((report.issues_found, report.ignored), (1, vec![0]));
     assert_eq!(db.list_validation_issues(&filter).unwrap().total, 0);
     assert_eq!(
         db.validation_summary().unwrap()["NumberMismatch"].ignored,

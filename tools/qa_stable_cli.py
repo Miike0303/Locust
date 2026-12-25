@@ -183,7 +183,8 @@ def lifecycle(case, root, cli, timeout, summary):
         summary["checks"]["mock_attribution_and_no_memory"] = True
 
         validation = json.loads(commands.run("validate", "validate", db, "--json"))
-        require(validation == {"count": 0, "issues": []}, "validation issues: " + json.dumps(validation))
+        require(validation == {"count": 0, "ignored": 0, "issues": []},
+                "validation issues: " + json.dumps(validation))
         summary["checks"]["validation"] = True
 
         output = root / "injected"

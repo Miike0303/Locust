@@ -40,7 +40,7 @@ import {
 	saveWorkflowGuideDismissed,
 } from "../lib/workflowGuide";
 import { workflowLastEditKey } from "../lib/translationWrites";
-import { qaLastRunKey } from "../lib/qaDashboard";
+import { openValidation, qaLastRunKey } from "../lib/qaDashboard";
 import { addToast } from "../stores/toastStore";
 import { addLog, useLogStore } from "../stores/logStore";
 import FilterBar from "../components/FilterBar";
@@ -232,7 +232,7 @@ export default function Editor() {
 			setValidationResult(res);
 			setShowValidationModal(true);
 
-			const v = res.validation;
+			const v = openValidation(res.validation);
 			const kinds = Object.entries(v.by_kind || {})
 				.map(([k, n]) => `${k}: ${n}`)
 				.join(", ");

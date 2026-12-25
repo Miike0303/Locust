@@ -347,7 +347,7 @@ class PublicCliTests(unittest.TestCase):
                 ET.SubElement(unit, prefix + "target").text = targets(phase)[unit.attrib["id"]]
             tree.write(catalog, encoding="utf-8", xml_declaration=True)
             run("import", db, "-f", "xliff", "-l", phase, "-i", catalog)
-            self.assertEqual(run("validate", db, "--json"), '{"count":0,"issues":[]}\n')
+            self.assertEqual(run("validate", db, "--json"), '{"count":0,"ignored":0,"issues":[]}\n')
             self.assertEqual({key: row["translation"] for key, row in rows(db).items()}, targets(phase))
         english, spanish = root / "en.db", root / "es.db"
         run("extract", source, "-f", "rpgmaker-vxa", "-o", english)

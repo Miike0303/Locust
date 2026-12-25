@@ -168,6 +168,53 @@ fn validate_json_reports_issues_and_clean_projects() {
     assert_eq!(report["issues"], serde_json::json!([]));
 }
 
+/// The user looked at it and decided that it is right.
+#[tokio::test]
+async fn validate_leaves_out_ignored_issues() {
+    use locust_core::database::Database;
+    use locust_core::models::{StringEntry, StringStatus};
+    use locust_core::validation::Validator;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("ignored.locust.db");
+    let db = Database::open(&project).unwrap();
+    let rows = ["Emily", "Hugo"].map(|name| {
+        let mut entry = StringEntry::new(name, name, "script.txt".into());
+        entry.translation = Some(name.into());
+        entry.status = StringStatus::Translated;
+        entry
+    });
+    db.save_entries(&rows).unwrap();
+    Validator::validate_and_save(&rows, &db).await.unwrap();
+    let validate = |args: &[&str]| {
+        let output = locust()
+            .arg("validate")
+            .arg(&project)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        (output.status.code(), text)
+    };
+    for (ignored, open) in [(1, 1), (2, 0)] {
+        let page = db.list_validation_issues(&Default::default()).unwrap();
+        db.set_validation_issue_ignored(page.issues[0].id, true)
+            .unwrap();
+        let (code, text) = validate(&["--json"]);
+        assert_eq!(code, Some(i32::from(open > 0)), "{text}");
+        let report: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["count"], open);
+        assert_eq!(report["issues"].as_array().unwrap().len(), open);
+        assert_eq!(report["ignored"], ignored);
+        let (code, text) = validate(&[]);
+        assert_eq!(code, Some(i32::from(open > 0)), "{text}");
+        assert!(
+            text.contains(&format!("{ignored} ignored issue(s) left out")),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn format_profile_validate_uses_extracted_and_legacy_rpgmaker_provenance() {
     use locust_core::database::{Database, EntryFilter};

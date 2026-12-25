@@ -1053,9 +1053,10 @@ def pivot_inventory(english, root, format_id):
 
 
 def gate_validation(report, rows=None):
-    require(isinstance(report, dict) and set(report) == {"count", "issues"}
+    require(isinstance(report, dict) and set(report) == {"count", "ignored", "issues"}
             and integer(report["count"]) and isinstance(report["issues"], list)
-            and report["count"] == len(report["issues"]), "Validation issues/malformed report")
+            and report["count"] == len(report["issues"])
+            and integer(report["ignored"]) and report["ignored"] == 0, "Validation issues/malformed report")
     by_id = {value["id"]: value for value in (rows or [])}
     seen = set()
     for issue in report["issues"]:

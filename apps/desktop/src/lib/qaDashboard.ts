@@ -1,4 +1,4 @@
-import type { ValidationSummary } from "./api";
+import type { ValidationReport, ValidationSummary } from "./api";
 
 export const QA_PAGE_SIZE = 50;
 
@@ -6,6 +6,19 @@ export const qaLastRunKey = (projectKey: string) => ["validation-last-run", proj
 
 export function qaIsAdvisoryKind(kind: string): boolean {
   return kind === "IdenticalToSource" || kind === "InconsistentTranslation" || kind === "NumberMismatch";
+}
+
+/** The report without the issues that the user ignored. */
+export function openValidation(report: ValidationReport): ValidationReport {
+  if (!report.ignored?.length) return report;
+  const ignored = new Set(report.ignored);
+  const issues = report.issues.filter((_, position) => !ignored.has(position));
+  const by_kind: Record<string, number> = {};
+  for (const issue of issues) {
+    const kind = typeof issue.kind === "string" ? issue.kind : Object.keys(issue.kind)[0];
+    by_kind[kind] = (by_kind[kind] ?? 0) + 1;
+  }
+  return { ...report, issues, by_kind, issues_found: issues.length, entries_with_issues: new Set(issues.map(issue => issue.entry_id)).size };
 }
 
 export function qaKindBadgeClass(kind: string): string {

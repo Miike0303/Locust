@@ -528,7 +528,9 @@ class AdditionalGates(PipelineCase):
         for text in ('{"count":0,"count":0,"issues":[]}', '{"count":NaN}', 'no json'):
             with self.assertRaises(pipeline.PipelineError):
                 pipeline.strict_json(text)
-        for report in ({"count": False, "issues": []}, {"count": 1, "issues": []}, {"count": 0, "issues": ["warning"]}):
+        for report in ({"count": False, "ignored": 0, "issues": []}, {"count": 1, "ignored": 0, "issues": []},
+                       {"count": 0, "ignored": 0, "issues": ["warning"]}, {"count": 0, "ignored": 1, "issues": []},
+                       {"count": 0, "issues": []}):
             with self.assertRaises(pipeline.PipelineError):
                 pipeline.gate_validation(report)
         good = row(self.game, source='こんにちは [emb exp="f.player"][l]', translation='Hello [emb exp="f.player"][l]',
@@ -638,7 +640,7 @@ class MockCli:
                         value.update(translation="Hello" if "ja" in args else "Hola", status="translated",
                                      provider_used="google", translated_at="2026-01-02")
         elif args[0] == "validate":
-            stdout = b'{"count":0,"issues":[]}'
+            stdout = b'{"count":0,"ignored":0,"issues":[]}'
         elif args[0] == "pivot":
             source, target = Path(args[1]), Path(args[3])
             self.rows[target] = copy.deepcopy(self.rows[source])
@@ -1149,7 +1151,7 @@ class FallbackTests(PipelineCase):
                         elif fault == "ready-columns":
                             cli.rows[db][0]["reviewed_at"] = "changed"
                     if args[0] == "validate" and fault == "unknown-control":
-                        report = {"count": 1, "issues": [{"entry_id": "script.rpy#1", "kind": "UnknownControl", "message": "unclassified"}]}
+                        report = {"count": 1, "ignored": 0, "issues": [{"entry_id": "script.rpy#1", "kind": "UnknownControl", "message": "unclassified"}]}
                         return subprocess.CompletedProcess(argv, 1, json.dumps(report).encode(), b"")
                     return result
                 with patch.object(pipeline, "read_database", side_effect=cli.read), patch.object(pipeline.subprocess, "run", side_effect=run):
@@ -1421,7 +1423,7 @@ class OrchestratorTests(PipelineCase):
                     if argv[3] == "validate" and Path(argv[4]).name == database:
                         validations += 1
                         if validations == 2:
-                            report = {"count": 1, "issues": [{"entry_id": "script.rpy#1", "kind": "Bad", "message": "synthetic"}]}
+                            report = {"count": 1, "ignored": 0, "issues": [{"entry_id": "script.rpy#1", "kind": "Bad", "message": "synthetic"}]}
                             return subprocess.CompletedProcess(argv, 1, json.dumps(report).encode(), b"")
                     return result
                 with reader, patch.object(pipeline.subprocess, "run", side_effect=intercept):
@@ -2387,7 +2389,7 @@ class ProductionTransportTests(unittest.TestCase):
                         if fault != "unknown-control": path.write_text(text, encoding="utf-8")
                     if argv[3] == "import": imported = True
                     if fault == "unknown-control" and argv[3] == "validate":
-                        report = {"count": 1, "issues": [{"entry_id": "unknown", "kind": "UnknownControl", "message": "unsafe"}]}
+                        report = {"count": 1, "ignored": 0, "issues": [{"entry_id": "unknown", "kind": "UnknownControl", "message": "unsafe"}]}
                         return subprocess.CompletedProcess(argv, 1, json.dumps(report).encode(), b"")
                     return result
                 with patch.object(pipeline.subprocess, "run", side_effect=run):
