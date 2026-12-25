@@ -83,6 +83,16 @@ pub(crate) fn cmd_restore_backup(id: &str, dry_run: bool) -> anyhow::Result<()> 
         println!("Already identical: {}", preview.identical.len());
     } else {
         println!("Restored backup {id} to its original game location.");
+        if !preview.changed_outside.is_empty() {
+            println!(
+                "{} file(s) had changed after the backup without an injection, as after an \
+                 update of the game. Their old version is back:",
+                preview.changed_outside.len()
+            );
+            for path in &preview.changed_outside {
+                println!("  {}", path.display());
+            }
+        }
     }
     let action = if dry_run { "Would remove" } else { "Removed" };
     println!(
