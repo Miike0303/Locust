@@ -1174,6 +1174,8 @@ fn parse_import_tmx(content: &str, project: &ImportLanguagePair) -> Result<Parse
         });
     if declared_source.is_none() {
         if let Some(range) = source_range {
+            // A unit before the header can be the reason, and the header has its own edit then.
+            edits.retain(|(other, _)| *other != range);
             edits.push((range, source.clone()));
         } else if let Some(at) = missing_source_at {
             edits.push((at..at, format!(" srclang=\"{source}\"")));
@@ -1498,6 +1500,16 @@ mod tests {
                 .unwrap()
                 .requires_confirmation
         );
+    }
+
+    #[test]
+    fn damaged_tmx_with_a_unit_before_its_header_is_an_error() {
+        let project = ImportLanguagePair {
+            source: Some("en".into()),
+            target: Some("es".into()),
+        };
+        let content = r#"<tmx version="1.4"><tu srclang="*all*"/><header srclang="EN"/></tmx>"#;
+        assert!(parse_import_catalog("tmx", content, &project).is_err());
     }
 
     #[test]

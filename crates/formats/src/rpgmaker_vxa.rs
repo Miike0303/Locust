@@ -441,6 +441,12 @@ impl<'a> MarshalReader<'a> {
         }
     }
 
+    /// The room to reserve for `count` values. A damaged count can be as large as the
+    /// file, at every level of nesting.
+    fn room(count: usize) -> usize {
+        count.min(1024)
+    }
+
     fn symbol(&mut self) -> Result<MarshalValue> {
         let value = self.read_value(false)?;
         if value.symbol_bytes().is_none() {
@@ -451,7 +457,7 @@ impl<'a> MarshalReader<'a> {
 
     fn ivars(&mut self) -> Result<Vec<(MarshalValue, MarshalValue)>> {
         let count = self.count(2)?;
-        let mut fields = Vec::with_capacity(count);
+        let mut fields = Vec::with_capacity(Self::room(count));
         for _ in 0..count {
             fields.push((self.symbol()?, self.read_value(false)?));
         }
@@ -586,7 +592,7 @@ impl<'a> MarshalReader<'a> {
             b'[' => {
                 let count = self.count(1)?;
                 let id = self.register();
-                let mut values = Vec::with_capacity(count);
+                let mut values = Vec::with_capacity(Self::room(count));
                 for _ in 0..count {
                     values.push(self.read_value(false)?);
                 }
@@ -595,7 +601,7 @@ impl<'a> MarshalReader<'a> {
             b'{' | b'}' => {
                 let count = self.count(2)?;
                 let id = self.register();
-                let mut pairs = Vec::with_capacity(count);
+                let mut pairs = Vec::with_capacity(Self::room(count));
                 for _ in 0..count {
                     pairs.push((self.read_value(false)?, self.read_value(false)?));
                 }

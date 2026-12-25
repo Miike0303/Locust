@@ -17,6 +17,7 @@ use locust_core::patch::GameLock;
 use serde::Serialize;
 
 use crate::rpgmaker_mv::RpgMakerMvPlugin;
+use crate::util::{decode_lzstring_base64_bounded, MAX_ENTRY_DECODED};
 
 /// Report of what `register_language` changed on disk.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -549,9 +550,12 @@ fn extend_fontfaces_array(raw: &str, lang: &str) -> Option<String> {
     }
     // Find first [ after FontFaces and extend
     let abs_open = fi + region.find('[')?;
-    let abs_close = fi + region.find(']')?;
+    let abs_close = abs_open + raw[abs_open..region_end].find(']')?;
     let arr = &raw[abs_open..=abs_close];
-    if arr.contains(lang) {
+    // Anything but quotes before the list, or another parameter in it: it is damaged.
+    let before = &raw[fi + key.len()..abs_open];
+    let quotes = |c: char| matches!(c, '"' | '\'' | '\\' | ':' | ' ');
+    if !before.chars().all(quotes) || arr.contains(':') || arr.contains(lang) {
         return None;
     }
     // Detect quote style inside array
@@ -726,12 +730,12 @@ fn patch_one_map(path: &Path, lang: &str, label: &str) -> Result<Option<PlannedF
     let original = std::fs::read(path)?;
     let (raw, _) = EncodingDetector::detect_and_decode(&original)?;
     let text = if path.extension().and_then(|e| e.to_str()) == Some("jsono") {
-        let units =
-            lz_str::decompress_from_base64(raw.trim()).ok_or_else(|| LocustError::ParseError {
+        decode_lzstring_base64_bounded(raw.trim(), MAX_ENTRY_DECODED).map_err(|_| {
+            LocustError::ParseError {
                 file: path.display().to_string(),
                 message: "failed to decompress map .jsono".into(),
-            })?;
-        String::from_utf16_lossy(&units)
+            }
+        })?
     } else {
         raw
     };

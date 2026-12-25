@@ -206,6 +206,16 @@ fn test_registration_utf8_length_clamp_window() {
 }
 
 #[test]
+fn damaged_font_list_is_left_alone() {
+    for list in ["][", "]['jp'", "['jp'", ""] {
+        let raw = format!(
+            r#"var $plugins = [{{"parameters":{{"FontFaces:arraystr":"{list}","A":"[1]"}}}}];"#
+        );
+        assert_eq!(extend_fontfaces_array(&raw, "es"), None, "{list}");
+    }
+}
+
+#[test]
 fn test_registration_utf8_fontfaces_window() {
     let mut raw =
         r#"var $plugins = [{"parameters":{"FontFaces:arraystr":"['jp','en']"}}]; /*"#.to_string();

@@ -1,5 +1,6 @@
 //! Byte ranges for editable HTML values. The original document is never
 //! reserialized: scripts, handlers, comments and inline formatting stay intact.
+use std::collections::HashMap;
 use std::ops::Range;
 
 pub(super) struct Slot {
@@ -72,6 +73,53 @@ fn reads_value(tag: &str) -> bool {
         .any(|read| tag.contains(read))
 }
 
+/// The open elements. A damaged page can leave hundreds of thousands open, so what
+/// is asked at every tag and text is counted instead of searched.
+#[derive(Default)]
+struct OpenTags {
+    names: Vec<String>,
+    counts: HashMap<String, usize>,
+    skipped: usize,
+}
+
+impl OpenTags {
+    fn push(&mut self, name: String) {
+        self.skipped += usize::from(super::is_skip_tag(&name));
+        *self.counts.entry(name.clone()).or_default() += 1;
+        self.names.push(name);
+    }
+
+    fn truncate(&mut self, len: usize) {
+        for name in self.names.drain(len..) {
+            self.skipped -= usize::from(super::is_skip_tag(&name));
+            if let Some(count) = self.counts.get_mut(&name) {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.counts.get(name).is_some_and(|&count| count > 0)
+    }
+
+    /// The place of the innermost open element with this name.
+    fn last_index(&self, name: &str) -> Option<usize> {
+        self.contains(name)
+            .then(|| self.names.iter().rposition(|open| open == name))
+            .flatten()
+    }
+
+    fn first_index(&self, name: &str) -> Option<usize> {
+        self.contains(name)
+            .then(|| self.names.iter().position(|open| open == name))
+            .flatten()
+    }
+
+    fn last(&self) -> Option<&str> {
+        self.names.last().map(String::as_str)
+    }
+}
+
 /// The slots to translate.
 pub(super) fn scan(content: &str) -> Vec<Slot> {
     let mut slots = scan_all(content);
@@ -84,17 +132,16 @@ pub(super) fn scan_all(content: &str) -> Vec<Slot> {
     let bytes = content.as_bytes();
     let lower = content.to_ascii_lowercase();
     let mut pos = 0;
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack = OpenTags::default();
     let mut slots = Vec::new();
     while pos < bytes.len() {
         if !starts_markup(bytes, pos) {
             let end = (pos + 1..bytes.len())
                 .find(|&at| starts_markup(bytes, at))
                 .unwrap_or(bytes.len());
-            let suppressed = stack.iter().any(|t| super::is_skip_tag(t));
-            let in_head = stack.iter().any(|t| t == "head");
-            if !suppressed && (!in_head || stack.last().is_some_and(|t| t == "title")) {
-                let kind = format!("text:{}", stack.last().map_or("body", String::as_str));
+            let in_head = stack.contains("head");
+            if stack.skipped == 0 && (!in_head || stack.last() == Some("title")) {
+                let kind = format!("text:{}", stack.last().unwrap_or("body"));
                 push_slot(content, pos..end, kind, &mut slots);
             }
             pos = end;
@@ -127,7 +174,7 @@ pub(super) fn scan_all(content: &str) -> Vec<Slot> {
         }
         let name = lower[name_start..name_end].to_string();
         if closing {
-            if let Some(index) = stack.iter().rposition(|tag| tag == &name) {
+            if let Some(index) = stack.last_index(&name) {
                 stack.truncate(index);
             }
             pos = end;
@@ -138,7 +185,7 @@ pub(super) fn scan_all(content: &str) -> Vec<Slot> {
             continue;
         }
         // `</head>` is optional: an element that cannot be in the head ends it.
-        if let Some(head) = stack.iter().position(|tag| tag == "head") {
+        if let Some(head) = stack.first_index("head") {
             let belongs_to_head = matches!(
                 name.as_str(),
                 "base"
@@ -151,12 +198,11 @@ pub(super) fn scan_all(content: &str) -> Vec<Slot> {
                     | "template"
                     | "title"
             );
-            if stack.len() == head + 1 && !belongs_to_head {
+            if stack.names.len() == head + 1 && !belongs_to_head {
                 stack.truncate(head);
             }
         }
-        let suppressed =
-            super::is_skip_tag(&name) || stack.iter().any(|tag| super::is_skip_tag(tag));
+        let suppressed = super::is_skip_tag(&name) || stack.skipped > 0;
         if !suppressed {
             // The value of a button is its label, unless the script reads it.
             let mut label = None;
@@ -232,7 +278,7 @@ pub(super) fn scan_all(content: &str) -> Vec<Slot> {
         }
         if name == "textarea" {
             let (text_end, close) = raw_text_end(bytes, &lower, end, &name);
-            if !suppressed && !stack.iter().any(|tag| tag == "head") {
+            if !suppressed && !stack.contains("head") {
                 // RCDATA decodes entities, but literal angle brackets are text.
                 push_slot(content, end..text_end, "text:textarea".into(), &mut slots);
             }
@@ -356,6 +402,15 @@ fn decode_entities_in(value: &str, attribute: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_page_with_many_open_tags_is_read_quickly() {
+        let count = 200_000;
+        let page = "<b>text</i>".repeat(count);
+        let started = std::time::Instant::now();
+        assert_eq!(scan(&page).len(), count);
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    }
 
     #[test]
     fn semicolonless_entities_follow_text_and_attribute_rules() {

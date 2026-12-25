@@ -21,9 +21,14 @@ impl EncodingDetector {
         }
 
         // Only use statistical detection for bytes that are not valid UTF-8.
-        let detection = chardet::detect(bytes);
-        let charset = detection.0.to_uppercase();
-        let confidence = detection.1;
+        // chardet does not count 0xA0 as a character. Without any other it answers
+        // "ascii", or panics when there is an escape byte too.
+        let (charset, confidence) = if bytes.iter().any(|&b| b >= 0x80 && b != 0xA0) {
+            let detection = chardet::detect(bytes);
+            (detection.0.to_uppercase(), detection.1)
+        } else {
+            ("ASCII".to_string(), 1.0)
+        };
 
         // Map chardet names to encoding_rs labels
         let label = match charset.as_str() {
@@ -144,6 +149,18 @@ mod tests {
         let (decoded, enc) = EncodingDetector::detect_and_decode(bytes).unwrap();
         assert_eq!(decoded, text);
         assert_eq!(enc, "UTF-8");
+    }
+
+    #[test]
+    fn damaged_text_with_an_escape_and_a_hard_space_is_read() {
+        // The detector panics on these two bytes when no other one is over 0x7F.
+        let (decoded, enc) = EncodingDetector::detect_and_decode(b"a\x1b b\xa0c").unwrap();
+        assert_eq!(
+            (decoded.as_str(), enc),
+            ("a\u{1b} b\u{a0}c", "windows-1252")
+        );
+        let (decoded, enc) = EncodingDetector::detect_and_decode(b"Pages\xa0A").unwrap();
+        assert_eq!((decoded.as_str(), enc), ("Pages\u{a0}A", "windows-1252"));
     }
 
     #[test]
