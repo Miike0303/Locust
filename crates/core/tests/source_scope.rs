@@ -95,15 +95,9 @@ async fn source_scope_precedes_all_core_side_effects() {
     let injector = MultiLangInjector::new(registry, db, backup);
     for mode in [OutputMode::Replace, OutputMode::Add] {
         let (tx, _rx) = tokio::sync::mpsc::channel(20);
+        let folder = (mode == OutputMode::Replace).then(|| output.clone());
         let error = injector
-            .inject(
-                &game,
-                "file-only",
-                mode,
-                vec!["es".into()],
-                Some(output.clone()),
-                tx,
-            )
+            .inject(&game, "file-only", mode, vec!["es".into()], folder, tx)
             .await
             .unwrap_err();
         assert!(

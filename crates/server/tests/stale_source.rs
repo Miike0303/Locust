@@ -125,15 +125,9 @@ async fn reject_obsolete_translation(format: &str) {
     let injector = MultiLangInjector::new(registry.clone(), db.clone(), backups.clone());
     for mode in [OutputMode::Replace, OutputMode::Add] {
         let (tx, _rx) = tokio::sync::mpsc::channel(20);
+        let folder = (mode == OutputMode::Replace).then(|| output.clone());
         let error = injector
-            .inject(
-                &game,
-                format,
-                mode,
-                vec!["en".into()],
-                Some(output.clone()),
-                tx,
-            )
+            .inject(&game, format, mode, vec!["en".into()], folder, tx)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("stale translation"));

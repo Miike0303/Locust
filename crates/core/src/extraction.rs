@@ -1116,6 +1116,12 @@ impl MultiLangInjector {
                 "require_binary_slot_fit is supported only for Replace mode".into(),
             ));
         }
+        if mode == OutputMode::Add && output_dir.is_some() {
+            return Err(LocustError::InjectionError(
+                "Add mode writes the language into the game itself; leave out output_dir, or use Replace mode to write a translated copy there"
+                    .into(),
+            ));
+        }
         if languages.len() != 1 {
             return Err(LocustError::InjectionError(
                 "one project database can inject exactly one target language per run; use a separate pivot/database for each target language"
@@ -3337,16 +3343,10 @@ mod tests {
             "contained"
         };
         let (tx, _rx) = mpsc::channel(100);
+        let output = (mode == OutputMode::Replace).then(|| fixture.path().join("output"));
         crate::database::ENTRY_ROWS_MATERIALIZED.with(|count| count.set(Some(0)));
         let result = injector
-            .inject(
-                &game,
-                format,
-                mode,
-                vec!["es".into()],
-                Some(fixture.path().join("output")),
-                tx,
-            )
+            .inject(&game, format, mode, vec!["es".into()], output, tx)
             .await;
         let materialized =
             crate::database::ENTRY_ROWS_MATERIALIZED.with(|count| count.replace(None));
@@ -3538,6 +3538,28 @@ mod tests {
         assert!(error.to_string().contains("unfinished"), "{error}");
         assert!(injector.backup_manager.list_backups().unwrap().is_empty());
         assert!(!output_dir.join("mygame-es").exists());
+    }
+
+    #[tokio::test]
+    async fn an_add_injection_with_an_output_folder_is_refused() {
+        let (_guards, injector, game, output) = setup_contained_injector();
+        let (tx, _rx) = mpsc::channel(100);
+        let error = injector
+            .inject(
+                &game,
+                "contained",
+                OutputMode::Add,
+                vec!["es".into()],
+                Some(output),
+                tx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("leave out output_dir"),
+            "{error}"
+        );
+        assert!(injector.backup_manager.list_backups().unwrap().is_empty());
     }
 
     #[tokio::test]
