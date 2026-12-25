@@ -919,13 +919,27 @@ fn is_program(path: &Path) -> bool {
     })
 }
 
+fn has_program(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|files| files.flatten().any(|file| is_program(&file.path())))
+}
+
 /// `Binaries/Win64` of Unreal, `lib/py3-windows-x86_64` of Ren'Py, and similar ones.
 fn is_program_folder(dir: &Path) -> bool {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
     let name = name.to_ascii_lowercase();
     let known = [
-        "binaries", "engine", "win64", "win32", "wingdk", "linux", "lib", "bin", "x64", "x86",
+        "binaries",
+        "engine",
+        "win64",
+        "win32",
+        "wingdk",
+        "linux",
+        "lib",
+        "bin",
+        "x64",
+        "x86",
         "x86_64",
+        "resources",
     ];
     known.contains(&name.as_str())
         || ["py2-", "py3-", "windows-", "linux-"]
@@ -935,9 +949,9 @@ fn is_program_folder(dir: &Path) -> bool {
 
 /// Resolve a file path (executable, .html, .rpy, etc.) to the game root directory.
 /// If the path is already a directory, return it as-is.
-/// If it's a file, walk up to find the directory that a plugin can detect. A
-/// program leaves only the folders where engines keep it, because the folder
-/// that contains all games can look like a game as well.
+/// If it's a file, walk up to find the directory that a plugin can detect, but
+/// not above the folder with the program, except the folders where engines keep
+/// it: the folder that contains all games can look like a game as well.
 pub fn resolve_game_root(path: &Path, registry: &FormatRegistry) -> PathBuf {
     if path.is_dir() {
         return path.to_path_buf();
@@ -954,10 +968,15 @@ pub fn resolve_game_root(path: &Path, registry: &FormatRegistry) -> PathBuf {
         if registry.detect(dir).is_some() {
             return dir.to_path_buf();
         }
-        if is_program(path) && !is_program_folder(dir) {
+        if !is_program_folder(dir) && (is_program(path) || has_program(dir)) {
             break;
         }
-        current = dir.parent();
+        // Not the drive, which holds everything. A program does not climb that far
+        // unless its own game is there.
+        let is_drive = |folder: &Path| folder.has_root() && folder.parent().is_none();
+        current = dir
+            .parent()
+            .filter(|parent| is_program(path) || !is_drive(parent));
     }
 
     // Fallback: return the parent directory of the file
@@ -2952,6 +2971,9 @@ mod tests {
                 "Unsupported/Binaries/Win64/Game.exe",
                 "Unsupported/Binaries/Win64",
             ),
+            // Its game is the folder with the program, and nothing above it.
+            ("Unsupported/readme.txt", "Unsupported"),
+            ("Unsupported/data/maps/01.map", "Unsupported/data/maps"),
         ] {
             assert_eq!(
                 resolve_game_root(&file(program), &registry),
@@ -2970,6 +2992,7 @@ mod tests {
             ),
             ("RenPy/lib/py3-windows-x86_64/RenPy.exe", "RenPy"),
             ("Plain/Engine/Binaries/Win64/UE4Game.exe", "Plain"),
+            ("Plain/resources/elevate.exe", "Plain"),
             ("Plain/data/maps/first/Map001.bin", "Plain"),
         ] {
             assert_eq!(
@@ -2977,6 +3000,48 @@ mod tests {
                 games.join(root),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn the_drive_is_not_a_game() {
+        struct Asked(Arc<std::sync::Mutex<Vec<PathBuf>>>);
+        impl FormatPlugin for Asked {
+            fn id(&self) -> &str {
+                "asked"
+            }
+            fn name(&self) -> &str {
+                "Asked"
+            }
+            fn supported_extensions(&self) -> &[&str] {
+                &[]
+            }
+            fn detect(&self, path: &Path) -> bool {
+                self.0.lock().unwrap().push(path.to_path_buf());
+                false
+            }
+            fn extract(&self, _path: &Path) -> Result<Vec<StringEntry>> {
+                unreachable!()
+            }
+            fn inject(&self, _path: &Path, _entries: &[StringEntry]) -> Result<InjectionReport> {
+                unreachable!()
+            }
+        }
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = FormatRegistry::new();
+        registry.register(Box::new(Asked(asked.clone())));
+        let dir = tempdir();
+        let drive = dir.path().ancestors().last().unwrap().to_path_buf();
+        let file = dir.path().join("maps/01.map");
+        assert_eq!(resolve_game_root(&file, &registry), dir.path().join("maps"));
+        let tested = std::mem::take(&mut *asked.lock().unwrap());
+        assert!(tested.contains(&dir.path().to_path_buf()));
+        assert!(!tested.contains(&drive), "{tested:?}");
+        // Unless the file is right there, as on a disc.
+        for file in ["no such file.map", "Binaries/Win64/no such game.exe"] {
+            asked.lock().unwrap().clear();
+            resolve_game_root(&drive.join(file), &registry);
+            assert!(asked.lock().unwrap().contains(&drive), "{file}");
         }
     }
 
