@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use locust_core::error::{LocustError, Result};
-use locust_core::extraction::{FormatPlugin, InjectionReport};
+use locust_core::extraction::{Extraction, FormatPlugin, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
 
 use crate::discovery::find_capital_data_dir;
@@ -70,6 +71,40 @@ impl WolfRpgPlugin {
 
         entries
     }
+}
+
+/// True when the bytes are spread as evenly as in an encrypted or compressed archive:
+/// more than 7.5 bits of information per byte, where texts and game data have about 6.
+/// The scan would find "texts" everywhere in it. Samples of the whole file decide, so an
+/// archive that also has images or music is still read.
+fn is_encrypted(mut file: impl Read + Seek) -> std::io::Result<bool> {
+    const SAMPLES: u64 = 16;
+    let len = file.seek(SeekFrom::End(0))?;
+    if len < 4096 {
+        return Ok(false);
+    }
+    let size = len.min(64 * 1024);
+    let mut sample = vec![0; size as usize];
+    for n in 0..SAMPLES {
+        file.seek(SeekFrom::Start((len - size) / (SAMPLES - 1) * n))?;
+        file.read_exact(&mut sample)?;
+        let mut counts = [0u32; 256];
+        for &byte in &sample {
+            counts[byte as usize] += 1;
+        }
+        let information: f64 = counts
+            .iter()
+            .filter(|&&count| count > 0)
+            .map(|&count| {
+                let share = f64::from(count) / size as f64;
+                -share * share.log2()
+            })
+            .sum();
+        if information <= 7.5 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 struct SjisStringRegion {
@@ -367,40 +402,50 @@ impl FormatPlugin for WolfRpgPlugin {
     }
 
     fn extract(&self, path: &Path) -> Result<Vec<StringEntry>> {
+        Ok(self.extract_with_diagnostics(path)?.entries)
+    }
+
+    fn extract_with_diagnostics(&self, path: &Path) -> Result<Extraction> {
+        let mut files = Vec::new();
         if path.is_file() {
-            let bytes = std::fs::read(path)?;
-            let filename = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            return Ok(WolfRpgPlugin::extract_strings_heuristic(
-                &bytes, &filename, path,
-            ));
-        }
-
-        let data_dir = find_capital_data_dir(path).ok_or_else(|| LocustError::ParseError {
-            file: path.display().to_string(),
-            message: "could not find Data directory".to_string(),
-        })?;
-
-        let mut all = Vec::new();
-        for entry in std::fs::read_dir(&data_dir)? {
-            let entry = entry?;
-            let fpath = entry.path();
-            if fpath.extension().is_some_and(|e| e == "wolf") {
-                let bytes = std::fs::read(&fpath)?;
-                let fname = fpath
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                all.extend(WolfRpgPlugin::extract_strings_heuristic(
-                    &bytes, &fname, &fpath,
-                ));
+            files.push(path.to_path_buf());
+        } else {
+            let data_dir = find_capital_data_dir(path).ok_or_else(|| LocustError::ParseError {
+                file: path.display().to_string(),
+                message: "could not find Data directory".to_string(),
+            })?;
+            for entry in std::fs::read_dir(&data_dir)? {
+                let file = entry?.path();
+                if file.extension().is_some_and(|e| e == "wolf") && file.is_file() {
+                    files.push(file);
+                }
             }
         }
-        Ok(all)
+
+        let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        for file in files {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            if is_encrypted(std::fs::File::open(&file)?)? {
+                warnings.push(format!(
+                    "{name} is encrypted or compressed; Locust cannot read its texts yet"
+                ));
+                continue;
+            }
+            let bytes = std::fs::read(&file)?;
+            entries.extend(Self::extract_strings_heuristic(&bytes, &name, &file));
+        }
+        if entries.is_empty() && !warnings.is_empty() {
+            return Err(LocustError::ParseError {
+                file: path.display().to_string(),
+                message: warnings.join("; "),
+            });
+        }
+        Ok(Extraction {
+            complete: warnings.is_empty(),
+            entries,
+            warnings,
+        })
     }
 
     fn inject_revision(
@@ -412,16 +457,35 @@ impl FormatPlugin for WolfRpgPlugin {
         // An id holds a position and a count, so a row that was read from a translated
         // file can have an id of no row of the original. That file stays the base.
         let mut bases = HashMap::new();
+        let mut repaired = Vec::new();
         for (file, original) in originals {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let rows = Self::extract_strings_heuristic(&original.read_bytes()?, &name, file);
+            let bytes = original.read_bytes()?;
+            if is_encrypted(Cursor::new(&bytes))? {
+                // An earlier version of Locust wrote into archives that it could not read.
+                if std::fs::read(file)? != bytes {
+                    std::fs::write(file, &bytes)?;
+                    repaired.push(file.clone());
+                }
+                continue;
+            }
+            let rows = Self::extract_strings_heuristic(&bytes, &name, file);
             let ids: std::collections::HashSet<_> = rows.into_iter().map(|row| row.id).collect();
             let mut of_file = entries.iter().filter(|entry| entry.file_path == *file);
             if of_file.all(|entry| ids.contains(&entry.id)) {
                 bases.insert(file.clone(), original.clone());
             }
         }
-        crate::revision::inject_into_originals(self, path, entries, &bases)
+        let mut report = crate::revision::inject_into_originals(self, path, entries, &bases)?;
+        for file in repaired {
+            report.warnings.push(format!(
+                "{} is encrypted, and an earlier injection had changed it; the original is back",
+                file.display()
+            ));
+            report.files_modified += 1;
+            report.files_written.push(file);
+        }
+        Ok(report)
     }
 
     fn inject(&self, path: &Path, entries: &[StringEntry]) -> Result<InjectionReport> {
@@ -484,6 +548,24 @@ impl FormatPlugin for WolfRpgPlugin {
                 continue;
             }
 
+            if is_encrypted(std::fs::File::open(&actual_path)?)? {
+                for entry in file_entries {
+                    let translated = entry.translation.is_some();
+                    report.skip(
+                        if translated {
+                            "unsupported"
+                        } else {
+                            "untranslated"
+                        },
+                        1,
+                    );
+                }
+                report.warnings.push(format!(
+                    "{} is encrypted or compressed, so nothing was written to it",
+                    actual_path.display()
+                ));
+                continue;
+            }
             let mut bytes = std::fs::read(&actual_path)?;
             let mut modified = false;
 
@@ -650,6 +732,91 @@ mod tests {
             bytes.push(0);
         }
         bytes
+    }
+
+    /// Bytes without a pattern, as in an encrypted archive.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 11) as u8
+        };
+        (0..len).map(|_| next()).collect()
+    }
+
+    #[test]
+    fn an_encrypted_archive_is_named_and_not_read_as_text() {
+        let dir = setup_fixture();
+        let data = find_capital_data_dir(dir.path()).unwrap();
+        let plugin = WolfRpgPlugin::new();
+        let readable = plugin.extract(dir.path()).unwrap();
+        let archive = data.join("BGM.wolf");
+        let bytes = noise(300_000);
+        fs::write(&archive, &bytes).unwrap();
+
+        let found = plugin.extract_with_diagnostics(dir.path()).unwrap();
+        assert_eq!(found.entries.len(), readable.len());
+        assert!(!found.complete);
+        assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+        assert!(found.warnings[0].contains("BGM.wolf"));
+
+        // A project of an earlier version of Locust can have rows of the noise.
+        let mut rows = WolfRpgPlugin::extract_strings_heuristic(&bytes, "BGM.wolf", &archive);
+        rows.truncate(3);
+        assert_eq!(rows.len(), 3);
+        for row in &mut rows {
+            row.translation = Some("A".into());
+        }
+        let report = plugin.inject(dir.path(), &rows).unwrap();
+        assert_eq!(report.skip_reasons.get("unsupported"), Some(&3));
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+
+        // The next injection repairs an archive that such a version had changed.
+        let backup = tempfile::tempdir().unwrap();
+        let original = backup.path().join("BGM.wolf");
+        fs::write(&original, &bytes).unwrap();
+        let mut damaged = bytes.clone();
+        damaged[1000..1010].fill(0);
+        fs::write(&archive, &damaged).unwrap();
+        let originals = HashMap::from([(
+            archive.clone(),
+            locust_core::backup::RevisionOriginal::capture(&original).unwrap(),
+        )]);
+        let report = plugin
+            .inject_revision(dir.path(), &mut rows, &originals)
+            .unwrap();
+        assert_eq!(fs::read(&archive).unwrap(), bytes);
+        assert_eq!(report.files_written, std::slice::from_ref(&archive));
+
+        for path in [archive.as_path(), dir.path()] {
+            for entry in fs::read_dir(&data).unwrap() {
+                let other = entry.unwrap().path();
+                if other != archive {
+                    fs::remove_file(other).unwrap();
+                }
+            }
+            let error = plugin.extract(path).unwrap_err().to_string();
+            assert!(error.contains("encrypted"), "{error}");
+        }
+    }
+
+    #[test]
+    fn game_texts_do_not_look_encrypted() {
+        let line = "勇者は旅に出た。The hero set out at dawn; 12 gold, 3 potions!";
+        let texts: Vec<String> = (0..400).map(|n| format!("{n}{line}{}", n * 7)).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let bytes = build_null_separated_sjis_fixture(&texts);
+        assert!(bytes.len() > 4096);
+        assert!(!is_encrypted(Cursor::new(&bytes)).unwrap());
+        assert!(is_encrypted(Cursor::new(noise(4096))).unwrap());
+        // Images first, texts later.
+        let mut mixed = noise(3_000_000);
+        for _ in 0..20 {
+            mixed.extend(&bytes);
+        }
+        assert!(!is_encrypted(Cursor::new(&mixed)).unwrap());
     }
 
     #[test]
