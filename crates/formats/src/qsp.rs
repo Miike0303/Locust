@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use locust_core::backup::RevisionOriginal;
 use locust_core::error::{LocustError, Result};
-use locust_core::extraction::{FormatPlugin, InjectionReport};
+use locust_core::extraction::{Extraction, FormatPlugin, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
 
 /// Per-character code shift used by QSP string fields (engine `QSP_CODREMOV`).
@@ -536,8 +536,18 @@ fn looks_like_variable_name(literal: &str) -> bool {
 fn extract_quoted_literals(code: &str, locations: &HashSet<String>) -> Vec<Option<String>> {
     scan_literals(code, locations)
         .into_iter()
-        .map(|(literal, _)| literal)
+        .map(|literal| literal.text)
         .collect()
+}
+
+/// A literal the player may read.
+struct Literal {
+    /// `None` when protected.
+    text: Option<String>,
+    /// It is the object-name argument of an object statement or function.
+    object: bool,
+    /// The code compares something with it (`if $way = 'север'`).
+    compared: bool,
 }
 
 /// What the engine reads in a first argument.
@@ -559,10 +569,18 @@ fn end_object_arguments(first_arguments: &mut Vec<(usize, Argument)>, depth: usi
     });
 }
 
-/// One slot per visible literal (`None` when protected), with whether it
-/// is the object-name argument of an object statement or function.
-fn scan_literals(code: &str, locations: &HashSet<String>) -> Vec<(Option<String>, bool)> {
+/// Whether the literal at `start..end` stands beside a comparison sign.
+fn beside_comparison(chars: &[char], start: usize, end: usize) -> bool {
+    let left = chars[..start].iter().rev().find(|c| !c.is_whitespace());
+    let right = chars[end..].iter().find(|c| !c.is_whitespace());
+    matches!(left, Some('=' | '<' | '>' | '!')) || matches!(right, Some('=' | '<' | '>' | '!'))
+}
+
+/// One slot per visible literal.
+fn scan_literals(code: &str, locations: &HashSet<String>) -> Vec<Literal> {
     let mut out = Vec::new();
+    // Elsewhere `=` assigns.
+    let mut condition = false;
     let chars: Vec<char> = code.chars().collect();
     let mut i = 0;
     let mut statement_start = true;
@@ -574,6 +592,7 @@ fn scan_literals(code: &str, locations: &HashSet<String>) -> Vec<(Option<String>
         let ch = chars[i];
         if ch == '"' || ch == '\'' {
             let (buf, end) = scan_quoted_literal(&chars, i);
+            let compared = condition && beside_comparison(&chars, i, end);
             i = end;
             if looks_player_visible(&buf) {
                 let identifier = buf.chars().all(|c| c.is_alphanumeric() || c == '_');
@@ -586,7 +605,11 @@ fn scan_literals(code: &str, locations: &HashSet<String>) -> Vec<(Option<String>
                 let object = first_arguments
                     .iter()
                     .any(|&(_, argument)| argument == Argument::Object);
-                out.push(((!protected).then_some(buf), object));
+                out.push(Literal {
+                    text: (!protected).then_some(buf),
+                    object,
+                    compared,
+                });
             }
             statement_start = false;
         } else if ch.is_alphanumeric() || ch == '_' || ch == '$' {
@@ -602,6 +625,9 @@ fn scan_literals(code: &str, locations: &HashSet<String>) -> Vec<(Option<String>
                 first_arguments.clear();
                 statement_start = true;
                 continue;
+            }
+            if matches!(token.as_str(), "if" | "elseif" | "iif" | "$iif" | "while") {
+                condition = true;
             }
             if matches!(token.as_str(), "and" | "or") {
                 end_object_arguments(&mut first_arguments, depth);
@@ -675,6 +701,7 @@ fn scan_literals(code: &str, locations: &HashSet<String>) -> Vec<(Option<String>
                     first_arguments.clear();
                     depth = 0;
                     statement_start = true;
+                    condition = false;
                 }
                 // An inline code block starts statements (`{jump 'x'}`).
                 '{' => statement_start = true,
@@ -757,20 +784,36 @@ fn offered_text(literal: String, locations: &HashSet<String>) -> Option<String> 
 const OBJECT_CONTEXT: &str = "Object name: OBJ, DELOBJ and $SELOBJ look it up by the name ADDOBJ \
     gave (ignoring case), so every copy needs the same translation.";
 
+/// Context shared by every copy of a text that the code compares.
+const COMPARED_CONTEXT: &str = "Compared text: the code of the game compares this word with a \
+    stored one, so every copy needs the same translation.";
+
+/// The texts that stand beside a comparison sign in a condition anywhere in
+/// this file. Unlike object names, the engine compares them with their case.
+fn compared_texts(game: &QspGame, references: &HashSet<String>) -> HashSet<String> {
+    all_code(game)
+        .flat_map(|code| scan_literals(code, references))
+        .filter(|literal| literal.compared)
+        .filter_map(|literal| literal.text)
+        .collect()
+}
+
+fn all_code(game: &QspGame) -> impl Iterator<Item = &String> {
+    game.locations
+        .iter()
+        .flat_map(|loc| std::iter::once(&loc.code).chain(loc.actions.iter().map(|a| &a.code)))
+}
+
 /// Lowercased object names: the offered first arguments of the object
 /// statements and functions anywhere in this file. Like `reference_names`,
 /// the set is per file: a copy in another module that never calls an object
 /// statement keeps its location context.
 fn object_names(game: &QspGame, references: &HashSet<String>) -> HashSet<String> {
     let mut names = HashSet::new();
-    let codes = game
-        .locations
-        .iter()
-        .flat_map(|loc| std::iter::once(&loc.code).chain(loc.actions.iter().map(|a| &a.code)));
-    for code in codes {
-        for (literal, object) in scan_literals(code, references) {
-            if let (Some(literal), true) = (literal, object) {
-                names.insert(literal.to_lowercase());
+    for code in all_code(game) {
+        for literal in scan_literals(code, references) {
+            if let (Some(text), true) = (literal.text, literal.object) {
+                names.insert(text.to_lowercase());
             }
         }
     }
@@ -781,12 +824,16 @@ fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<Stri
     let mut entries = Vec::new();
     let locations = reference_names(game);
     let objects = object_names(game, &locations);
+    let compared = compared_texts(game, &locations);
     let menu_locations = location_names(game);
     // A literal equal to an object name (`$selobj = 'Ключ'`, `*pl 'Ключ'`)
-    // shares the object context, so all copies translate alike.
+    // shares the object context, so all copies translate alike. The same goes
+    // for a compared text, which may be the name of an action (`$selact`).
     let code_context = |literal: &str, fallback: String| {
         if objects.contains(&literal.to_lowercase()) {
             OBJECT_CONTEXT.to_owned()
+        } else if compared.contains(literal) {
+            COMPARED_CONTEXT.to_owned()
         } else {
             fallback
         }
@@ -817,8 +864,15 @@ fn game_to_entries(game: &QspGame, filename: &str, file_path: &Path) -> Vec<Stri
             if looks_player_visible(&act.name) && !locations.contains(&act.name.to_lowercase()) {
                 let id = format!("{filename}#loc{li}#act{ai}#name");
                 let mut e = StringEntry::new(id, &act.name, file_path.to_path_buf());
-                e.tags = vec!["action".into()];
-                e.context = Some(format!("location:{} action", loc.name));
+                let compared = compared.contains(&act.name);
+                // A run translates equal texts once when tag and context agree.
+                let tag = if compared { "code_string" } else { "action" };
+                e.tags = vec![tag.into()];
+                e.context = Some(if compared {
+                    COMPARED_CONTEXT.to_owned()
+                } else {
+                    format!("location:{} action", loc.name)
+                });
                 entries.push(e);
             }
             for (qi, lit) in extract_quoted_literals(&act.code, &locations)
@@ -1074,6 +1128,10 @@ impl FormatPlugin for QspPlugin {
     }
 
     fn extract(&self, path: &Path) -> Result<Vec<StringEntry>> {
+        Ok(self.extract_with_diagnostics(path)?.entries)
+    }
+
+    fn extract_with_diagnostics(&self, path: &Path) -> Result<Extraction> {
         let files = Self::find_qsp_files(path);
         if files.is_empty() {
             return Err(LocustError::ParseError {
@@ -1082,17 +1140,36 @@ impl FormatPlugin for QspPlugin {
             });
         }
         let mut all = Vec::new();
+        let mut warnings = Vec::new();
         for fpath in &files {
-            let bytes = std::fs::read(fpath)?;
             let fname = fpath
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let game = parse_game(&bytes, &fname)?;
-            all.extend(game_to_entries(&game, &fname, fpath));
+            let game = std::fs::read(fpath)
+                .map_err(LocustError::from)
+                .and_then(|bytes| parse_game(&bytes, &fname));
+            match game {
+                Ok(game) => all.extend(game_to_entries(&game, &fname, fpath)),
+                // The other modules are of use without this one.
+                Err(error) if files.len() > 1 => {
+                    warnings.push(format!("skipped QSP file {fname}: {error}"));
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Ok(all)
+        if warnings.len() == files.len() {
+            return Err(LocustError::ParseError {
+                file: path.display().to_string(),
+                message: warnings.join("; "),
+            });
+        }
+        Ok(Extraction {
+            complete: warnings.is_empty(),
+            entries: all,
+            warnings,
+        })
     }
 
     fn inject_revision(
@@ -1874,6 +1951,71 @@ mod tests {
         );
     }
 
+    /// A direction stored in one location and compared in another works only
+    /// with one translation for both.
+    #[test]
+    fn qsp_compared_words_share_one_context() {
+        let dir = tempdir();
+        let code = concat!(
+            "$way = 'север' & *pl 'север'\r\n",
+            "if $way = 'север' or 'юг' = $way: *pl 'Вы идёте.'\r\n",
+            "$a = iif($way <> 'восток', 'запад', 'дом')\r\n",
+            "if $selact = 'Look around' & $b = 'дверь'",
+        );
+        let action_code = "$way = 'юг' & $end = 'запад'";
+        let path = create_qsp_reference_fixture(dir.path(), code, action_code);
+        let mut records = split_records(&read_u16le_units(&fs::read(&path).unwrap()).unwrap());
+        records.pop(); // The file ends with CRLF.
+        records[9] = encode_field("Look around");
+        fs::write(&path, write_u16le_units(&join_records(&records))).unwrap();
+        let entries = QspPlugin::new().extract(&path).unwrap();
+        // A run asks once for equal texts with equal context and tags.
+        let name = entries.iter().find(|entry| entry.id.ends_with("#name"));
+        assert_eq!(name.unwrap().tags, ["code_string"]);
+        let mut compared: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.context.as_deref() == Some(COMPARED_CONTEXT))
+            .map(|entry| entry.source.as_str())
+            .collect();
+        compared.sort_unstable();
+        assert_eq!(
+            compared,
+            [
+                "Look around",
+                "Look around",
+                "восток",
+                "север",
+                "север",
+                "север",
+                "юг",
+                "юг"
+            ]
+        );
+        let others: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.context.as_deref() != Some(COMPARED_CONTEXT))
+            .map(|entry| entry.source.as_str())
+            .collect();
+        for text in ["Вы идёте.", "запад", "дом", "дверь"] {
+            assert!(others.contains(&text), "{text}: {others:?}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_qsp_file_is_named_and_the_others_are_read() {
+        let dir = tempdir();
+        fs::write(dir.path().join("a.qsp"), build_minimal_qsp_game()).unwrap();
+        let damaged = dir.path().join("b.qsp");
+        fs::write(&damaged, b"old").unwrap();
+        let plugin = QspPlugin::new();
+        let found = plugin.extract_with_diagnostics(dir.path()).unwrap();
+        assert!(!found.entries.is_empty());
+        assert!(!found.complete, "saved rows of that file must stay");
+        assert_eq!(found.warnings.len(), 1);
+        assert!(found.warnings[0].contains("b.qsp"), "{:?}", found.warnings);
+        assert!(plugin.extract_with_diagnostics(&damaged).is_err());
+    }
+
     /// Each object statement and function names its object on its own, the
     /// match ignores case, and an unparenthesized `OBJ 'x'` argument ends at a
     /// comparison or `AND`/`OR`.
@@ -1897,6 +2039,7 @@ mod tests {
         let entries = QspPlugin::new().extract(&path).unwrap();
         let object = |name: &str| (name.to_owned(), OBJECT_CONTEXT.to_owned());
         let text = |text: &str| (text.to_owned(), "location:Bedroom code".to_owned());
+        let compared = |text: &str| (text.to_owned(), COMPARED_CONTEXT.to_owned());
         let rows: Vec<_> = entries
             .iter()
             .map(|e| (e.source.clone(), e.context.clone().unwrap_or_default()))
@@ -1914,11 +2057,11 @@ mod tests {
                 text("Описание дзеты"),
                 object("Эта"),
                 object("Тета"),
-                text("открыто"),
-                text("открыто"),
+                compared("открыто"),
+                compared("открыто"),
                 object("Йота"),
                 object("Каппа"),
-                text("нет"),
+                compared("нет"),
                 text("Есть."),
                 object("Лямбда"),
                 object("Мю"),
