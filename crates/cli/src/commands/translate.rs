@@ -183,6 +183,9 @@ async fn run_translation(
         initial_pending
     )?;
 
+    let paid = resolve_map.values().any(|provider| !provider.is_free());
+    let lease = db.begin_run(&chain, &opts.source_lang, &opts.target_lang, paid)?;
+
     // Paused has no counters. Snapshot the ledger boundary so cancellation can
     // report the engine's final receipts without including earlier runs.
     let previous_run_id = db
@@ -304,6 +307,10 @@ async fn run_translation(
 
     bar.finish_with_message(if interrupted { "Interrupted" } else { "Done!" });
     let result = handle.await;
+    // A run that crashed has no record of its cost.
+    if result.is_ok() {
+        lease.finish();
+    }
 
     let mut tokens = (0u64, 0u64, 0u64);
     if interrupted {

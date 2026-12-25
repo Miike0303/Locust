@@ -28,13 +28,26 @@ impl GameLock {
         if !root.is_dir() {
             return Err(lock_error("game root is not a directory"));
         }
+        let directory = Self::lock_directory(&root)?;
+        Self::acquire_in(root, &directory)
+    }
+
+    /// The same exclusion for a project file, or `None` while another process
+    /// has it.
+    pub(crate) fn try_database(database: &Path) -> Result<Option<Self>> {
+        let root = database.canonicalize()?;
+        let directory = Self::lock_directory(&root)?;
+        Self::try_acquire_in(root, &directory)
+    }
+
+    fn lock_directory(root: &Path) -> Result<PathBuf> {
         let base = dirs::data_local_dir()
             .ok_or_else(|| lock_error("cannot locate the user's local data directory"))?;
         let base = resolve_existing_parent(&base)?;
         // OS-selected base may itself have been relocated by the user. Resolve
         // it once, then refuse links/reparse points in our own lock namespace.
         let directory = base.join("locust-patch-locks-v1");
-        if directory.starts_with(&root) {
+        if directory.starts_with(root) {
             return Err(lock_error(
                 "lock storage must be outside the selected game directory",
             ));
@@ -54,10 +67,19 @@ impl GameLock {
             Err(error) => return Err(error.into()),
         }
         ensure_plain(&directory, true)?;
-        Self::acquire_in(root, &directory)
+        Ok(directory)
     }
 
     fn acquire_in(root: PathBuf, directory: &Path) -> Result<Self> {
+        Self::try_acquire_in(root.clone(), directory)?.ok_or_else(|| {
+            LocustError::PatchError(format!(
+                "game busy: another patch operation is using {}; wait for it to finish and retry",
+                root.display()
+            ))
+        })
+    }
+
+    fn try_acquire_in(root: PathBuf, directory: &Path) -> Result<Option<Self>> {
         ensure_plain(directory, true)?;
         let mut directory_options = OpenOptions::new();
         directory_options.read(true);
@@ -101,12 +123,7 @@ impl GameLock {
         let lock_result = file.try_lock();
         match lock_result {
             Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(LocustError::PatchError(format!(
-                    "game busy: another patch operation is using {}; wait for it to finish and retry",
-                    root.display()
-                )));
-            }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
         // Reject a swapped namespace after opening/locking; no game mutation
@@ -122,11 +139,11 @@ impl GameLock {
                 return Err(lock_error("lock file was replaced while being opened"));
             }
         }
-        Ok(Self {
+        Ok(Some(Self {
             _file: file,
             _directory: directory_file,
             root,
-        })
+        }))
     }
 
     /// Canonical directory used as the shared lock identity.

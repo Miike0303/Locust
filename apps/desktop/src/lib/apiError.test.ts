@@ -52,6 +52,18 @@ test("a read that met another project asks to try again in EN and ES", () => {
 	}
 });
 
+test("a project that another Locust program translates is explained in EN and ES", () => {
+	for (const locale of ["en", "es"] as const) {
+		setLocale(locale);
+		for (const frame of ["", "409: "]) {
+			const message = localizeApiError(`${frame}Another Locust program is already translating this project. Wait for it to finish, or stop it there.`);
+			assert.equal(message, locale === "es"
+				? "Otro programa de Locust ya está traduciendo este proyecto. Espere a que termine o deténgalo allí."
+				: "Another Locust program is already translating this project. Wait for it to finish, or stop it there.");
+		}
+	}
+});
+
 test("inject language and output containment errors have EN/ES guidance", () => {
 	const cases = [
 		["invalid target language code: use 1 to 35 ASCII letters, digits, '-' or '_'", "api.error.invalidTargetLanguageCode"],

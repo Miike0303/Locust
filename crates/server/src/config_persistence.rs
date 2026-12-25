@@ -26,13 +26,20 @@ fn startup_failure(state: &AppState) -> Option<String> {
     })
 }
 
-/// Project opening has already succeeded. A recent-list write failure must not
+/// The last step of opening a project, for HTTP and desktop. The opening has
+/// already succeeded. A recent-list write failure must not
 /// masquerade as a failed open; keep the live project and return a visible warning.
 pub async fn remember_open_project(
     state: &AppState,
     outcome: &ProjectOpenOutcome,
     saved_database: bool,
 ) -> Option<String> {
+    let db = state.db.clone();
+    match crate::run_blocking(move || db.settle_interrupted_run()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!("could not record an interrupted run: {error}"),
+        Err(error) => tracing::warn!("could not record an interrupted run: {error}"),
+    }
     if let Some(warning) = startup_failure(state) {
         return Some(warning);
     }

@@ -1612,6 +1612,8 @@ export const es: Record<keyof typeof en, string> = {
     "Todavía hay una traducción en curso. Espere a que termine o cancélela, y vuelva a intentarlo.",
   "api.error.patchApplyInFlight":
     "Ya se está aplicando un parche a esta carpeta de juego. Espere a que termine o cancele antes de iniciar otro.",
+  "api.error.translatedElsewhere":
+    "Otro programa de Locust ya está traduciendo este proyecto. Espere a que termine o deténgalo allí.",
   "api.error.projectBusy":
     "Todavía hay una operación de proyecto en curso. Espere a que termine antes de abrir otro proyecto.",
   "api.error.glossaryConflict": "La entrada del glosario cambió o se eliminó mientras la editaba. Se conserva su borrador. Cancele la edición y vuelva a abrir la entrada para revisar la versión más reciente.",
