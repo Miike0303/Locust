@@ -108,6 +108,16 @@ impl Fixture {
     }
 
     fn assert_refused_without_writes(&self, db: &Database) {
+        self.assert_refused(db, &["Direct", "recording", "restore", "pristine"]);
+    }
+
+    /// Some file was changed outside of Locust. It may be a new version of the game,
+    /// which the backup of the whole folder would undo.
+    fn assert_refused_as_changed(&self, db: &Database) {
+        self.assert_refused(db, &["no longer matches", "move the whole folder away"]);
+    }
+
+    fn assert_refused(&self, db: &Database, words: &[&str]) {
         let game = self.temp.path().join("game");
         let before = snapshot(&game);
         let backups = snapshot(self.store.root());
@@ -116,14 +126,9 @@ impl Fixture {
             .inject(db, "game")
             .expect_err("must not install a partial mix");
         let message = error.to_string();
-        assert!(
-            message.contains("Direct") && message.contains("recording"),
-            "{message}"
-        );
-        assert!(
-            message.contains("restore") && message.contains("pristine"),
-            "{message}"
-        );
+        for word in words {
+            assert!(message.contains(word), "{message}");
+        }
         assert_eq!(snapshot(&game), before, "no game or journal writes");
         assert_eq!(snapshot(self.store.root()), backups, "no new backup");
         assert_eq!(db.get_injection(Some("es")).unwrap(), recording);
@@ -309,7 +314,7 @@ fn new_pivot_after_partial_restore_refused_before_writes() {
     f.inject(&first, "game").unwrap();
     f.store.restore(&partial.id).unwrap();
     let second = f.pivot("b.db", 2);
-    f.assert_refused_without_writes(&second);
+    f.assert_refused_as_changed(&second);
 }
 
 #[test]
@@ -333,5 +338,5 @@ fn new_pivot_over_drifted_game_refused_before_writes() {
     )
     .unwrap();
     let second = f.pivot("b.db", 2);
-    f.assert_refused_without_writes(&second);
+    f.assert_refused_as_changed(&second);
 }

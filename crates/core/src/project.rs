@@ -952,10 +952,16 @@ fn update_project_with(
     let game = (plugin, path.as_path());
     if paths_identical(old, &path) {
         let project = update.database_path;
-        return merge_game(db, registry, game, project, Vec::new(), |saved, entries| {
+        let updated = merge_game(db, registry, game, project, Vec::new(), |saved, entries| {
             refuse_injected_text(saved, entries, &path)?;
             refuse_other_game(saved, entries)
-        });
+        })?;
+        // A translated copy in another folder is of the version before.
+        // The update is done, so this may not turn it into an error.
+        if let Err(error) = db.forget_injections(Some(game_folder(&path))) {
+            tracing::warn!("injections of the version before stay recorded: {error}");
+        }
+        return Ok(updated);
     }
 
     let project = folder_open_db_path_with(&path, config_dir, writable)?;
@@ -987,6 +993,8 @@ fn update_project_with(
             _ => old,
         };
         candidate.forget_open_run()?;
+        let moved = moved_from(&saved_recordings(candidate)?, &path);
+        candidate.forget_injections(moved.as_deref())?;
         candidate.relocate_rows(old, &std::path::absolute(game_folder(&path))?)
     };
     // Under a name of its own first, so a failed copy never touches another file.

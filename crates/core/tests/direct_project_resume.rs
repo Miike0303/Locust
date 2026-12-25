@@ -162,6 +162,52 @@ fn a_new_version_is_not_read_from_files_that_are_still_translated() {
     let outcome = fixture.update(&fixture.game).unwrap();
     assert_eq!(outcome.stale_source_reset, 0);
     assert_eq!(outcome.database_path, fixture.database);
+    let recorded = || {
+        let project = Database::open(&fixture.database).unwrap();
+        project.list_recorded_langs().unwrap().len()
+    };
+    assert_eq!(recorded(), 1, "the injection into this folder");
+    // A translated copy in another folder has the files of the old version.
+    let copy = fixture.temp.path().join("translated-copy");
+    fs::create_dir(&copy).unwrap();
+    let copy = copy.display();
+    fixture.sql(&format!("UPDATE injected_files SET root='{copy}'"));
+    fixture.update(&fixture.game).unwrap();
+    assert_eq!(recorded(), 0);
+}
+
+#[test]
+fn an_updated_game_is_not_sent_to_the_backup_of_the_old_version() {
+    let fixture = Fixture::new();
+    let other = Database::open(&fixture.temp.path().join("other.locust.db")).unwrap();
+    let mut row = StringEntry::new("hero", "勇者", fixture.game.join("story.txt"));
+    row.translation = Some("Hero".into());
+    row.status = StringStatus::Approved;
+    other.save_entries(&[row]).unwrap();
+    let refusal = || {
+        inject_direct(
+            &fixture.registry,
+            &other,
+            &BackupManager::new(fixture.temp.path().join("backups")),
+            &fixture.game,
+            "resume-test",
+            &["en".into()],
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    let error = refusal();
+    assert!(
+        error.contains("restore-backup <id>, with --dry-run"),
+        "{error}"
+    );
+    // The new version may have the same text here and other files elsewhere.
+    for text in ["勇者", "勇者 2"] {
+        fs::write(fixture.game.join("story.txt"), text).unwrap();
+        let error = refusal();
+        assert!(error.contains("move the whole folder away"), "{error}");
+        assert!(!error.contains("restore-backup"), "{error}");
+    }
 }
 
 #[test]
@@ -180,7 +226,7 @@ fn a_new_version_is_not_read_from_a_copy_of_the_translated_game() {
     assert_eq!(left, ["game 2"]);
 
     fs::write(copy.join("story.txt"), "勇者").unwrap();
-    // A run that was cut belongs to the project of the version before.
+    // A run that was cut and the injections belong to the project of the version before.
     let run = "open_translation_run";
     Database::open(&fixture.database)
         .unwrap()
@@ -192,6 +238,7 @@ fn a_new_version_is_not_read_from_a_copy_of_the_translated_game() {
     for (project, kept) in [(&fixture.database, true), (&outcome.database_path, false)] {
         let project = Database::open(project).unwrap();
         assert_eq!(project.get_project_metadata(run).unwrap().is_some(), kept);
+        assert_eq!(!project.list_recorded_langs().unwrap().is_empty(), kept);
     }
 }
 
