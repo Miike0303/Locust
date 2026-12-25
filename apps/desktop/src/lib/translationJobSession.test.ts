@@ -18,7 +18,7 @@ registerHooks({
   load(url, context, nextLoad) {
     const p = url.replace(/\\/g, "/");
     const modules: Record<string, string> = {
-      "/src/lib/api.ts": `export async function cancelTranslation(id){globalThis.__sessionHarness.cancellations.push(id);}
+      "/src/lib/api.ts": `export async function cancelTranslation(id){const h=globalThis.__sessionHarness;h.cancellations.push(id);if(h.cancelError)throw h.cancelError;}
         export async function startTranslation(){throw new Error('unexpected translation start');}
         export async function estimateTranslation(){throw new Error('estimate was not explicitly requested');}
         export async function getProviders(){return [];}
@@ -510,14 +510,36 @@ test("job not found on resubscribe is terminal and stops retries", (ctx) => {
   h.handlers.onFailed({ type: "failed", error: "job not found" });
   h.handlers.onClosed();
   ctx.mock.timers.tick(60_000);
-  assert.equal(h.snapshot.error, t("api.error.jobNotFound"));
+  // How it ended is unknown: it may have finished while the connection was lost.
+  assert.equal(h.snapshot.error, t("queue.jobOutcomeUnknown"));
+  const modal = renderModal();
+  assert.ok(modal.includes(t("translate.outcomeUnknown")));
+  assert.ok(!modal.includes(t("translate.failed")));
+  assert.ok(!modal.includes("bg-danger"));
   assert.equal(h.snapshot.disconnected, false);
   assert.equal(h.jobId, null);
   assert.equal(session.subscribedTranslationJobId(), null);
   assert.equal(h.translating, false);
-  assert.equal(h.toasts.length, 1);
-  assert.equal(h.toasts[0][0], "error");
+  assert.deepEqual(h.toasts, [["warning", t("queue.jobOutcomeUnknown")]]);
   assert.equal(h.subscriptions.length, 2);
+});
+
+test("cancelling a job that the server no longer has ends it with an unknown result", async () => {
+  h.subscriptions = []; h.toasts = [];
+  attach("forgotten-job");
+  (h as any).cancelError = new Error("503: busy");
+  await session.requestTranslationCancel();
+  assert.equal(h.translating, true, "another error leaves the job running");
+  h.toasts = [];
+  (h as any).cancelError = new Error("404: job not found");
+  await session.requestTranslationCancel();
+  (h as any).cancelError = null;
+  assert.equal(h.translating, false);
+  assert.equal(h.jobId, null);
+  assert.equal(session.subscribedTranslationJobId(), null);
+  assert.equal(h.snapshot.error, t("queue.jobOutcomeUnknown"));
+  assert.equal(h.snapshot.cancelling, false);
+  assert.deepEqual(h.toasts, [["warning", t("queue.jobOutcomeUnknown")]]);
 });
 
 test("replacing a disconnected job cancels its retry and ignores its late events", (ctx) => {

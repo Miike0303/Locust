@@ -399,3 +399,10 @@ export function normalizeProviderHealth(payload: ProviderHealthPayload): Provide
   }
   return { ok: payload.ok, message: t(key), rawMessage };
 }
+
+/** The server no longer has the job: it ended a while ago. */
+export function jobIsMissing(error: unknown): boolean {
+  const raw = error instanceof ApiError ? error.raw : error instanceof Error ? error.message : String(error);
+  const { status, body } = parseApiError(raw);
+  return status === 404 || (status === null && body.trim() === "job not found");
+}

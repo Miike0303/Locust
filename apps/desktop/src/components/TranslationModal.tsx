@@ -330,6 +330,7 @@ export default function TranslationModal({
 	const cancelling = jobSnapshot?.cancelling ?? false;
 	const disconnected = jobSnapshot?.disconnected ?? false;
 	const error = jobSnapshot?.error ?? null;
+	const outcomeUnknown = jobSnapshot?.outcomeUnknown ?? false;
 	const completed = jobSnapshot?.completed ?? 0;
 	const total = jobSnapshot?.total ?? 0;
 	const costSoFar = jobSnapshot?.costSoFar ?? 0;
@@ -651,13 +652,13 @@ export default function TranslationModal({
 						<div className="space-y-4">
 							<div className="w-full bg-border rounded-full h-3">
 								<div
-									className={`h-3 rounded-full transition-all ${error ? "bg-danger" : completedWithErrors ? "bg-warning" : "bg-accent"}`}
+									className={`h-3 rounded-full transition-all ${outcomeUnknown || completedWithErrors ? "bg-warning" : error ? "bg-danger" : "bg-accent"}`}
 									style={{ width: `${progressPercent}%` }}
 								/>
 							</div>
-							<div className={`text-center text-body ${error ? "text-danger" : completedWithErrors ? "text-warning" : ""}`}>
+							<div className={`text-center text-body ${outcomeUnknown || completedWithErrors ? "text-warning" : error ? "text-danger" : ""}`}>
 								{error
-									? t("translate.failed")
+									? t(outcomeUnknown ? "translate.outcomeUnknown" : "translate.failed")
 									: completedWithErrors
 										? t("translate.completedWithErrors")
 										: done
@@ -690,7 +691,7 @@ export default function TranslationModal({
 								</div>
 							)}
 							{error && (
-								<div className="p-2 bg-danger-muted border border-danger rounded text-body text-danger">
+								<div className={`p-2 border rounded text-body ${outcomeUnknown ? "bg-warning-muted border-warning text-warning" : "bg-danger-muted border-danger text-danger"}`}>
 									{error}
 								</div>
 							)}

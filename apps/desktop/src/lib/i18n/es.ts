@@ -1055,6 +1055,7 @@ export const es: Record<keyof typeof en, string> = {
   "translate.completedWithErrors": "Completado con errores",
   "translate.completedWithErrorsSummary": "Completado con errores · Textos traducidos: {translated} · Lotes fallidos: {count}",
   "translate.failed": "La traducción falló",
+  "translate.outcomeUnknown": "Resultado desconocido",
   "translate.pendingRetryHint": "Los textos sin traducir siguen pendientes. Puede volver a traducirlos.",
   "queue.completedWithErrors": "{name} completado con errores · Textos traducidos: {translated} · Lotes fallidos: {count}",
   "queue.translationFailed": "La traducción de {name} falló · Lotes fallidos: {count}",
