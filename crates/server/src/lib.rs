@@ -449,6 +449,8 @@ pub struct AppState {
     pub project_exclusive: Arc<AtomicUsize>,
     /// Patch rollbacks that are running, in any game folder.
     pub rollbacks: Arc<AtomicUsize>,
+    /// The step of the injection or restore that is running.
+    pub file_progress: Arc<locust_core::backup::progress::Progress>,
     /// Test fixture owners drop after the database and other state fields.
     #[allow(dead_code)] // Read by unit tests; production states keep this empty.
     test_temp_dirs: std::sync::Mutex<Vec<tempfile::TempDir>>,
@@ -585,6 +587,7 @@ fn create_app_state_in(data_dir: &Path) -> Result<Arc<AppState>, StartupError> {
         current_project: Arc::new(RwLock::new(None)),
         project_exclusive: Arc::new(AtomicUsize::new(0)),
         rollbacks: Arc::new(AtomicUsize::new(0)),
+        file_progress: Arc::default(),
         test_temp_dirs: std::sync::Mutex::new(Vec::new()),
     }))
 }
@@ -631,6 +634,7 @@ fn create_test_state_inner(db: Arc<Database>) -> Arc<AppState> {
         current_project: Arc::new(RwLock::new(None)),
         project_exclusive: Arc::new(AtomicUsize::new(0)),
         rollbacks: Arc::new(AtomicUsize::new(0)),
+        file_progress: Arc::default(),
         test_temp_dirs: std::sync::Mutex::new(vec![backup_root_guard]),
     })
 }
@@ -831,6 +835,7 @@ pub fn create_router_with_origins(state: Arc<AppState>, origins: OriginPolicy) -
         .route("/api/stats/files", get(get_file_stats))
         .route("/api/runs", get(list_translation_runs))
         .route("/api/jobs/active", get(routes::jobs::active_jobs))
+        .route("/api/file-activity", get(routes::jobs::file_activity))
         .route(
             "/api/translate/start",
             post(translate_start).layer(import_body_limit()),

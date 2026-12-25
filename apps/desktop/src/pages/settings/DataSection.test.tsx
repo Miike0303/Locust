@@ -47,6 +47,7 @@ const hooks = registerHooks({
         "@tanstack/react-query": `export const useQuery=()=>h.query??({data:{entries:[${JSON.stringify(backup)}],unreadable:[]},isPending:false,isError:false,refetch:()=>{}});`,
         "../../lib/i18n": "export const useT=()=>h.t;export const useLocale=()=>({locale:h.getLocale(),setLocale(){}});",
         "../../stores/toastStore": "export const addToast=(...args)=>h.toasts.push(args);",
+        "../../components/FileActivity": "export default ()=>'file activity';",
       };
       if (stubs[specifier]) return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent("const h=globalThis.__dataPreviewTest;" + stubs[specifier])}` };
     }
@@ -223,6 +224,7 @@ for (const failure of ["", "disk full"]) {
     const restore = dialog().props.onConfirm();
     while (!writes().length) await new Promise(resolve => setTimeout(resolve));
     assert.ok(markup().includes(running));
+    assert.ok(markup().includes("file activity"));
     assert.deepEqual(actions().map(node => node.props.disabled), [true, true]);
     finish();
     await restore;

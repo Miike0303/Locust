@@ -23,6 +23,7 @@ import {
 import { formatProviderOptionLabel, resolveProviderReadiness } from "../lib/providerReadiness";
 import { detectSourceLanguage, readProjectLanguages } from "../lib/translationDefaults";
 import { draftProjectKey } from "../stores/draftStore";
+import FileActivityLine from "./FileActivity";
 import { useFastWorkflowStore } from "../stores/fastWorkflowStore";
 
 function displayError(message: string, t: TranslateFn): string {
@@ -87,7 +88,7 @@ export function FastWorkflowView({ receipt, isRunning, cancelRequested = false, 
 			{total > 0 ? <>
 				<label htmlFor="fast-workflow-progress" className="text-caption text-text-muted">{t("fastWorkflow.progress", { completed: Math.min(completed, total), total })}</label>
 				<progress id="fast-workflow-progress" className="w-full h-2 accent-accent" value={Math.min(completed, total)} max={total} />
-			</> : <p className="text-caption text-text-muted flex items-center gap-1.5"><Loader2 size={13} className="animate-spin" aria-hidden="true" />{t("fastWorkflow.stageWorking")}</p>}
+			</> : <p className="text-caption text-text-muted flex items-center gap-1.5"><Loader2 size={13} className="animate-spin" aria-hidden="true" />{isRunning && current.id === "inject" ? <FileActivityLine fallback={t("fastWorkflow.stageWorking")} /> : t("fastWorkflow.stageWorking")}</p>}
 		</div>}
 		<p className="text-caption text-text-muted flex items-center gap-1.5"><Clock3 size={14} aria-hidden="true" />{remaining === null ? t("fastWorkflow.etaLearning") : t("fastWorkflow.eta", { minutes: Math.max(0, Math.ceil(remaining / 60)) })}</p>
 		{providerComplete && receipt.status !== "completed" && <p className="text-body text-accent-fg">{t("fastWorkflow.providerComplete")}</p>}

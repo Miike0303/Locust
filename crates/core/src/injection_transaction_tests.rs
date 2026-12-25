@@ -1358,6 +1358,38 @@ fn an_injection_removes_the_copies_that_earlier_ones_left() {
 }
 
 #[test]
+fn an_injection_reports_its_steps() {
+    use crate::backup::progress::{track, Progress, Step as Shown};
+    let outer = fixture();
+    let root = outer.path().join("game");
+    let progress = std::sync::Arc::new(Progress::default());
+    let shown = || progress.now().map(|now| now.step);
+    track(&progress, || {
+        run(
+            &root,
+            "fixture",
+            None,
+            || {
+                assert_eq!(shown(), None);
+                Ok(())
+            },
+            |work, selected| {
+                assert_eq!(shown(), Some(Shown::Write));
+                plugin(work, selected)
+            },
+            |_| {
+                let now = progress.now().unwrap();
+                assert_eq!(now.step, Shown::Check);
+                assert!(now.total > 0 && now.done > 0, "{now:?}");
+                Ok(())
+            },
+        )
+        .unwrap();
+    });
+    assert_eq!(shown(), None);
+}
+
+#[test]
 fn a_changed_file_is_moved_out_of_the_working_copy() {
     let outer = fixture();
     let root = outer.path().join("game");

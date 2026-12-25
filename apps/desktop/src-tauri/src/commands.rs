@@ -884,11 +884,14 @@ async fn apply_run_inject(
         let registry = s.format_registry.clone();
         let db = s.db.clone();
         let backup = s.backup_manager.clone();
+        let progress = s.file_progress.clone();
         let report = tokio::task::spawn_blocking(move || {
             let _exclusive = exclusive;
-            locust_core::extraction::inject_direct(
-                &registry, &db, &backup, &game_path, &format_id, &languages,
-            )
+            locust_core::backup::progress::track(&progress, || {
+                locust_core::extraction::inject_direct(
+                    &registry, &db, &backup, &game_path, &format_id, &languages,
+                )
+            })
         })
         .await
         .map_err(|e| e.to_string())?
@@ -912,9 +915,11 @@ async fn apply_run_inject(
         let languages = params.languages.clone();
         // Backing up, copying and writing a game takes minutes without an await.
         let runtime = tokio::runtime::Handle::current();
+        let progress = s.file_progress.clone();
         let report = run_blocking(move || {
-            runtime.block_on(injector.inject_with_options(
-                &PathBuf::from(&params.project_path),
+            let path = PathBuf::from(&params.project_path);
+            let injected = injector.inject_with_options(
+                &path,
                 &params.format_id,
                 locust_core::extraction::MultiLangInjectionOptions {
                     mode,
@@ -923,7 +928,8 @@ async fn apply_run_inject(
                 params.languages,
                 params.output_dir.map(PathBuf::from),
                 tx,
-            ))
+            );
+            locust_core::backup::progress::track(&progress, || runtime.block_on(injected))
         })
         .await?
         .map_err(|e| e.to_string())?;

@@ -43,6 +43,13 @@ pub(crate) async fn active_jobs(
     axum::Json(crate::active_jobs(&state))
 }
 
+/// `GET /api/file-activity`: what a running injection or restore is doing.
+pub(crate) async fn file_activity(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+) -> axum::Json<Option<locust_core::backup::progress::Activity>> {
+    axum::Json(state.file_progress.now())
+}
+
 pub(crate) fn cancel_job(state: &AppState, job_id: &str) -> Result<StatusCode, ApiError> {
     if let Some(job) = state.active_jobs.get(job_id) {
         let already_done = job

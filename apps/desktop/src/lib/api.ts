@@ -767,6 +767,10 @@ export const inject = (params: InjectParams): Promise<MultiLangReport> =>
     : request<MultiLangReport>("/inject", { method: "POST", body: JSON.stringify(params) }))
     .finally(refreshGameState);
 
+/** The step of the injection or restore that is running. `total` is an estimate, or 0. */
+export interface FileActivity { step: string; done: number; total: number }
+export const getFileActivity = (): Promise<FileActivity | null> => request("/file-activity", undefined, 404);
+
 /** Register a language in RM multi-lang UI (Iavra / VisuMZ / Map choices). */
 export interface RegisterLangParams {
   game_path: string;

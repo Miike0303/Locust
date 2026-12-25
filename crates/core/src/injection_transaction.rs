@@ -6,7 +6,7 @@
 //! costs a full work copy plus changed-file originals, in addition to the legacy
 //! user backup. No hardlinks are used. Recovery never writes a project database.
 use crate::{
-    backup::{bounded_file_work, file_worker_count, BackupManager},
+    backup::{bounded_file_work, file_worker_count, progress, BackupManager},
     database::sha256_file,
     error::{LocustError, Result},
     extraction::InjectionReport,
@@ -1625,7 +1625,7 @@ fn is_recovery_data(root: &Path, entry: &walkdir::DirEntry) -> bool {
 }
 
 /// Bytes of the files that [`inventory`] will read, without reading them.
-fn size_of(root: &Path, selection: &Path) -> u64 {
+pub(crate) fn size_of(root: &Path, selection: &Path) -> u64 {
     walkdir::WalkDir::new(selection)
         .follow_links(false)
         .into_iter()
@@ -1705,7 +1705,7 @@ fn copy_verified(source: &Path, dest: &Path, expected: &Fingerprint) -> Result<(
 /// `durable` when the copy must survive a power cut.
 fn copy_checked(source: &Path, dest: &Path, expected: &Fingerprint, durable: bool) -> Result<()> {
     let mut output = File::create_new(dest)?;
-    std::io::copy(&mut File::open(source)?, &mut output)?;
+    progress::copy(&mut File::open(source)?, &mut output)?;
     if durable {
         output.sync_all()?;
     }
@@ -1950,8 +1950,11 @@ fn run_with_mode_hook<B, T>(
     if let Err(e) = remove_earlier_copies(root) {
         tracing::warn!("copies of earlier injections stay: {e}");
     }
-    ensure_space_for_work(root, size_of(root, &selected))?;
+    let game_bytes = size_of(root, &selected);
+    ensure_space_for_work(root, game_bytes)?;
     let mut backup = backup()?;
+    // The files are read, copied, and the copies are read.
+    progress::step(progress::Step::Copy, game_bytes.saturating_mul(3));
     let before = inventory(root, &selected, true)?;
     // The backup can be on the same disk.
     let bytes = before.files.values().map(|file| file.size).sum();
@@ -2467,9 +2470,11 @@ fn prepare(
     } else {
         work.clone()
     };
+    progress::step(progress::Step::Write, 0);
     let (injected, tracked) =
         crate::patch::stream::track_prepared_staging(|| inject(&work, &selected_copy));
     let mut report = injected?;
+    progress::step(progress::Step::Check, bytes);
     let after = inventory(&work, &work, false)?;
     for path in after.files.keys() {
         if new_scratch(path, before) && !tracked.owns_file(&work.join(path)) {
