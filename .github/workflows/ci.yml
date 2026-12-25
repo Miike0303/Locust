@@ -95,6 +95,8 @@ jobs:
         run: npm run build
 
       - name: Frontend unit tests
+        # --test-timeout names a test that hangs, but does not end the run.
+        timeout-minutes: 15
         working-directory: apps/desktop
         run: npm run test:unit
 
@@ -257,6 +259,8 @@ jobs:
         run: npm run build
 
       - name: Frontend unit tests
+        # --test-timeout names a test that hangs, but does not end the run.
+        timeout-minutes: 15
         working-directory: apps/desktop
         run: npm run test:unit
 
