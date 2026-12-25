@@ -1,6 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { AlertTriangle, RotateCw } from "lucide-react";
 import { t } from "../lib/i18n";
+import { addLog } from "../stores/logStore";
 
 type Props = {
 	children?: ReactNode;
@@ -26,6 +27,7 @@ export default class RouteErrorBoundary extends Component<Props, State> {
 
 	componentDidCatch(error: Error, info: ErrorInfo): void {
 		console.error("[route] screen crashed", error, info.componentStack);
+		addLog("error", t("route.crash.title"), [String(error), error.stack, info.componentStack].filter(Boolean).join("\n"), "ui");
 	}
 
 	handleReload = (): void => {
