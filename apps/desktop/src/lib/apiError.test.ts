@@ -1339,6 +1339,22 @@ for (const locale of ["en", "es"] as const) {
 	});
 }
 
+test("an undo that an update of the game stops says what to do in EN and ES", () => {
+	const body = "patch verification failed: 2 file(s) changed after the patch was installed, as after an update of the game: data/a.json, www/b.js. Nothing was changed. Force puts back the files from before the patch";
+	setLocale("en");
+	assert.equal(
+		localizeApiError(`409: ${body}`),
+		"2 file(s) changed after the patch was installed, as after an update of the game: data/a.json, www/b.js. Nothing was changed. Force puts back the files from before the patch. If the game was updated, let its store check the files afterwards, or install the new version again.",
+	);
+	setLocale("es");
+	assert.equal(
+		localizeApiError(body),
+		"2 archivo(s) cambiaron después de instalar el parche, como ocurre al actualizar el juego: data/a.json, www/b.js. No se modificó nada. Forzar devuelve los archivos anteriores al parche. Si el juego se actualizó, pida después a su tienda que verifique los archivos o instale de nuevo la versión nueva.",
+	);
+	setLocale("en");
+	assert.notEqual(localizeApiError(`${body}\nmore`), localizeApiError(body));
+});
+
 test("owned refusal near misses keep the unknown-error fallback", () => {
 	for (const locale of ["en", "es"] as const) {
 		setLocale(locale);

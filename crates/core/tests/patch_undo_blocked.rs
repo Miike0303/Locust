@@ -121,6 +121,59 @@ fn a_file_in_place_of_a_folder_is_reported_before_the_undo_changes_anything() {
     assert_undone(root);
 }
 
+#[test]
+fn an_undo_after_an_update_of_the_game_needs_force() {
+    let dir = installed();
+    let root = dir.path();
+    fs::write(root.join("story.txt"), b"version 2").unwrap();
+    for run in [preview_rollback, rollback] {
+        let error = run(root, RollbackOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("1 file(s) changed after the patch was installed"),
+            "{error}"
+        );
+        assert!(error.contains("story.txt") && !error.contains("data.txt"));
+        assert_eq!(fs::read(root.join("story.txt")).unwrap(), b"version 2");
+        assert_eq!(fs::read(root.join("app/data.txt")).unwrap(), b"PATCHED");
+        assert!(root.join("tl/0.txt").is_file() && root.join(".locust/receipt.json").is_file());
+    }
+    let preview = preview_rollback(root, FORCE).unwrap();
+    let report = rollback(root, FORCE).unwrap();
+    for messages in [preview.messages, report.messages] {
+        assert!(
+            messages.iter().any(|text| text.contains("story.txt")),
+            "{messages:?}"
+        );
+    }
+    assert_undone(root);
+}
+
+#[test]
+fn an_undo_goes_on_when_the_files_are_the_original_ones_gone_or_compiled_again() {
+    let files = [
+        ("story.txt", ORIG),
+        ("app/data.txt", ORIG),
+        ("story.rpyc", ORIG),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("app")).unwrap();
+    for (name, _) in files {
+        fs::write(root.join(name), b"orig").unwrap();
+    }
+    apply(root, &patch(root, &files), ApplyOptions::default(), |_| {}).unwrap();
+    // An earlier undo stopped after the first file, and Ren'Py wrote its own again.
+    fs::write(root.join("story.txt"), b"orig").unwrap();
+    fs::remove_file(root.join("app/data.txt")).unwrap();
+    fs::write(root.join("story.rpyc"), b"compiled by the game").unwrap();
+    rollback(root, RollbackOptions::default()).unwrap();
+    for (name, _) in files {
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"orig", "{name}");
+    }
+}
+
 // Windows already took this for "not there"; Unix reports it in another way.
 #[test]
 fn a_file_in_place_of_the_folder_of_an_added_file_does_not_stop_an_undo() {

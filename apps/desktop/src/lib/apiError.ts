@@ -236,11 +236,15 @@ export function isMalformedPoStringError(raw: string): boolean {
 const VERSION_TOKEN = String.raw`[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?`;
 const DOWNGRADE_VERSIONS = new RegExp(`^patch downgrade blocked: installed (${VERSION_TOKEN}), incoming (${VERSION_TOKEN})$`);
 
+const PATCH_FILES_CHANGED = /^patch verification failed: ([1-9][0-9]*) file\(s\) changed after the patch was installed, as after an update of the game: ([^\r\n]+)\. Nothing was changed\. Force puts back the files from before the patch$/;
+
 /** Narrow owned families; IDs/versions are useful, nested diagnostics are not. */
 function mapRecoveryDetails(body: string): string | null {
 	if (/[\r\n]/.test(body)) return null;
 	const references = /^backup error: backup is referenced by ([1-9][0-9]*) project\(s\); release their references before deleting it$/.exec(body);
 	if (references?.[0] === body) return t("api.error.backupReferenced", { count: references[1] });
+	const changed = PATCH_FILES_CHANGED.exec(body);
+	if (changed?.[0] === body) return t("api.error.patchFilesChanged", { count: changed[1], files: changed[2] });
 	const backup = /^backup error: backup (\S+) has no readable manifest\.json: [^\r\n]+$/.exec(body);
 	if (backup?.[0] === body) return t("api.error.backupManifestUnreadable", { id: backup[1] });
 

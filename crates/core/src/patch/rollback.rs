@@ -8,14 +8,15 @@ use crate::database::sha256_path;
 use crate::error::{LocustError, Result};
 
 use super::manifest::{
-    BackupBaseline, BackupManifest, JournalState, ReceiptAdded, ReceiptReplaced,
+    BackupBaseline, BackupManifest, JournalState, Receipt, ReceiptAdded, ReceiptReplaced,
 };
 use super::store::{PatchStatus, PatchStore};
 use super::zipsec::{case_fold_key, safe_stored_rel};
 
 #[derive(Debug, Clone, Default)]
 pub struct RollbackOptions {
-    /// When true, delete user-edited added files without aborting for confirmation.
+    /// When true, delete user-edited added files, and put the originals over replaced
+    /// files that changed later, without aborting for confirmation.
     pub delete_modified_added: bool,
 }
 
@@ -282,6 +283,24 @@ fn rollback_under_lock_impl(
                 ));
             };
 
+            let changed = changed_since(game_root, &receipt, bm)?;
+            if !changed.is_empty() && !opts.delete_modified_added {
+                return Err(LocustError::PatchVerificationFailed(format!(
+                    "{} file(s) changed after the patch was installed, as after an update of the \
+                     game: {}. Nothing was changed. Force puts back the files from before the patch",
+                    changed.len(),
+                    shortened(&changed)
+                )));
+            }
+            let overwritten = (!changed.is_empty()).then(|| {
+                format!(
+                    "{} file(s) had changed after the patch was installed; the ones from before \
+                     it take their place: {}",
+                    changed.len(),
+                    shortened(&changed)
+                )
+            });
+
             let (delete_set, edited, unreadable) = classify_added(game_root, &receipt.added, bm)?;
 
             if !edited.is_empty() && !opts.delete_modified_added {
@@ -305,7 +324,9 @@ fn rollback_under_lock_impl(
                     restored: bm.files.len(),
                     deleted: delete_set.len(),
                     baseline: Some(bm.baseline),
-                    messages: vec!["dry-run: patch can be rolled back".into()],
+                    messages: std::iter::once("dry-run: patch can be rolled back".to_string())
+                        .chain(overwritten)
+                        .collect(),
                     aborted_edited: vec![],
                     torn_deleted: edited,
                 });
@@ -338,12 +359,55 @@ fn rollback_under_lock_impl(
                 restored,
                 deleted: delete_set.len(),
                 baseline: Some(baseline),
-                messages: vec![msg],
+                messages: std::iter::once(msg).chain(overwritten).collect(),
                 aborted_edited: vec![],
                 torn_deleted: edited,
             })
         }
     }
+}
+
+/// Files that the patch replaced and that are neither its own nor the original now.
+/// After an update of the game, the backup is of the older version. A file that
+/// is gone, or that cannot be read, is left to the restore. Ren'Py compiles its
+/// scripts again when it starts, so those say nothing.
+fn changed_since(
+    game_root: &Path,
+    receipt: &Receipt,
+    backup: &BackupManifest,
+) -> Result<Vec<String>> {
+    let replaced = receipt.replaced.iter();
+    let installed: HashMap<_, _> = replaced
+        .map(|file| (case_fold_key(Path::new(&file.path)), &file.patched_sha256))
+        .collect();
+    let mut changed = Vec::new();
+    for original in &backup.files {
+        let relative = safe_stored_rel(&original.path)?;
+        let compiled = relative.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("rpyc") || extension.eq_ignore_ascii_case("rpymc")
+        });
+        let Some(patched) = installed.get(&case_fold_key(&relative)) else {
+            continue;
+        };
+        let target = game_root.join(&relative);
+        if compiled || !target.is_file() {
+            continue;
+        }
+        if sha256_path(&target).is_ok_and(|hash| hash != **patched && hash != original.sha256) {
+            changed.push(original.path.clone());
+        }
+    }
+    Ok(changed)
+}
+
+/// The first names of a list that can be long.
+fn shortened(paths: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut text = paths[..paths.len().min(SHOWN)].join(", ");
+    if paths.len() > SHOWN {
+        text += &format!(" and {} more", paths.len() - SHOWN);
+    }
+    text
 }
 
 /// The system refuses the name, or a parent is a file now (Unix says so; Windows
