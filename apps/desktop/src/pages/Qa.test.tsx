@@ -38,10 +38,10 @@ const hooks = registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { default: Qa } = await import("./Qa.tsx");
+const { default: Qa, qaViews } = await import("./Qa.tsx");
 const { getValidationIssues, getValidationSummary, setValidationIssueIgnored, setValidationKindIgnored } = await import("../lib/api.ts");
 const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false, staleTime: Infinity, gcTime: Infinity } } });
-beforeEach(() => { useProjectStore.getState().clearProject(); client.clear(); h.project = null; setLocale("en"); h.runOptions = undefined; h.runObserver = undefined; h.validate = async () => clean; });
+beforeEach(() => { qaViews.clear(); useProjectStore.getState().clearProject(); client.clear(); h.project = null; setLocale("en"); h.runOptions = undefined; h.runObserver = undefined; h.validate = async () => clean; });
 after(() => { useProjectStore.getState().clearProject(); client.clear(); hooks.deregister(); Reflect.deleteProperty(globalThis, "__qaTest"); setLocale("en"); });
 
 function render(path = "/qa") {
@@ -246,9 +246,30 @@ test("QA is additive in the router, follows Review in navigation and starts the 
   const page = readFileSync(new URL("./Qa.tsx", import.meta.url), "utf8");
   assert.ok(app.includes('<Route path="/qa" element={<Qa />} />'));
   assert.match(layout, /to: "\/review"[^\n]*\n[^\n]*to: "\/qa", icon: ShieldCheck, labelKey: "nav.qa"/);
-  assert.ok(page.includes("startValidationWorklist([issue.entry_id]); navigate(\"/editor\")"));
-  assert.match(page, /setKind\(counts.kind\); setOffset\(0\)/);
-  assert.match(page, /setIncludeIgnored\(e.target.checked\); setOffset\(0\)/);
+  assert.ok(page.includes("startValidationWorklist(walk.ids, walk.index); navigate(\"/editor\")"));
+  assert.match(page, /setView\(\{ kind: counts.kind, offset: 0 \}\)/);
+  assert.ok(page.includes("useEffect(() => { if (projectKey) qaViews.set(projectKey, view); }, [projectKey, view]);"));
+  assert.match(page, /setView\(\{ includeIgnored: e.target.checked, offset: 0 \}\)/);
+});
+
+test("the QA page comes back to the place where the user left it", () => {
+  seed([issue], 120);
+  qaViews.set(draftProjectKey(fixture), { kind: "EmptyTranslation", includeIgnored: true, offset: 50 });
+  const last = () => client.getQueryCache().getAll().filter(q => q.queryKey[0] === "validation-issues").pop()?.queryKey.slice(2);
+  render();
+  assert.deepEqual(last(), ["EmptyTranslation", true, 50]);
+  // A link to another kind of issue starts at its first page.
+  render("/qa?kind=NumberMismatch");
+  assert.deepEqual(last(), ["NumberMismatch", false, 0]);
+  // Each project has its own place.
+  h.project = { ...fixture, database_path: "C:\\Projects\\other.db" };
+  render();
+  assert.deepEqual(last(), [undefined, false, 0]);
+});
+
+test("a row that was solved after the check says so", () => {
+  seed([issue, { ...issue, id: 2, solved: true }]);
+  assert.equal(render().split(`>${t("qa.solved")}<`).length, 2);
 });
 
 

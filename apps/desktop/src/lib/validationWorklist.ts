@@ -16,6 +16,17 @@ export function uniqueIssueEntryIds(
 	return out;
 }
 
+/** The rows of a page that still need work, with the place of the chosen one. */
+export function issueWalk<T extends { entry_id: string; ignored: boolean; solved?: boolean; source: string | null }>(
+	issues: readonly T[],
+	chosen: T,
+): { ids: string[]; index: number } {
+	const ids = uniqueIssueEntryIds(issues.filter(
+		(issue) => issue === chosen || (!issue.ignored && !issue.solved && issue.source !== null),
+	));
+	return { ids, index: ids.indexOf(chosen.entry_id) };
+}
+
 /** Clamp step within `[0, len)`. Empty list → 0. */
 export function stepWorklistIndex(
 	current: number,

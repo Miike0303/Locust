@@ -176,6 +176,8 @@ export const en = {
   "qa.ignoreKind": "Ignore all of this kind ({count})",
   "qa.restoreKind": "Restore all of this kind ({count})",
   "qa.ignored": "Ignored",
+  "qa.solved": "Already solved",
+  "qa.solvedHint": "This row changed after the check. Run the validation again to update the list.",
   "qa.unavailable": "Unavailable",
   "qa.noTranslation": "No translation",
   "qa.notChecked": "Not checked yet",

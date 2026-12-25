@@ -5,10 +5,11 @@ use rusqlite::{params, Connection};
 use crate::error::Result;
 use crate::models::{ValidationIssue, ValidationKind};
 use crate::validation::{
-    StoredValidationIssue, ValidationIssueFilter, ValidationIssueUpdateError, ValidationIssuesPage,
-    ValidationKindCounts, ValidationSummary,
+    is_solved, StoredValidationIssue, ValidationIssueFilter, ValidationIssueUpdateError,
+    ValidationIssuesPage, ValidationKindCounts, ValidationSummary,
 };
 
+use super::strings::read_entry;
 use super::{lock_connection, write_transaction, Database};
 
 // Existing kinds use serde's externally tagged enum representation: a JSON
@@ -119,11 +120,18 @@ impl Database {
                     source: row.get(5)?,
                     translation: row.get(6)?,
                     file_path: row.get(7)?,
+                    solved: false,
                 })
             },
         )?;
+        let mut issues = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for issue in &mut issues {
+            // A row that cannot be read is not solved; the list still opens.
+            let entry = read_entry(&conn, &issue.entry_id).ok().flatten();
+            issue.solved = entry.is_some_and(|entry| is_solved(&issue.kind_data, &entry));
+        }
         Ok(ValidationIssuesPage {
-            issues: rows.collect::<rusqlite::Result<_>>()?,
+            issues,
             total,
             offset: filter.offset,
             limit,
@@ -214,6 +222,9 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{StringEntry, StringStatus};
+    use crate::validation::Validator;
+    use std::path::PathBuf;
 
     fn issue(entry_id: &str, kind: ValidationKind) -> ValidationIssue {
         ValidationIssue {
@@ -448,6 +459,57 @@ mod tests {
         db.save_validation_issues(&issues).await.unwrap();
         db.save_validation_issues(&issues).await.unwrap();
         assert_eq!(db.get_validation_issues(None).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_issue_that_was_solved_after_the_check_says_so() {
+        let db = Database::open_in_memory().unwrap();
+        let mut rows = Vec::new();
+        for (id, source, translation) in [
+            ("same", "Hello", "Hello"),
+            ("tag", "Hi {a} {b}", "Hola"),
+            ("one", "Yes", "Sí"),
+            ("two", "Yes", "Si"),
+            ("cleared", "Stop", "Stop"),
+        ] {
+            let mut row = StringEntry::new(id, source, PathBuf::from("a.json"));
+            row.translation = Some(translation.into());
+            row.status = StringStatus::Translated;
+            rows.push(row);
+        }
+        db.save_entries(&rows).unwrap();
+        let mut issues = Validator::validate_all(&rows);
+        issues.push(issue("gone", ValidationKind::EmptyTranslation));
+        db.save_validation_issues(&issues).await.unwrap();
+        let solved = || -> Vec<(String, bool)> {
+            let page = db.list_validation_issues(&Default::default()).unwrap();
+            page.issues
+                .into_iter()
+                .map(|issue| (issue.entry_id, issue.solved))
+                .collect()
+        };
+        let unsolved = solved();
+        assert!(unsolved.len() >= 7, "{unsolved:?}");
+        assert!(unsolved.iter().all(|(_, solved)| !solved), "{unsolved:?}");
+
+        for (id, translation) in [
+            ("same", "Hola"),
+            ("tag", "Hola {a}"),
+            ("two", "Sí"),
+            ("cleared", ""),
+        ] {
+            db.save_translation(id, translation, "mock").await.unwrap();
+        }
+        let after = solved();
+        // Only the check of the whole project can tell for `one` and `two`.
+        assert_eq!(
+            after.iter().filter(|(_, solved)| *solved).count(),
+            2,
+            "{after:?}"
+        );
+        assert!(after.contains(&("same".into(), true)));
+        assert!(after.contains(&("tag".into(), true)));
+        assert!(after.contains(&("tag".into(), false)));
     }
 
     #[tokio::test]
