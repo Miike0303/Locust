@@ -326,6 +326,15 @@ export const es: Record<keyof typeof en, string> = {
   "table.editTranslation": "Editar traducción",
   "table.saving": "Guardando…",
   "table.unsaved": "Borrador: sin guardar en el proyecto",
+  "unsaved.waiting": "Cambios por guardar: {count}. Locust los guarda cuando termina la traducción.",
+  "unsaved.left": "Cambios sin guardar: {count}. No están en el proyecto ni en el juego.",
+  "unsaved.saved": "Cambios guardados: {count}. Un juego que ya se escribió no los tiene: vuelva a inyectar.",
+  "unsaved.older": "Algunos son de antes de abrir el proyecto por última vez: revíselos antes de guardar.",
+  "unsaved.lost": "El proyecto ya no tiene el texto de {count} de ellos.",
+  "unsaved.discardLost": "Descartar esos",
+  "unsaved.discarded": "Se descartó un cambio cuyo texto ya no está en el proyecto",
+  "unsaved.save": "Guardar ahora",
+  "unsaved.show": "Mostrarlos",
   "detail.status.translated": "Traducida",
   "detail.status.error": "Error",
   "settings.configLoadFailed": "No se pudieron leer sus ajustes. Locust usa valores temporales y protege el archivo original. Repare la configuración indicada y reinicie la app antes de guardar ajustes.",
@@ -1110,6 +1119,7 @@ export const es: Record<keyof typeof en, string> = {
   "inject.recordingKey": "(clave de registro)",
   "inject.selected": "Seleccionados: {langs}",
   "inject.selectedNone": "ninguno",
+  "inject.unsavedEdits": "Cambios sin guardar: {count}. El juego no los tendrá. Cierre esta ventana para guardarlos en el editor.",
   "inject.noTranslations": "Los últimos conteos cargados no muestran textos traducidos ni aprobados. Revise las traducciones antes de inyectar.",
   "inject.multiRecording": "Elija el idioma traducido en este proyecto. Para otro idioma, cree y traduzca un proyecto puente independiente.",
   "inject.outputFolder": "Carpeta de salida",
@@ -1587,7 +1597,7 @@ export const es: Record<keyof typeof en, string> = {
   "api.error.http": "Error del servidor {status}: {body}",
   "api.error.invalidJson": "Respuesta no válida de {path}.",
   "api.error.translationInFlight":
-    "Todavía hay una traducción en curso. Espere a que termine o cancele antes de abrir otro proyecto.",
+    "Todavía hay una traducción en curso. Espere a que termine o cancélela, y vuelva a intentarlo.",
   "api.error.patchApplyInFlight":
     "Ya se está aplicando un parche a esta carpeta de juego. Espere a que termine o cancele antes de iniciar otro.",
   "api.error.projectBusy":

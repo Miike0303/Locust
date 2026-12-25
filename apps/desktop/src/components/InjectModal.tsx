@@ -2,7 +2,8 @@ import { IS_TAURI } from "../lib/runtime";
 import { ApiError } from "../lib/apiError";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { queryClient } from "../lib/queryClient";
-import { draftProjectKey } from "../stores/draftStore";
+import { draftProjectKey, useDraftStore } from "../stores/draftStore";
+import { refusedEdits } from "../lib/unsavedEdits";
 import { X, FolderOpen, FileCheck, AlertCircle, Package } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import {
@@ -108,6 +109,8 @@ export default function InjectModal({
 		readStats,
 		readStats,
 	);
+	const countUnsaved = () => refusedEdits(useDraftStore.getState().drafts, project ? draftProjectKey(project) : "").length;
+	const unsavedEdits = useSyncExternalStore(useDraftStore.subscribe, countUnsaved, countUnsaved);
 	const { dialogRef, dialogProps, titleProps } = useModalA11y({
 		open: open && !!project,
 		ownEscape: false,
@@ -603,6 +606,12 @@ export default function InjectModal({
 						{stats?.translated === 0 && stats.approved === 0 && stats.reviewed === 0 && (
 							<p role="status" className="p-3 bg-warning-muted border border-warning rounded text-body text-warning">
 								{t("inject.noTranslations")}
+							</p>
+						)}
+
+						{unsavedEdits > 0 && (
+							<p role="status" className="p-3 bg-warning-muted border border-warning rounded text-body text-warning">
+								{t("inject.unsavedEdits", { count: unsavedEdits })}
 							</p>
 						)}
 

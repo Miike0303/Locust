@@ -44,6 +44,7 @@ import { addToast } from "../stores/toastStore";
 import { addLog, useLogStore } from "../stores/logStore";
 import FilterBar from "../components/FilterBar";
 import StringTable from "../components/StringTable";
+import UnsavedEditsBar from "../components/UnsavedEditsBar";
 import DetailPanel from "../components/DetailPanel";
 import { draftEntryKey, draftProjectKey } from "../stores/draftStore";
 import TranslationModal from "../components/TranslationModal";
@@ -552,6 +553,8 @@ export default function Editor() {
 					</div>
 				</div>
 			</header>
+
+			{hasProject && <UnsavedEditsBar projectKey={projectKey} />}
 
 			{validationWorklist && validationWorklist.length > 0 && (
 				<div className="flex items-center gap-3 px-4 py-1.5 border-b border-warning bg-warning-muted text-warning">

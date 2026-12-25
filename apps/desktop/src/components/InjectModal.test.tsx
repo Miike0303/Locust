@@ -8,6 +8,7 @@ import { queryClient } from "../lib/queryClient.ts";
 import { draftProjectKey } from "../lib/projectScope.ts";
 import { saveProjectLanguages } from "../lib/translationDefaults.ts";
 import { useLogStore } from "../stores/logStore.ts";
+import { draftEntryKey, useDraftStore } from "../stores/draftStore.ts";
 
 // Follow the existing modal tests: run real callbacks and SSR with a small
 // hook harness. Keep the API client real and capture its Tauri commands.
@@ -220,6 +221,19 @@ for (const locale of ["en", "es"] as const) {
       fontsMissing = missing.map(letters => [...letters]);
       await inject("add");
       assert.equal(renderToStaticMarkup(render()).includes(start), shown);
+    }
+  });
+
+  test(`${locale} Inject counts the edits that are not in the project`, () => {
+    reset(locale, "add", false);
+    const start = locale === "en" ? "Edits not saved: 1." : "Cambios sin guardar: 1.";
+    assert.ok(!renderToStaticMarkup(render()).includes(start));
+    const key = draftEntryKey(draftProjectKey(h.project as never), "row");
+    useDraftStore.setState({ drafts: { [key]: { text: "New", baseline: "Old", error: "busy", saving: false } } });
+    try {
+      assert.ok(renderToStaticMarkup(render()).includes(start));
+    } finally {
+      useDraftStore.setState({ drafts: {} });
     }
   });
 

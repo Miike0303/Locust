@@ -212,6 +212,9 @@ export interface FolderOpenOptions {
 
 let opensInFlight = 0;
 
+// The draft store listens to the window: the plain API client must not load it.
+const draftStore = () => import("../stores/draftStore");
+
 /** Disable reads synchronously, then revert in-flight reads before the backend switches. */
 export async function openProjectTransition(open: () => Promise<ProjectOpenResponse>): Promise<ProjectOpenResponse> {
   const state = useProjectStore.getState();
@@ -220,7 +223,9 @@ export async function openProjectTransition(open: () => Promise<ProjectOpenRespo
   let refused = false;
   try {
     if (state.project) await cancelProjectData(sharedQueryClient, draftProjectKey(state.project));
-    return await open();
+    const opened = await open();
+    (await draftStore()).setDraftsAside(draftProjectKey(projectFromOpenResponse(opened)));
+    return opened;
   } catch (error) {
     // An unreachable backend may still be opening the project; only an answer
     // means that it finished.
@@ -240,13 +245,15 @@ export async function openProjectTransition(open: () => Promise<ProjectOpenRespo
 async function keepOpenProject(): Promise<void> {
   const { project } = useProjectStore.getState();
   if (!project) return;
-  const { getCurrentProject } = await import("./api");
+  const [{ getCurrentProject }, { setDraftsAside }] = await Promise.all([import("./api"), draftStore()]);
   const current = await getCurrentProject().catch(() => null);
   const state = useProjectStore.getState();
   if (
     current && opensInFlight === 0 && state.project === project
     && draftProjectKey(current) === draftProjectKey(project)
   ) {
+    // The refusal may have come after the rows were merged.
+    setDraftsAside(draftProjectKey(project));
     state.setProject(project);
   }
 }

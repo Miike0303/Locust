@@ -62,8 +62,8 @@ const hooks = registerHooks({
         "../lib/projectScope": "export const useProjectScopedQueryEnabled=()=>true;export const projectScopedQueryFn=(_key,fn)=>fn;",
         "../lib/hotkeys": "export const useHotkey=(action,callback,enabled=true,allowInEditable=false)=>h.hotkeys.push({action,callback,enabled,allowInEditable});",
       };
-      if (specifier === "../lib/api" && /\/StringTable\.tsx$/.test(context.parentURL ?? "")) {
-        return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent("const h=globalThis.__editorAccess;export const getConfig=async()=>({});export const getString=h.getString;export const patchString=h.patchString;")}` };
+      if (specifier === "../lib/api" && /\/(StringTable|DetailPanel)\.tsx$/.test(context.parentURL ?? "")) {
+        return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent("const h=globalThis.__editorAccess;export const getConfig=async()=>({});export const getString=h.getString;export const patchString=h.patchString;export const encodedByteLen=()=>0;")}` };
       }
       if (stubs[specifier]) return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent("const h=globalThis.__editorAccess;" + stubs[specifier])}` };
     }
@@ -490,6 +490,29 @@ test("F2 respects disabled entry and in-flight saves; project changes cannot wri
   view.enter(); assert.equal(view.input(), undefined);
   complete(); await pending;
   assert.equal(view.button().props.disabled, false);
+});
+
+test("a refused status change says why", async () => {
+  const states: any[] = [];
+  const render = () => {
+    h.states = states; h.cursor = 0; h.effects = [];
+    const tree = nodes(DetailPanel({ projectKey, entry: entries[0], onRefetch() {}, onClose() {} }));
+    h.effects.forEach(effect => effect());
+    return tree;
+  };
+  // There is no storage for drafts in this test, which has a notice of its own.
+  const alerts = (tree: any[]) => tree.filter(n => n.props.role === "alert").map(n => n.props.children)
+    .filter(text => text !== t("detail.draftStorageFailed"));
+  h.write = async () => { throw new Error("A translation is running"); };
+  render().find(n => n.type === "button" && n.props["aria-pressed"] === false).props.onClick();
+  await settleWrites();
+  render();
+  assert.deepEqual(alerts(render()), ["A translation is running"]);
+  h.write = async () => { throw new ApiError("409: translation changed since it was loaded"); };
+  render().find(n => n.type === "button" && n.props["aria-pressed"] === false).props.onClick();
+  await settleWrites();
+  render();
+  assert.deepEqual(alerts(render()), [t("api.error.translationConflict")], "the conflict has its own text");
 });
 
 test("row pointer selection still opens details and focuses the clicked row", () => {

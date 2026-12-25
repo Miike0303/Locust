@@ -29,6 +29,7 @@ import {
 import { ApiError } from "./apiError.ts";
 import { draftProjectKey, isProjectScopedQueryEnabled } from "./projectScope.ts";
 import { useProjectStore } from "../stores/projectStore.ts";
+import { draftEntryKey, editDraft, saveDraft, useDraftStore } from "../stores/draftStore.ts";
 
 const assert = {
   equal(actual: unknown, expected: unknown, message?: string) {
@@ -165,6 +166,7 @@ registerHooks({
         export async function preflightProjectOpen(...args){h.calls.push(['preflight',...args]);if(h.error)throw h.error;return h.preflight;}
         export async function openProject(...args){h.calls.push(['extract',...args]);if(h.openError)throw h.openError;return outcome;}
         export async function getCurrentProject(){h.calls.push(['current']);if(h.current instanceof Error)throw h.current;return h.current;}
+        export async function patchString(){throw new Error('nothing is saved here');}
         export async function resumeProject(...args){h.calls.push(['resume',...args]);if(h.error)throw h.error;return outcome;}
         export async function openProjectDb(...args){h.calls.push(['open-db',...args]);return outcome;}
         export async function updateProject(...args){h.calls.push(['update',...args]);if(h.openError)throw h.openError;return outcome;}
@@ -310,6 +312,35 @@ test("a refused open waits for the open still running before it enables reads", 
   fail(new ApiError("400: invalid path"));
   await nodeAssert.rejects(running);
   nodeAssert.equal(isProjectScopedQueryEnabled(key), true);
+  useProjectStore.getState().clearProject();
+});
+
+test("an edit from before the project was opened again is not saved by itself", async () => {
+  reset({ kind: "extract" });
+  const { refusedEdits } = await import("./unsavedEdits.ts");
+  const key = draftProjectKey(projectFromOpenResponse(outcome));
+  const refuse = async (project: string, id: string) => {
+    editDraft(draftEntryKey(project, id), "Hola", null);
+    await saveDraft(draftEntryKey(project, id), "", async () => { throw new Error("busy"); });
+  };
+  const left = (project: string, which: "auto" | "save") =>
+    refusedEdits(useDraftStore.getState().drafts, project, which);
+  await refuse(key, "row");
+  await refuse("another project", "row");
+  nodeAssert.deepEqual(left(key, "auto"), ["row"]);
+  await completeOpenProject("/selected", undefined, deps("resume"));
+  // The game can have another text in that row now.
+  nodeAssert.deepEqual(left(key, "auto"), []);
+  nodeAssert.deepEqual(left(key, "save"), ["row"], "the person still can");
+  nodeAssert.deepEqual(left("another project", "auto"), ["row"]);
+  await refuse(key, "row");
+  nodeAssert.deepEqual(left(key, "auto"), ["row"], "typed again after that");
+  useProjectStore.getState().setProject(projectFromOpenResponse(outcome));
+  h.current = projectFromOpenResponse(outcome);
+  h.openError = new ApiError("500: cannot count the rows");
+  await nodeAssert.rejects(completeOpenProject("/selected", undefined, deps("resume")));
+  nodeAssert.deepEqual(left(key, "auto"), [], "a refused opening can have merged them");
+  useDraftStore.setState({ drafts: {} });
   useProjectStore.getState().clearProject();
 });
 
