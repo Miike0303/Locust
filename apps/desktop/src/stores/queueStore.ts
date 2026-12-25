@@ -232,6 +232,9 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
           if (get().cancelRequested) break;
           continue;
         }
+        if (result.project_copy) {
+          addLog("warning", t("welcome.toast.projectCopy", { path: result.project_copy }), undefined, "queue");
+        }
         updateItem({
           projectName: result.project_name,
           formatId: result.format_id,

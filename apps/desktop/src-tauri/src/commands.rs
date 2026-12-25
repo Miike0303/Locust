@@ -61,6 +61,7 @@ pub struct ProjectOpenResponse {
     pub stale_source_reset: usize,
     pub removed: usize,
     pub preserved_translations: usize,
+    pub project_copy: Option<PathBuf>,
     pub extraction_warnings: Vec<String>,
     pub persistence_warning: Option<String>,
 }
@@ -151,6 +152,7 @@ async fn apply_open_project(
             stale_source_reset: outcome.stale_source_reset,
             removed: outcome.removed,
             preserved_translations: outcome.preserved_translations,
+            project_copy: outcome.project_copy,
             extraction_warnings: outcome.extraction_warnings,
             persistence_warning,
         })
@@ -223,6 +225,7 @@ async fn apply_saved_project(
             stale_source_reset: outcome.stale_source_reset,
             removed: outcome.removed,
             preserved_translations: outcome.preserved_translations,
+            project_copy: outcome.project_copy,
             extraction_warnings: outcome.extraction_warnings,
             persistence_warning,
         })

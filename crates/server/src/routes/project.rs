@@ -48,6 +48,7 @@ pub(crate) struct ProjectOpenResponse {
     stale_source_reset: usize,
     removed: usize,
     preserved_translations: usize,
+    project_copy: Option<PathBuf>,
     pub extraction_warnings: Vec<String>,
     pub(crate) persistence_warning: Option<String>,
 }
@@ -67,6 +68,7 @@ impl From<ProjectOpenOutcome> for ProjectOpenResponse {
             stale_source_reset: o.stale_source_reset,
             removed: o.removed,
             preserved_translations: o.preserved_translations,
+            project_copy: o.project_copy,
             extraction_warnings: o.extraction_warnings,
             persistence_warning: None,
         }

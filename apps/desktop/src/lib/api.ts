@@ -138,6 +138,8 @@ export interface ProjectOpenResponse {
   database_path?: string;
   added: number; updated: number; stale_source_reset: number;
   removed: number; preserved_translations: number;
+  /** The project as it was before the game lost some translated lines. */
+  project_copy?: string | null;
 }
 
 /** Matches core ProjectOpenPreflight on HTTP and Tauri. */

@@ -257,6 +257,32 @@ impl Database {
         Ok(StringFacets { file_paths, tags })
     }
 
+    /// Whether a merge of `entries` can remove a row that has a translation. In a
+    /// Unity game the same id can name another object after an update.
+    pub(crate) fn may_remove_translations(&self, entries: &[StringEntry]) -> Result<bool> {
+        let incoming: HashMap<&str, Option<&serde_json::Value>> = entries
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.metadata.get("unity_identity")))
+            .collect();
+        let conn = lock_connection(&self.conn);
+        let mut stmt = conn.prepare("SELECT id, metadata FROM strings WHERE translation <> ''")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let Some(identity) = incoming.get(id.as_str()) else {
+                return Ok(true);
+            };
+            if identity.is_some() {
+                let metadata: String = row.get(1)?;
+                let saved: serde_json::Value = serde_json::from_str(&metadata)?;
+                if saved.get("unity_identity") != *identity {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Rows with a non-empty trimmed `translation` — the only inputs pivot needs.
     /// Avoids loading every pending row on large projects (tens of thousands).
     fn entries_with_nonempty_translation(&self) -> Result<Vec<StringEntry>> {
@@ -1429,6 +1455,7 @@ impl Database {
                     stats.removed += 1;
                     if has_saved_translation(&stored.translation) {
                         stats.lost_translations += 1;
+                        stats.removed_translations += 1;
                     }
                 } else if other_format_left_rows
                     && !incoming.contains_key(id)

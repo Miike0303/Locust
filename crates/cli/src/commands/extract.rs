@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use comfy_table::Table;
 use locust_core::database::{Database, GuardedMerge, MergeStats};
 use locust_core::models::StringEntry;
+use locust_core::project::UpdateCopy;
 
 /// The saved translations were made by another format, and this extraction
 /// lacks them.
@@ -275,6 +276,7 @@ fn cmd_extract_with_registry(
         )?
     } else {
         let db = Database::open(&db_path)?;
+        let copy = UpdateCopy::before_merge(&db, &entries, extraction.complete)?;
         let merge = merge_extracted(
             &db,
             &db_path,
@@ -288,6 +290,14 @@ fn cmd_extract_with_registry(
             "extraction_warnings",
             &serde_json::json!(extraction_warnings),
         )?;
+        if let Some(copy) = copy.finish(merge.removed_translations) {
+            eprintln!(
+                "warning: {} translated text(s) are not in this version of the game and were \
+                 removed. The project from before is saved in {}",
+                merge.removed_translations,
+                copy.display()
+            );
+        }
         merge
     };
 

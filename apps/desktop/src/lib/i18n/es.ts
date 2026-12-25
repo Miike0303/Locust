@@ -528,6 +528,7 @@ export const es: Record<keyof typeof en, string> = {
   "welcome.toast.staleReset.other": "{count} traducciones volvieron a pendiente para que las revise de nuevo.",
   "welcome.toast.removed.one": "{count} línea ya no existe y se eliminó.",
   "welcome.toast.removed.other": "{count} líneas ya no existen y se eliminaron.",
+  "welcome.toast.projectCopy": "Algunas líneas eliminadas tenían traducción. El proyecto de antes está guardado en {path}.",
   "welcome.toast.addedToQueue": "Añadido a la cola",
   "welcome.toast.failedOpen": "No se pudo abrir: {error}",
 

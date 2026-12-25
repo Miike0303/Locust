@@ -391,9 +391,34 @@ async fn cli_extract_dry_run_previews_lost_translations_without_writing() {
     assert!(db.get_entry("script.rpy#3").unwrap().is_some());
     drop(db);
 
+    let copies = || {
+        let files = fs::read_dir(dir.path()).unwrap();
+        let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+        names.filter(|name| name.contains("-before-")).count()
+    };
+    assert_eq!(copies(), 0);
     let real = extract(dir.path(), &project);
     assert_same_extract_counts(&dry, &real);
     assert!(!real.contains("Dry run: nothing was written"), "{real}");
+    // The translated row is still there with another source, so no copy is needed.
+    assert_eq!(copies(), 0);
+    let db = Database::open(&project).unwrap();
+    db.save_translation("script.rpy#2", "Hola a todos", "manual")
+        .await
+        .unwrap();
+    drop(db);
+    let script = dir.path().join("game/script.rpy");
+    let other = "label start:\n    $ a = 1\n    $ b = 2\n    e \"Bye.\"\n";
+    let text = fs::read_to_string(&script).unwrap();
+    fs::write(&script, other).unwrap();
+    let (_, warning) = extract_output(dir.path(), &project, false);
+    assert!(warning.contains("1 translated text"), "{warning}");
+    assert!(warning.contains("-before-"), "{warning}");
+    assert_eq!(copies(), 1);
+    fs::write(&script, text).unwrap();
+    let (_, quiet) = extract_output(dir.path(), &project, false);
+    assert!(!quiet.contains("-before-"), "{quiet}");
+    assert_eq!(copies(), 1);
     let db = Database::open(&project).unwrap();
     let after = db.get_entry(&changed.id).unwrap().unwrap();
     assert_eq!(after.source, "Hello, everyone!");

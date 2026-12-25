@@ -68,6 +68,9 @@ pub struct ProjectOpenOutcome {
     pub preserved_translations: usize,
     #[serde(default)]
     pub extraction_warnings: Vec<String>,
+    /// The project as it was before the game lost some translated rows.
+    #[serde(default)]
+    pub project_copy: Option<PathBuf>,
 }
 
 /// Advisory choice for folder opening; confirmation must revalidate the proof.
@@ -715,6 +718,58 @@ fn folder_open_db_path_with(
     }
 }
 
+/// A copy of the project database, made before a merge that can remove translated
+/// rows, as after an update of the game. It is deleted again unless `finish` keeps it.
+pub struct UpdateCopy(Option<PathBuf>);
+
+impl UpdateCopy {
+    pub fn before_merge(db: &Database, entries: &[StringEntry], complete: bool) -> Result<Self> {
+        // An incomplete extraction removes no rows.
+        if !complete || !db.may_remove_translations(entries)? {
+            return Ok(Self(None));
+        }
+        let project = db.path();
+        let name = project.file_name().unwrap_or_default().to_string_lossy();
+        let stem = name
+            .strip_suffix(DB_SUFFIX)
+            .or_else(|| name.strip_suffix(".db"))
+            .unwrap_or(&name);
+        let time = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+        let end = format!("-before-{time}{DB_SUFFIX}");
+        // SQLite on Windows opens no path longer than MAX_PATH, with its side files.
+        let folder = project.parent().unwrap_or(Path::new("")).to_string_lossy();
+        let room = 251_usize.saturating_sub(folder.encode_utf16().count() + 1 + end.len());
+        let stem: String = stem.chars().take(room.min(40)).collect();
+        let copy = project.with_file_name(stem + &end);
+        if let Err(error) = db.snapshot_to(&copy) {
+            return Err(LocustError::Other(anyhow::anyhow!(
+                "This version of the game has no place for some translated texts, and the \
+                 project could not be saved to \"{}\" before they are removed: {error}",
+                copy.display()
+            )));
+        }
+        Ok(Self(Some(copy)))
+    }
+
+    /// Keeps the copy when the merge removed translated rows, and says where it is.
+    pub fn finish(mut self, removed_translations: usize) -> Option<PathBuf> {
+        if removed_translations == 0 {
+            return None;
+        }
+        self.0.take()
+    }
+}
+
+impl Drop for UpdateCopy {
+    fn drop(&mut self) {
+        if let Some(copy) = &self.0 {
+            if let Err(error) = std::fs::remove_file(copy) {
+                tracing::warn!(%error, copy = %copy.display(), "Cannot remove an unused copy");
+            }
+        }
+    }
+}
+
 /// Detect, extract, and merge into the candidate DB before publishing it live.
 /// Shared by the HTTP handler and the Tauri command.
 pub fn open_project(
@@ -772,6 +827,7 @@ fn open_project_with(
         return Err(foreign_project_db_error(&database_path));
     }
     follow_moved_game(&candidate, &path)?;
+    let copy = UpdateCopy::before_merge(&candidate, &extraction.entries, extraction.complete)?;
     let merge = match candidate.merge_extraction(
         &format_id,
         &extraction.entries,
@@ -795,6 +851,7 @@ fn open_project_with(
             ));
         }
     };
+    let project_copy = copy.finish(merge.removed_translations);
     candidate.set_project_metadata(
         "extraction_warnings",
         &serde_json::json!(extraction_warnings),
@@ -826,6 +883,7 @@ fn open_project_with(
         removed: merge.removed,
         preserved_translations: merge.preserved_translations,
         extraction_warnings,
+        project_copy,
     };
     db.replace_with(candidate);
     Ok(outcome)
@@ -972,6 +1030,7 @@ fn open_project_db_under_lock(
         stale_source_reset: 0,
         removed: 0,
         preserved_translations: 0,
+        project_copy: None,
         extraction_warnings,
     };
     db.replace_with(candidate);
@@ -1253,6 +1312,43 @@ mod tests {
             }
             assert_eq!(open(None).unwrap().preserved_translations, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn an_update_that_removes_translated_rows_keeps_a_copy_of_the_project() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config = fixture.path().join("config");
+        let game = w10_game(fixture.path(), "Game", "hero\tHello\nmage\tSpell");
+        let live = Database::open_in_memory().unwrap();
+        let open = || open_project_with(&live, &registry(), &game, None, &config, |_| true);
+        let databases = || {
+            let files = std::fs::read_dir(fixture.path()).unwrap();
+            let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+            names.filter(|name| name.ends_with(DB_SUFFIX)).count()
+        };
+        open().unwrap();
+
+        // A row without a translation is nothing to lose, and nothing else changes.
+        std::fs::write(game.join("extract.tsv"), "hero\tHello\nnew\tNew").unwrap();
+        let out = open().unwrap();
+        assert_eq!((out.removed, out.project_copy), (1, None));
+        live.save_translation("hero", "Hola", "manual")
+            .await
+            .unwrap();
+        assert_eq!(open().unwrap().project_copy, None);
+        assert_eq!(databases(), 1);
+
+        std::fs::write(game.join("extract.tsv"), "new\tNew").unwrap();
+        let out = open().unwrap();
+        assert_eq!(out.removed, 1);
+        assert!(out.extraction_warnings.is_empty());
+        let copy = Database::read_project_snapshot(&out.project_copy.unwrap()).unwrap();
+        let hero = copy.get_entry("hero").unwrap().unwrap();
+        assert_eq!(hero.translation.as_deref(), Some("Hola"));
+
+        // The next time there is nothing to report, and the project is found again.
+        assert_eq!(open().unwrap().project_copy, None);
+        assert_eq!(databases(), 2);
     }
 
     #[tokio::test]
