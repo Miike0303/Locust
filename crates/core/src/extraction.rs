@@ -1955,10 +1955,27 @@ impl FreshCopy {
 impl Drop for FreshCopy {
     fn drop(&mut self) {
         let Some(path) = self.0.take() else { return };
-        if let Err(error) = std::fs::remove_dir_all(&path) {
+        if let Err(error) = remove_failed_copy(&path) {
             tracing::warn!(%error, path = %path.display(), "Cannot remove a failed translated copy");
         }
     }
+}
+
+/// The mark goes last: the process can end meanwhile, or a file can be in use, and
+/// what is left must not look like a finished copy.
+fn remove_failed_copy(path: &Path) -> std::io::Result<()> {
+    for item in std::fs::read_dir(path)? {
+        let item = item?;
+        if item.file_name() == UNFINISHED_COPY {
+            continue;
+        }
+        if item.file_type()?.is_dir() {
+            std::fs::remove_dir_all(item.path())?;
+        } else {
+            std::fs::remove_file(item.path())?;
+        }
+    }
+    std::fs::remove_dir_all(path)
 }
 
 fn copy_dir_for_inject_under_lock(
@@ -3405,6 +3422,30 @@ mod tests {
         assert!(reason.contains("mygame-es"), "{reason}");
         assert_eq!(report.backup_id, "");
         assert_eq!(fs::read_to_string(copy.join("half.dat")).unwrap(), "half");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_copy_that_cannot_be_removed_whole_keeps_its_mark() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempdir();
+        let copy = temp.path().join("game-es");
+        fs::create_dir_all(copy.join("www")).unwrap();
+        fs::write(copy.join(UNFINISHED_COPY), "").unwrap();
+        fs::write(copy.join("Game.exe"), "game").unwrap();
+        fs::write(copy.join("www/map.json"), "{}").unwrap();
+        let in_use = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(copy.join("www/map.json"))
+            .unwrap();
+        drop(FreshCopy(Some(copy.clone())));
+        assert!(!copy.join("Game.exe").exists());
+        assert!(copy.join("www/map.json").exists());
+        assert!(copy.join(UNFINISHED_COPY).exists());
+        drop(in_use);
+        drop(FreshCopy(Some(copy.clone())));
+        assert!(!copy.exists());
     }
 
     #[test]
