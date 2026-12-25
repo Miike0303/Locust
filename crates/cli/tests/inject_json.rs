@@ -350,7 +350,7 @@ fn skipped_direct_rows_report_nothing_recorded_without_retaining_a_duplicate() {
 }
 
 #[test]
-fn add_json_keeps_unclassified_skips_and_sends_preflight_logs_to_stderr() {
+fn add_json_gives_skip_reasons_and_sends_preflight_logs_to_stderr() {
     let fixture = Fixture::new("rpgmaker-mv", false);
     {
         let db = Database::open(&fixture.project).unwrap();
@@ -372,7 +372,7 @@ fn add_json_keeps_unclassified_skips_and_sends_preflight_logs_to_stderr() {
     assert_counts(&report["reports"]["es"], 1, 1, 1);
     assert_eq!(
         report["reports"]["es"]["skip_reasons"],
-        json!({"unclassified": 1})
+        json!({"untranslated": 1})
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Warning: 1 translation(s)"), "{stderr}");
