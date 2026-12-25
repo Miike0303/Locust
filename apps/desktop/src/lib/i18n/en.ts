@@ -1169,6 +1169,7 @@ export const en = {
   "inject.langReport": "{lang}: {written} strings written, {files} files modified",
   "inject.filesWritten": "Files written",
   "inject.warnings": "Warnings",
+  "inject.lettersWithoutFont": "None of the font files in the game folder has these characters: {letters}. The game may show squares, or another font. In Editor → Validate you can check the fonts.",
   "inject.recoveryOriginals": "Recovery originals retained",
   "inject.recoveryOriginalsHint": "Injection completed. Verified original files remain in this folder.",
   "inject.recordingIssues": "Patch recording",

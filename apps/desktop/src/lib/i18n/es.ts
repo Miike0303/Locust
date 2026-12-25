@@ -1149,6 +1149,7 @@ export const es: Record<keyof typeof en, string> = {
   "inject.langReport": "{lang}: {written} cadenas escritas, {files} archivos modificados",
   "inject.filesWritten": "Archivos escritos",
   "inject.warnings": "Advertencias",
+  "inject.lettersWithoutFont": "Ninguno de los archivos de fuente de la carpeta del juego tiene estos caracteres: {letters}. El juego puede mostrar cuadros u otra fuente. En Editor → Validar puede revisar las fuentes.",
   "inject.recoveryOriginals": "Originales de recuperación conservados",
   "inject.recoveryOriginalsHint": "La inyección terminó. Se conservan los archivos originales verificados en esta carpeta.",
   "inject.recordingIssues": "Registro para parche",
