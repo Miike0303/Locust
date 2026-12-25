@@ -464,6 +464,9 @@ impl Database {
             })?;
             for row in rows {
                 let (key, value) = row?;
+                if key == super::run_lease::OPEN_RUN {
+                    continue;
+                }
                 out_db.set_project_metadata(&key, &serde_json::from_str(&value)?)?;
             }
         }

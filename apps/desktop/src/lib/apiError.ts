@@ -35,6 +35,9 @@ const EXACT: Record<string, MessageKey> = {
 	[TRANSLATION_IN_FLIGHT_EN]: "api.error.translationInFlight",
 	[PATCH_APPLY_IN_FLIGHT_EN]: "api.error.patchApplyInFlight",
 	[PROJECT_BUSY_EN]: "api.error.projectBusy",
+	// `TRANSLATED_ELSEWHERE_MESSAGE` in core.
+	"Another Locust program is already translating this project. Wait for it to finish, or stop it there.":
+		"api.error.translatedElsewhere",
 	[INJECT_EMPTY_LANGUAGES_EN]: "api.error.injectEmptyLanguages",
 	"no project open": "api.error.noProjectOpen",
 	"project changed while reading; retry": "api.error.projectChanged",

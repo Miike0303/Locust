@@ -1641,6 +1641,8 @@ export const en = {
     "A translation is still running. Wait for it to finish or cancel it, and try again.",
   "api.error.patchApplyInFlight":
     "A patch is already being applied to this game folder. Wait for it to finish or cancel it before starting another.",
+  "api.error.translatedElsewhere":
+    "Another Locust program is already translating this project. Wait for it to finish, or stop it there.",
   "api.error.projectBusy":
     "A project operation is still running. Wait for it to finish before opening another project.",
   "api.error.glossaryConflict": "The glossary entry changed or was deleted while you were editing. Your draft is preserved. Cancel and reopen the entry to review the latest version.",

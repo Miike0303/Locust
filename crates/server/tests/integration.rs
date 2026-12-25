@@ -2274,6 +2274,58 @@ async fn test_http_and_core_open_produce_the_same_merge() {
 }
 
 #[tokio::test]
+async fn a_project_that_another_program_translates_is_refused_and_a_cut_run_is_recorded() {
+    let fixture = TempDir::new().unwrap();
+    let game = TempDir::new_in(fixture.path()).unwrap();
+    create_rpgmaker_mv_fixture(game.path());
+    let state = locust_server::create_test_state();
+    let (url, server) =
+        common::start_test_server(locust_server::create_router(state.clone())).await;
+    let open = || async {
+        let response = client()
+            .post(format!("{url}/api/project/open"))
+            .json(&serde_json::json!({"path": game.path().to_string_lossy()}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    };
+    open().await;
+
+    let other = locust_core::database::Database::open(&state.db.path()).unwrap();
+    let run = std::sync::Arc::new(other)
+        .begin_run(&["paid".to_string()], "en", "es", true)
+        .unwrap();
+    let refused = client()
+        .post(format!("{url}/api/translate/start"))
+        .json(&serde_json::json!({
+            "provider_id": "mock",
+            "options": {
+                "source_lang": "en", "target_lang": "es",
+                "batch_size": 100, "max_concurrent": 1,
+                "use_glossary": false, "use_memory": false, "skip_approved": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    let body = refused.text().await.unwrap();
+    assert!(body.contains("already translating this project"), "{body}");
+    open().await;
+    assert!(state.db.get_translation_runs().unwrap().is_empty());
+
+    // The other program ends without recording its run.
+    drop(run);
+    open().await;
+    let runs = state.db.get_translation_runs().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].provider, "paid");
+    assert!(state.db.get_stats().unwrap().cost_is_incomplete);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_spawn_translation_job_falls_back_to_second_provider() {
     use locust_core::models::{StringEntry, StringStatus};
     use locust_core::translation::TranslationOptions;

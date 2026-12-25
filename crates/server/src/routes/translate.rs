@@ -2,6 +2,7 @@ use axum::extract::{Path as AxumPath, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use locust_core::database::TRANSLATED_ELSEWHERE_MESSAGE;
 use locust_core::models::ProgressEvent;
 use locust_core::translation::{
     run_fallback_chain, unique_provider_chain, TranslationOptionsRequest,
@@ -138,6 +139,16 @@ pub async fn spawn_translation_job(
     }
     drop(reg);
 
+    let paid = resolve_map.values().any(|provider| !provider.is_free());
+    let (db, langs) = (state.db.clone(), options.clone());
+    let run_chain = chain.clone();
+    let lease = tokio::task::spawn_blocking(move || {
+        db.begin_run(&run_chain, &langs.source_lang, &langs.target_lang, paid)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
     let job_id = uuid::Uuid::new_v4().to_string();
     let (tx, mut rx) = mpsc::channel::<ProgressEvent>(1000);
     let (broadcast_tx, _) = broadcast::channel::<serde_json::Value>(1000);
@@ -155,6 +166,7 @@ pub async fn spawn_translation_job(
     let cleanup_job_id = job_id.clone();
     let receipt_db = state.db.clone();
     let receipt_scope = options.clone();
+    let mut lease = Some(lease);
     tokio::spawn(async move {
         // Keep the project bound until its terminal scope receipt is published.
         while let Some(event) = rx.recv().await {
@@ -177,6 +189,10 @@ pub async fn spawn_translation_job(
                         serde_json::json!(pending.into_iter().map(|e| e.id).collect::<Vec<_>>());
                 }
             }
+            // Before the event: whoever reads it may start the next run.
+            if let Some(lease) = lease.take_if(|_| is_terminal) {
+                lease.finish();
+            }
             publish_job_event(&broadcast_tx_clone, &replay_bridge, json);
             if is_terminal {
                 break;
@@ -186,6 +202,7 @@ pub async fn spawn_translation_job(
         // the retention delay so a finished/cancelled job cannot pin its files.
         drop(receipt_db);
         drop(receipt_scope);
+        drop(lease);
         drop(exclusive);
         // Delay cleanup so WebSocket clients have time to connect and receive final events
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -253,7 +270,13 @@ pub(crate) async fn translate_start(
     )
     .await
     .map_err(|m| {
-        let status = if m == PROJECT_BUSY_MESSAGE || m == TRANSLATION_IN_FLIGHT_MESSAGE {
+        let status = if [
+            PROJECT_BUSY_MESSAGE,
+            TRANSLATION_IN_FLIGHT_MESSAGE,
+            TRANSLATED_ELSEWHERE_MESSAGE,
+        ]
+        .contains(&m.as_str())
+        {
             StatusCode::CONFLICT
         } else if m == "no project open" {
             StatusCode::BAD_REQUEST

@@ -13,6 +13,9 @@ mod html_ids;
 mod memory;
 mod moved_rows;
 mod provenance;
+mod run_lease;
+#[cfg(test)]
+mod run_lease_tests;
 mod runs;
 mod schema;
 mod strings;
@@ -25,6 +28,7 @@ pub use files::{
 };
 pub use global_memory::GlobalMemoryDb;
 pub use history::StringRevision;
+pub use run_lease::{RunLease, TRANSLATED_ELSEWHERE_MESSAGE};
 pub use types::{
     deserialize_expected_translation, EntryFilter, FileStats, GlossaryEntry, GlossaryMergeReport,
     GuardedMerge, ImportApplyReport, ImportChange, ImportPreview, InjectionRecording, MemoryEntry,
