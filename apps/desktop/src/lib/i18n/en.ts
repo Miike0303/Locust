@@ -1614,6 +1614,7 @@ export const en = {
   "update.download": "Download & install",
   "update.downloading": "Downloading update...",
   "update.installing": "Installing update...",
+  "update.closes": "Locust closes to install the update and then opens again. If it does not open, start it yourself.",
   "update.failed": "Update failed",
   "update.checkFailedHint": "Could not check for updates. Review the activity details and retry.",
   "update.installFailedHint": "Could not install the update. Review the activity details and retry.",

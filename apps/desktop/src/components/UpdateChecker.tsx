@@ -1,6 +1,7 @@
 import { IS_TAURI } from "../lib/runtime";
 import { useEffect, useRef, useState } from "react";
 import { Download, CheckCircle, AlertCircle } from "lucide-react";
+import type { Update } from "@tauri-apps/plugin-updater";
 import { t as translateStandalone, useT } from "../lib/i18n";
 import { getActiveJobs } from "../lib/api";
 import { addLog } from "../stores/logStore";
@@ -52,8 +53,21 @@ export default function UpdateChecker() {
   // React state updates are deferred; a ref claims ownership before any await.
   const busy = useRef(false);
   const latestCheck = useRef<(silent?: boolean) => Promise<void>>(async () => {});
+  const runningCheck = useRef<{ silent: boolean; done: Promise<void> } | null>(null);
+  // Kept for another try, so that nothing is downloaded twice, until a check
+  // finds another version.
+  const readyUpdate = useRef<Update | null>(null);
 
   const checkForUpdate = async (silent = false) => {
+    const running = runningCheck.current;
+    if (running) {
+      if (!silent) {
+        // The user asks while the startup check runs: from now on it is shown.
+        running.silent = false;
+        setState({ kind: "checking" });
+      }
+      return running.done;
+    }
     if (busy.current) return;
     if (!IS_TAURI) {
       if (!silent) setState({ kind: "error", messageKey: "update.desktopOnly" });
@@ -61,16 +75,24 @@ export default function UpdateChecker() {
     }
     busy.current = true;
     if (!silent) setState({ kind: "checking" });
+    const check = { silent, done: Promise.resolve() };
+    runningCheck.current = check;
+    check.done = runCheck(check);
+    return check.done;
+  };
+
+  const runCheck = async (request: { silent: boolean }) => {
     try {
       const { check } = await import("@tauri-apps/plugin-updater");
       const update = await check();
       if (update) {
+        if (readyUpdate.current?.version !== update.version) readyUpdate.current = null;
         setState({ kind: "available", version: update.version, notes: update.body ?? "" });
       } else {
-        setState({ kind: silent ? "idle" : "upToDate" });
+        setState({ kind: request.silent ? "idle" : "upToDate" });
       }
     } catch (error: unknown) {
-      if (silent) {
+      if (request.silent) {
         const detail = error instanceof Error ? error.message : String(error);
         addLog("warning", t("update.checkFailed"), detail, "updater");
         setState({ kind: "idle" });
@@ -78,6 +100,7 @@ export default function UpdateChecker() {
         setState(updateFailure(error, "update.checkFailedHint", "check"));
       }
     } finally {
+      runningCheck.current = null;
       busy.current = false;
     }
   };
@@ -110,36 +133,20 @@ export default function UpdateChecker() {
         setState({ kind: "error", messageKey: "update.jobRunning", retry: "install" });
         return;
       }
-      setState({ kind: "downloading", progress: 0 });
-      const { check } = await import("@tauri-apps/plugin-updater");
-      const update = await check();
+      const update = readyUpdate.current ?? await download();
       if (!update) {
         setState({ kind: "upToDate" });
         return;
       }
-
-      let totalBytes = 0;
-      let downloaded = 0;
-      // Download and install separately: a job may start while the download
-      // runs, and installing (an MSI exits Locust) would cut it short.
-      await update.download((ev) => {
-        if (ev.event === "Started") {
-          totalBytes = ev.data.contentLength ?? 0;
-        } else if (ev.event === "Progress") {
-          downloaded += ev.data.chunkLength;
-          const progress = totalBytes > 0 ? Math.min(100, (downloaded / totalBytes) * 100) : 0;
-          setState({ kind: "downloading", progress });
-        } else if (ev.event === "Finished") {
-          setState({ kind: "installing" });
-        }
-      });
       if (await jobIsRunning()) {
         setState({ kind: "error", messageKey: "update.jobRunning", retry: "install" });
         return;
       }
+      setState({ kind: "installing" });
       await update.install();
 
       installed = true;
+      readyUpdate.current = null; // Its bytes are gone.
       setState({ kind: "installed" });
       const { relaunch } = await import("@tauri-apps/plugin-process");
       await relaunch();
@@ -150,6 +157,30 @@ export default function UpdateChecker() {
     } finally {
       busy.current = false;
     }
+  };
+
+  const download = async (): Promise<Update | null> => {
+    setState({ kind: "downloading", progress: 0 });
+    const { check } = await import("@tauri-apps/plugin-updater");
+    const update = await check();
+    if (!update) return null;
+    let totalBytes = 0;
+    let downloaded = 0;
+    // Download and install separately: a job may start while the download
+    // runs, and installing (an MSI exits Locust) would cut it short.
+    await update.download((ev) => {
+      if (ev.event === "Started") {
+        totalBytes = ev.data.contentLength ?? 0;
+      } else if (ev.event === "Progress") {
+        downloaded += ev.data.chunkLength;
+        const progress = totalBytes > 0 ? Math.min(100, (downloaded / totalBytes) * 100) : 0;
+        setState({ kind: "downloading", progress });
+      } else if (ev.event === "Finished") {
+        setState({ kind: "installing" });
+      }
+    });
+    readyUpdate.current = update;
+    return update;
   };
 
   // Check silently on mount
@@ -171,7 +202,8 @@ export default function UpdateChecker() {
   if (state.kind === "idle") return null;
 
   return (
-    <div className="fixed bottom-4 right-4 z-50 max-w-md">
+    // Messages use the right side and dialogs have their buttons there.
+    <div className="fixed bottom-12 left-4 z-[100] max-w-md">
       {state.kind === "checking" && (
         <div className="bg-blue-50 dark:bg-blue-900/30 border border-blue-200 dark:border-blue-800 rounded-lg shadow-lg p-3 flex items-center gap-2 text-body">
           <div className="animate-spin h-4 w-4 border-2 border-blue-500 dark:border-blue-400 border-t-transparent dark:border-t-transparent rounded-full" />
@@ -207,6 +239,7 @@ export default function UpdateChecker() {
                   {state.notes}
                 </div>
               )}
+              <p className="text-caption text-text-muted mt-2">{t("update.closes")}</p>
               <div className="flex gap-2 mt-3">
                 <button
                   type="button"
