@@ -5,6 +5,7 @@
 import { cancelTranslation } from "./api";
 import { localizeApiError } from "./apiError";
 import { t } from "./i18n";
+import { invalidateProjectData, queryClient } from "./queryClient";
 import {
   formatObservedCost,
 } from "./translationCost";
@@ -158,6 +159,11 @@ function endJob(): void {
   const queue = useQueueStore.getState();
   if (queue.globalProgress?.owner.kind === "single" && queue.globalProgress.owner.jobId === subscribedJob?.jobId) {
     queue.setGlobalProgress(null);
+  }
+  // No page has to be open for this: the counts of every page are old now.
+  if (subscribedJob) {
+    const { projectKey } = subscribedJob;
+    void invalidateProjectData(queryClient, projectKey, projectKey === translationWriteProjectKey() ? "active" : "none");
   }
   subscribedJob = null;
 }

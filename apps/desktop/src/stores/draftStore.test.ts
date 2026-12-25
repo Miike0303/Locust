@@ -45,6 +45,24 @@ test("expected null survives storage and is sent to the writer; old records stay
   assert.equal(expected, undefined);
 });
 
+test("a field that was only focused does not hide a translation that arrives later", async () => {
+  drafts.openDraft("focused", "", null);
+  assert.ok(!repository.read().records.some(r => r.entryKey === "focused"), "nothing to restore after a restart");
+  drafts.acknowledgeDraft("focused", "Hola");
+  assert.equal(get("focused"), undefined);
+  // Typed text stays, with the translation that the field had when it got the focus.
+  drafts.openDraft("focused", "Hola", "Hola");
+  drafts.editDraft("focused", "Buenas", "Hola a todos");
+  drafts.openDraft("focused", "Buenas", "Hola a todos");
+  drafts.acknowledgeDraft("focused", "Hola a todos");
+  assert.deepEqual([get("focused").text, get("focused").baseline], ["Buenas", "Hola"]);
+  // A cleared translation is an edit as well.
+  drafts.openDraft("cleared", "Hola", "Hola");
+  drafts.editDraft("cleared", "", "Hola");
+  drafts.acknowledgeDraft("cleared", "Hola a todos");
+  assert.equal(get("cleared").text, "");
+});
+
 test("conflict remains recoverable after reload and matching cache cannot discard it", async () => {
   drafts.editDraft("conflict", "mine", "V0");
   assert.equal(await drafts.saveDraft("conflict", "V0", conflict), false);

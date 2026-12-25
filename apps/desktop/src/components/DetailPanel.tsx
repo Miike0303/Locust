@@ -5,7 +5,7 @@ import type { StringEntry, StringStatus } from "../lib/api";
 import { encodedByteLen, getString, patchString } from "../lib/api";
 import { binaryBudgetHint } from "../lib/binaryBudget";
 import { useT } from "../lib/i18n";
-import { acknowledgeDraft, draftAlternatives, selectDraftAlternative, draftEntryKey, draftProjectKey, editDraft, loadLatestDraft, restoreDraft, saveDraft, useDraftStore } from "../stores/draftStore";
+import { acknowledgeDraft, draftAlternatives, selectDraftAlternative, draftEntryKey, draftProjectKey, editDraft, loadLatestDraft, openDraft, restoreDraft, saveDraft, useDraftStore } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
 import StringHistory from "./StringHistory";
 import MemorySuggestions from "./MemorySuggestions";
@@ -241,9 +241,7 @@ export default function DetailPanel({
 						aria-invalid={limitExceeded || binarySlotExceeded || !!draft?.error || !!actionError || !!draft?.conflict}
 						disabled={saving || changingStatus}
 						value={translation}
-						onFocus={() => {
-							if (!useDraftStore.getState().drafts[draftKey]) editDraft(draftKey, translation, entry.translation);
-						}}
+						onFocus={() => openDraft(draftKey, translation, entry.translation)}
 						onChange={(e) => editDraft(draftKey, e.target.value, entry.translation)}
 						onBlur={(event) => {
 							// Inspecting an unsaved draft must remain read-only.

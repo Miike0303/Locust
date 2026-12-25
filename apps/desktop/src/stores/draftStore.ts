@@ -9,6 +9,8 @@ export function draftEntryKey(projectKey: string, id: string): string {
 export interface EntryDraft {
   text: string;
   baseline?: string | null;
+  /** Only focused so far: it keeps the baseline, and nothing was typed. */
+  opened?: boolean;
   conflict?: boolean;
   error: string | null;
   saving: boolean;
@@ -85,9 +87,16 @@ export function selectDraftAlternative(key: string, revision: string): void {
     [key]: restoredDraft(record),
   } }));
 }
+/** Remember the translation that a focused field shows, as the guard of a later save. */
+export function openDraft(key: string, text: string, baseline: string | null): void {
+  if (useDraftStore.getState().drafts[key]) return;
+  useDraftStore.setState(({ drafts }) => ({ drafts: {
+    ...drafts, [key]: { text, baseline, opened: true, error: null, saving: false },
+  } }));
+}
 export function editDraft(key: string, text: string, baseline?: string | null): void {
   useDraftStore.setState(({ drafts }) => ({ drafts: {
-    ...drafts, [key]: { baseline, ...drafts[key], text, error: null, saving: drafts[key]?.saving ?? false },
+    ...drafts, [key]: { baseline, ...drafts[key], text, opened: false, error: null, saving: drafts[key]?.saving ?? false },
   } }));
   // Synchronous persistence covers abrupt reload/exit without an unload handler.
   persistDraft(key);
@@ -103,7 +112,7 @@ export function restoreDraft(key: string, text: string, baseline: string | null)
 
 export function acknowledgeDraft(key: string, serverText: string): void {
   const draft = useDraftStore.getState().drafts[key];
-  if (!draft || draft.saving || draft.conflict || draft.text !== serverText) return;
+  if (!draft || draft.saving || draft.conflict || (draft.text !== serverText && !draft.opened)) return;
   const fresh = persistence.read();
   let issue = fresh.issue;
   for (const record of fresh.records) {

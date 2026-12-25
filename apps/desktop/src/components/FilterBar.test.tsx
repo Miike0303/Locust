@@ -101,6 +101,19 @@ for (const searchText of [undefined, "saved search"]) {
   });
 }
 
+test("leaving an unchanged File or Tag field keeps the page", () => {
+  const field = (id: string) => render().find(node => node.type === "input" && node.props.id === id);
+  for (const filter of [{}, { file_path: "story.json", tag: "quest" }]) {
+    useEditorStore.setState({ filter: { limit: 100, offset: 200, ...filter } });
+    for (const id of ["file-path-filter", "tag-filter"]) field(id).props.onBlur();
+    assert.deepEqual(h.updates, []);
+    assert.equal(useEditorStore.getState().filter.offset, 200);
+  }
+  field("tag-filter").props.onChange({ target: { value: "menu" } });
+  field("tag-filter").props.onBlur();
+  assert.deepEqual(h.updates, [{ tag: "menu", offset: 0 }]);
+});
+
 test("a changed search resets offset exactly once after 300 ms", ctx => {
   typeSearch("new search");
   ctx.mock.timers.tick(299); render();

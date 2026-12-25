@@ -19,7 +19,7 @@ import { isCompactLayout, subscribeCompactLayout } from "../lib/layoutPrefs";
 import { useEditorStore } from "../stores/editorStore";
 import { useT } from "../lib/i18n";
 import { useProjectStore } from "../stores/projectStore";
-import { acknowledgeDraft, draftEntryKey, draftProjectKey, editDraft, loadLatestDraft, saveDraft, useDraftStore } from "../stores/draftStore";
+import { acknowledgeDraft, draftEntryKey, draftProjectKey, editDraft, loadLatestDraft, openDraft, saveDraft, useDraftStore } from "../stores/draftStore";
 
 import { StatusBadge } from "../lib/statusStyles";
 
@@ -77,7 +77,10 @@ function InlineEdit({
 				aria-description={t("table.inlineKeyboardHelp")}
 				value={value}
 				disabled={saving}
-				onChange={(e) => editDraft(draftKey, e.target.value, entry.translation)}
+				onChange={(e) => {
+					if (!draft) initialValue.current = entry.translation ?? "";
+					editDraft(draftKey, e.target.value, entry.translation);
+				}}
 				onBlur={() => handleBlur()}
 				onClick={e => e.stopPropagation()}
 				onKeyDown={(e) => {
@@ -85,7 +88,10 @@ function InlineEdit({
 					if (e.key === "Escape") {
 						e.preventDefault(); e.stopPropagation();
 						cancelled.current = true;
-						editDraft(draftKey, initialValue.current);
+						// Back to the draft from before this edit. Without one, back to the
+						// saved translation, which may have arrived meanwhile.
+						const earlier = draft && initialValue.current !== (draft.baseline ?? "");
+						editDraft(draftKey, earlier ? initialValue.current : entry.translation ?? "");
 						acknowledgeDraft(draftKey, entry.translation || "");
 						setEditing(false);
 						e.currentTarget.closest("tr")?.focus();
@@ -109,7 +115,7 @@ function InlineEdit({
 				e.stopPropagation();
 				cancelled.current = false;
 				initialValue.current = value;
-				if (!useDraftStore.getState().drafts[draftKey]) editDraft(draftKey, value, entry.translation);
+				openDraft(draftKey, value, entry.translation);
 				setEditing(true);
 			}}
 			className="block w-full truncate rounded-sm text-left text-body text-text cursor-text disabled:cursor-wait focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg"

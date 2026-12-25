@@ -361,7 +361,16 @@ export default function Editor() {
 	);
 
 	const entries = stringsData?.entries || [];
-	const total = stringsData?.total || 0;
+	// While another page of the same list loads, its count stays, and so does the pager.
+	const listKey = JSON.stringify([projectKey, { ...filter, offset: 0 }]);
+	const lastTotal = useRef({ listKey, total: 0 });
+	if (stringsData || lastTotal.current.listKey !== listKey) {
+		lastTotal.current = { listKey, total: stringsData?.total ?? 0 };
+	}
+	const total = lastTotal.current.total;
+	const showing = stringsLoading
+		? Math.min(filter.limit ?? 100, Math.max(0, total - (filter.offset ?? 0)))
+		: entries.length;
 	const hasActiveFilters = Boolean(
 		filter.status || filter.search || filter.file_path || filter.tag,
 	);
@@ -613,7 +622,7 @@ export default function Editor() {
 
 			{/* Filter + Table + Detail */}
 			{hasProject ? (
-				<FilterBar total={total} showing={entries.length} />
+				<FilterBar total={total} showing={showing} />
 			) : null}
 
 			<div className="flex flex-1 overflow-hidden">

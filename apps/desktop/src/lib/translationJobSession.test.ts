@@ -45,6 +45,25 @@ function renderModal() {
 }
 session.setTranslationModalOpen(true);
 const attach = (jobId: string) => session.attachTranslationJob({jobId,projectName:"Fixture",providerLabel:"Mock"});
+test("the end of a job refreshes its project wherever the user is", async () => {
+  const { queryClient } = await import("./queryClient.ts");
+  const { translationWriteProjectKey } = await import("./translationWrites.ts");
+  const own = ["stats", translationWriteProjectKey()], other = ["stats", "another project"];
+  const end = {
+    completed: () => h.handlers.onCompleted({ type: "completed", total_translated: 1, total_cost: 0, cost_is_complete: true }),
+    failed: () => h.handlers.onFailed({ type: "failed", error: "offline" }),
+  };
+  for (const [name, finish] of Object.entries(end)) {
+    for (const key of [own, other]) queryClient.setQueryData(key, { total: 1 });
+    attach(`refresh-${name}`);
+    assert.equal(queryClient.getQueryState(own)?.isInvalidated, false);
+    finish();
+    assert.equal(queryClient.getQueryState(own)?.isInvalidated, true, name);
+    assert.equal(queryClient.getQueryState(other)?.isInvalidated, false);
+  }
+  queryClient.clear();
+});
+
 for (const locale of ["en", "es"] as const) {
   test(`completion without batch failures preserves success, including an empty job in ${locale}`, () => {
     setLocale(locale);
