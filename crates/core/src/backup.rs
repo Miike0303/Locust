@@ -4653,6 +4653,33 @@ mod tests {
         std::os::unix::fs::symlink(target, link).unwrap();
     }
 
+    #[test]
+    fn a_backup_store_of_another_system_is_not_created() {
+        let _profile = ReferenceProfile::isolated();
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game-a");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("story.txt"), b"original").unwrap();
+        let entry = BackupManager::new(temp.path().join("backups"))
+            .create_backup(&game)
+            .unwrap();
+        // Without its drive, a Windows path reads as one of Linux.
+        let foreign = if cfg!(windows) {
+            let path = temp.path().join("foreign").display().to_string();
+            path.trim_start_matches(r"\\?\")[2..].replace('\\', "/")
+        } else {
+            format!(r"C:\{}", uuid::Uuid::new_v4())
+        };
+        let foreign = Path::new(&foreign);
+        assert!(!foreign.is_absolute());
+        let project = temp.path().join("game-a.locust.db");
+        pre_index_project(&project, &entry, Some(foreign), false);
+        drop(crate::database::Database::open(&project).unwrap());
+        let created = foreign.exists();
+        let _ = fs::remove_dir_all(foreign);
+        assert!(!created);
+    }
+
     /// A backup must be readable on every system, but the folder of the game is
     /// never part of one.
     #[cfg(unix)]

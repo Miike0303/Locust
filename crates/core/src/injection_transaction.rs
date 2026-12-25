@@ -105,7 +105,7 @@ pub struct InjectionRecoveryReport {
     pub messages: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Fingerprint {
     sha256: String,
     size: u64,
@@ -113,7 +113,19 @@ struct Fingerprint {
     unix_mode: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// Windows records no mode, and a copy to another system keeps neither the mode nor
+/// the read-only mark. Records of two systems are compared by content.
+impl PartialEq for Fingerprint {
+    fn eq(&self, other: &Self) -> bool {
+        let same_system = self.unix_mode.is_some() == other.unix_mode.is_some();
+        self.size == other.size
+            && self.sha256 == other.sha256
+            && (!same_system
+                || (self.readonly == other.readonly && self.unix_mode == other.unix_mode))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 struct Inventory {
     files: BTreeMap<String, Fingerprint>,
     dirs: BTreeSet<String>,
@@ -259,7 +271,8 @@ pub fn validate_store(game_root: &Path) -> Result<bool> {
 /// It identifies the store and stays the same when the user moves or renames the
 /// game: every file the store names is relative to the folder that holds it now.
 /// Each record must carry this same path, so one copied in from another game's
-/// store is refused.
+/// store is refused. The path can be of another system, after the game was
+/// injected on Windows and copied to Linux: it is only compared, never opened.
 pub fn store_root(game_root: &Path) -> Result<Option<PathBuf>> {
     let root = game_root.canonicalize()?;
     let store = root.join(STORE_DIR);
@@ -275,7 +288,7 @@ pub fn store_root(game_root: &Path) -> Result<Option<PathBuf>> {
     let marker: StoreMarker = read(&store.join("store.json"))?;
     if marker.schema_version != SCHEMA
         || marker.kind != "locust-injection-store"
-        || !marker.game_root.is_absolute()
+        || !crate::database::is_absolute_anywhere(&marker.game_root)
     {
         return Err(error(
             "unrecognized injection recovery store; preserve it for diagnosis",
@@ -467,6 +480,18 @@ pub(crate) fn output_key(path: &Path) -> PathBuf {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     path.to_owned()
+}
+
+/// The key among `known` of a path that `output_key` wrote, maybe on a system
+/// that treats capital letters differently.
+fn this_system_key(written: &Path, known: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    let key = output_key(written);
+    if known.contains(&key) {
+        return Some(key);
+    }
+    let folded = |path: &Path| path.to_string_lossy().to_lowercase();
+    let mut same = known.iter().filter(|path| folded(path) == folded(written));
+    same.next().filter(|_| same.next().is_none()).cloned()
 }
 
 /// Read all completed operations under the caller's game lock. A plan records
@@ -662,9 +687,11 @@ fn generations_in(
         } else {
             BTreeSet::new()
         };
-        if !restored.is_subset(&seen) {
-            return Err(error("invalid restored injection paths"));
-        }
+        let restored = restored
+            .iter()
+            .map(|path| this_system_key(path, &seen))
+            .collect::<Option<BTreeSet<_>>>()
+            .ok_or_else(|| error("invalid restored injection paths"))?;
         generations.push(CommittedGeneration {
             directory: entry.path(),
             plan,

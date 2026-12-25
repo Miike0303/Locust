@@ -7,8 +7,9 @@ use rusqlite::{params, Connection};
 use crate::error::{LocustError, Result};
 
 use super::{
-    fold_path_case, lock_connection, path_identity_key, paths_identical, rel_under_root,
-    sha256_file, write_transaction, Database, InjectionRecording, RecordedBackup, RecordedFile,
+    fold_path_case, is_absolute_anywhere, lock_connection, path_identity_key, paths_identical,
+    rel_under_recorded_root, rel_under_root, sha256_file, write_transaction, Database,
+    InjectionRecording, RecordedBackup, RecordedFile,
 };
 
 impl RecordedBackup {
@@ -54,7 +55,13 @@ impl Database {
             return update();
         }
         let path = path.canonicalize()?;
-        let previous = Self::backup_refs_from(conn)?;
+        let mut previous = Self::backup_refs_from(conn)?;
+        // A store of another system is not here, and its path would name a new
+        // folder next to the program.
+        previous.retain(|backup| {
+            let root = backup.storage_root.as_deref();
+            !root.is_some_and(|root| !root.is_absolute() && is_absolute_anywhere(root))
+        });
         // Lock all affected stores in identity order to avoid cross-store deadlocks.
         let mut roots = BTreeMap::new();
         for backup in previous.iter().chain(incoming.iter().copied()) {
@@ -204,10 +211,10 @@ impl Database {
             }
         }
         for file in distinct("SELECT DISTINCT file_path FROM strings")? {
-            if !Path::new(&file).is_absolute() {
+            if !is_absolute_anywhere(Path::new(&file)) {
                 continue;
             }
-            if let Some(relative) = rel_under_root(Path::new(&file), from) {
+            if let Some(relative) = rel_under_recorded_root(Path::new(&file), from) {
                 let moved = to.join(relative.split('/').collect::<PathBuf>());
                 let moved = moved.to_string_lossy();
                 tx.execute(

@@ -772,9 +772,11 @@ fn validate_recorded_pristine_backup(
 ) -> Result<()> {
     let stored = match &provenance.storage_root {
         Some(root) if !root.is_absolute() => {
-            return Err(LocustError::InjectionError(
-                "recorded backup store must be absolute".into(),
-            ));
+            return Err(LocustError::InjectionError(format!(
+                "the original files of this game are in a backup on another system ({}); \
+                 put a clean copy of the game in another folder and update the project to it",
+                root.display()
+            )));
         }
         Some(root) => Some(BackupManager::new(root.clone())),
         None => None,
@@ -3215,6 +3217,27 @@ mod tests {
             .prefix("locust_test_")
             .tempdir()
             .unwrap()
+    }
+
+    #[test]
+    fn a_backup_on_another_system_is_explained() {
+        let foreign = if cfg!(windows) {
+            "/home/user/backups"
+        } else {
+            r"C:\backups"
+        };
+        let recorded = RecordedBackup {
+            id: "backup".into(),
+            source_path: "game".into(),
+            storage_root: Some(foreign.into()),
+        };
+        let local = tempdir();
+        let error =
+            validate_recorded_pristine_backup(&BackupManager::new(local.path().into()), &recorded)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("clean copy of the game"), "{error}");
+        assert!(error.contains(foreign), "{error}");
     }
 
     // ─── MultiLangInjector tests ────────────────────────────

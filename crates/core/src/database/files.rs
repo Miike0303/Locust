@@ -162,6 +162,49 @@ pub fn rel_under_root(file: &Path, root: &Path) -> Option<String> {
     )
 }
 
+/// A path from the root of a disk, in the spelling of any system: a project and
+/// the records in a game folder can come from a computer with another one.
+pub(crate) fn is_absolute_anywhere(path: &Path) -> bool {
+    path.is_absolute() || {
+        let text = path.to_string_lossy();
+        text.starts_with('/') || is_windows_absolute(&text)
+    }
+}
+
+fn is_windows_absolute(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.starts_with(r"\\")
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
+/// `rel_under_root` for two recorded paths. Only Windows can take a Windows path
+/// apart, so elsewhere they are compared as text.
+pub(crate) fn rel_under_recorded_root(file: &Path, root: &Path) -> Option<String> {
+    let (file_text, root_text) = (file.to_string_lossy(), root.to_string_lossy());
+    if cfg!(windows) || !is_windows_absolute(&root_text) {
+        return rel_under_root(file, root);
+    }
+    let parts = |text: &str| -> Vec<String> {
+        let text = text.replace('/', r"\");
+        let text = match text.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_string(),
+        };
+        let parts = text.split('\\').filter(|part| !part.is_empty());
+        parts.map(str::to_string).collect()
+    };
+    let (file, root) = (parts(&file_text), parts(&root_text));
+    let inside = file.len() > root.len()
+        && file
+            .iter()
+            .zip(&root)
+            .all(|(a, b)| a.to_lowercase() == b.to_lowercase());
+    inside.then(|| file[root.len()..].join("/"))
+}
+
 /// Resolved, case-folded identity key for one physical file — two spellings
 /// of the same file compare equal, two different files never do.
 pub(crate) fn path_identity_key(p: &Path) -> String {
