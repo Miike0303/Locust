@@ -1727,7 +1727,7 @@ fn inventory(root: &Path, selection: &Path, skip_recovery: bool) -> Result<Inven
         }
         let key = relative
             .to_str()
-            .ok_or_else(|| error("injection requires UTF-8 representable paths"))?
+            .ok_or_else(|| error(crate::backup::unreadable_name(relative)))?
             .replace('\\', "/");
         let rel = safe_game_rel(&key)?;
         ensure_no_links(root, &rel)?;

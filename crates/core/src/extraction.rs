@@ -1631,6 +1631,17 @@ fn check_entries_for_target(
     } else {
         &selected
     };
+    // A few such rows can stay behind after an extraction that was not complete.
+    let foreign = |entry: &StringEntry| {
+        let path = &entry.file_path;
+        !path.is_absolute() && crate::database::is_absolute_anywhere(path)
+    };
+    if let (Some(first), true) = (entries.first(), entries.iter().all(foreign)) {
+        return Err(LocustError::InjectionError(format!(
+            "this project was made on another system, where the game was at another place ({}). Open the game in the Locust app, which moves the project along with it, or extract the game again",
+            first.file_path.display()
+        )));
+    }
     // Many rows share a file, and one pass asks the disk about it once.
     let mut checked: HashMap<PathBuf, PathBuf> = HashMap::new();
     for entry in entries {
@@ -3447,6 +3458,32 @@ mod tests {
         assert!(reason.contains("mygame-es"), "{reason}");
         assert_eq!(report.backup_id, "");
         assert_eq!(fs::read_to_string(copy.join("half.dat")).unwrap(), "half");
+    }
+
+    #[test]
+    fn rows_from_another_system_are_refused_with_the_way_out() {
+        let game = tempdir();
+        fs::write(game.path().join("a.json"), b"[]").unwrap();
+        let foreign = if cfg!(windows) {
+            "/home/player/Game/a.json"
+        } else {
+            r"C:\Games\Game\a.json"
+        };
+        let here = StringEntry::new("here", "Hi", game.path().join("a.json"));
+        let check = |file: PathBuf| {
+            let mut rows = [StringEntry::new("a", "Hi", file)];
+            check_entries_for_target(&mut rows, game.path(), false)
+        };
+        // One that an incomplete extraction left behind does not stop the others.
+        let mut mixed = [here, StringEntry::new("a", "Hi", PathBuf::from(foreign))];
+        if let Err(error) = check_entries_for_target(&mut mixed, game.path(), false) {
+            assert!(!error.to_string().contains("another system"), "{error}");
+        }
+        let error = check(foreign.into()).unwrap_err().to_string();
+        assert!(error.contains("another system"), "{error}");
+        assert!(error.contains(foreign), "{error}");
+        check(game.path().join("a.json")).unwrap();
+        check("a.json".into()).unwrap();
     }
 
     #[cfg(windows)]
