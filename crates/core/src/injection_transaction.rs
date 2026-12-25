@@ -542,6 +542,28 @@ pub(crate) fn created_outputs_since(
     Ok(outputs)
 }
 
+/// The contents that injections wrote into each game file, and those that undoing
+/// one put back. Any other content comes from outside of Locust.
+pub(crate) fn known_contents(
+    lock: &GameLock,
+) -> Result<BTreeMap<PathBuf, BTreeSet<(String, u64)>>> {
+    let mut known: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for generation in committed_generations(lock.root())? {
+        for change in generation.plan.files {
+            let key = output_key(&safe_game_rel(&change.path)?);
+            let original = change
+                .original
+                .filter(|_| generation.restored.contains(&key));
+            let contents = original.into_iter().chain([change.result]);
+            known
+                .entry(key)
+                .or_default()
+                .extend(contents.map(|content| (content.sha256, content.size)));
+        }
+    }
+    Ok(known)
+}
+
 /// Add uses the same transaction machinery, recording the user's selected mode.
 pub(crate) fn run_add<B, T>(
     selection: &Path,

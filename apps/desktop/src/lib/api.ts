@@ -227,6 +227,8 @@ export interface BackupListing {
 export interface BackupRestoreReport {
   destination: string;
   replaced: string[];
+  /** Those of `replaced` that no injection wrote, as after an update of the game. */
+  changed_outside?: string[];
   recreated: string[];
   identical: string[];
   removed: string[];

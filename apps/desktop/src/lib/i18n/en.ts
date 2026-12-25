@@ -844,6 +844,8 @@ export const en = {
   "settings.data.preview.recovery": "Check that the original game folder is available and the backup is readable, then retry. If the backup is damaged, use another backup or a clean game copy.",
   "settings.data.preview.advisory": "This preview is advisory. Files may change before confirmation; Restore checks the backup and game again before writing.",
   "settings.data.preview.replaced": "Files to replace: {count}",
+  "settings.data.preview.changedOutside": "Of these, files that something other than an injection changed after the backup: {count}",
+  "settings.data.preview.changedOutsideHint": "Some files changed after this backup without an injection, as after an update of the game or a patch. If the game was updated, restoring mixes old files with the new version.",
   "settings.data.preview.recreated": "Missing files to recreate: {count}",
   "settings.data.preview.identical": "Already identical files: {count}",
   "settings.data.preview.removed": "Locust-added files to remove: {count}",
