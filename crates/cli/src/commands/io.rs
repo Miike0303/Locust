@@ -8,7 +8,7 @@ use locust_core::database::{EntryFilter, GlossaryEntry};
 use locust_core::export;
 use locust_core::glossary::Glossary;
 
-use crate::util::open_existing_project;
+use crate::util::{open_existing_project, saved_file_name};
 use crate::GlossaryCommands;
 
 pub(crate) fn cmd_glossary(action: GlossaryCommands) -> anyhow::Result<()> {
@@ -160,6 +160,14 @@ pub(crate) fn cmd_export(
             output.display()
         );
     }
+    let file = match file {
+        Some(file) => Some(
+            saved_file_name(&db, file.into())?
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => None,
+    };
     let scope = export::ExportScope::parse(
         file.clone(),
         (!status.is_empty()).then_some(status.as_slice()),

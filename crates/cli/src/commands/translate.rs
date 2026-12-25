@@ -14,7 +14,10 @@ use locust_core::translation::{
     TranslationProvider,
 };
 
-use crate::util::{format_duration, format_observed_cost, open_existing_project};
+use crate::util::{
+    format_duration, format_observed_cost, open_existing_project, other_project_language,
+    saved_file_name,
+};
 
 fn cli_translation_options(
     provider_id: &str,
@@ -64,6 +67,14 @@ pub(crate) async fn cmd_translate(
     priority: Vec<PathBuf>,
 ) -> anyhow::Result<()> {
     let db = Arc::new(open_existing_project(&project)?);
+    if let Some(held) = other_project_language(&db, &target)? {
+        anyhow::bail!(
+            "this project is translated into {held}, and a project holds one language: a run into \
+             {target} would mix both. Pass `-t {held}` to go on with it, or translate into \
+             {target} in another database (`locust extract <game> -o <other.db>`, or `locust \
+             pivot` to translate from the {held} texts)."
+        );
+    }
     let provider_reg = locust_providers::default_registry(&config);
     let scoped = !files.is_empty() || ids_from.is_some();
     let chain: Vec<String> = std::iter::once(provider_id.clone())
@@ -86,6 +97,11 @@ pub(crate) async fn cmd_translate(
         );
     }
 
+    let saved_names = |files: Vec<PathBuf>| {
+        let names = files.into_iter().map(|file| saved_file_name(&db, file));
+        names.collect::<anyhow::Result<Vec<_>>>()
+    };
+    let (files, priority) = (saved_names(files)?, saved_names(priority)?);
     let entry_ids = ids_from.as_deref().map(read_scope_ids).transpose()?;
     require_known_scope(&db, &files, entry_ids.as_deref().unwrap_or_default())?;
     let opts = TranslationOptions {

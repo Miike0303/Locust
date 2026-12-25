@@ -204,7 +204,7 @@ fn moved_from(recordings: &[crate::database::InjectionRecording], path: &Path) -
 
 /// Recordings and rows name absolute paths: after a move, point them at the
 /// folder the game is in now, so it can be injected and packed again.
-fn follow_moved_game(db: &Database, path: &Path) -> Result<()> {
+pub fn follow_moved_game(db: &Database, path: &Path) -> Result<()> {
     let recordings = saved_recordings(db)?;
     if let Some(from) = moved_from(&recordings, path) {
         db.relocate_game(&from, &std::path::absolute(game_folder(path))?)?;

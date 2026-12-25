@@ -222,7 +222,15 @@ fn glossary_partial_pipeline_pass_keeps_pending_rows_and_run_evidence() {
         locust()
             .arg("translate")
             .arg(&project)
-            .args(["-p", "mock", "--allow-partial", "--batch-size", "0"])
+            .args([
+                "-p",
+                "mock",
+                "--allow-partial",
+                "-t",
+                "es",
+                "--batch-size",
+                "0",
+            ])
             .assert()
             .failure()
             .stderr(predicate::str::contains("must be greater than zero"));
