@@ -290,9 +290,8 @@ test("each page keeps one name for Speakers and QA", () => {
   assert.equal(en["qa.run"], "Run validation", "the action keeps its name");
 });
 
-test("S31 wording keeps placeholders identical between languages", () => {
-  const keys = enKeys.filter(key => /^(recovery|pivot|activity\.pivot|fastWorkflow|estimate|export|detail|fontPatch|settings\.field)\./.test(key)) as (keyof typeof en)[];
-  for (const key of keys) assert.deepEqual(placeholderSet(es[key]), placeholderSet(en[key]), key);
+test("every text keeps the same placeholders in both languages", () => {
+  for (const key of enKeys as (keyof typeof en)[]) assert.deepEqual(placeholderSet(es[key]), placeholderSet(en[key]), key);
 });
 
 test("Rule95 publishing strings have catalog and placeholder parity", () => {

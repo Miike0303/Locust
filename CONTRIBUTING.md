@@ -43,6 +43,36 @@ CI also runs checks these five do not cover: the Python suites against the built
 
 CI runs on version tags and on manual dispatch, not automatically on pull requests. A maintainer starts it; for a branch in a fork, they first push it to this repository. A clean local run saves a round trip.
 
+## Run the app while you work
+
+| What | Command |
+|---|---|
+| Desktop app, with live reload of the frontend | `npm --prefix apps/desktop run tauri dev` |
+| Interface in a browser, no desktop shell | `cargo run -p locust-cli -- server` in one terminal and `npm --prefix apps/desktop run dev` in another; open `http://localhost:1420` |
+
+Set `LOCUST_DATA_DIR` to a scratch folder first (see [Writing tests](#writing-tests)). The `mock` provider translates without a network or a key.
+
+## Add a game format
+
+1. Write the plugin in `crates/formats/src/<name>.rs`: implement `FormatPlugin` and return `Experimental` from `stability`.
+2. Register it in `default_registry()` in `crates/formats/src/lib.rs`. The order matters: the first plugin that recognises a game takes it, so a specific format goes before a general one.
+3. Add a synthetic game to `crates/formats/tests/identity_matrix.rs` and the id to its `matrix!` list. That proves three things: the same text changes no byte, one translation changes only its own file, and row ids do not depend on where the game is.
+4. Add `format.desc.<id>` to `en.ts` and `es.ts`: what the player has, not how the file is packed. An icon in `FORMAT_ICONS` (`apps/desktop/src/pages/Welcome.tsx`) is optional.
+5. If the plugin writes to the folder in `entry.file_path` and not to the one it is given, add it to `writes_to_entry_tree` in `crates/cli/src/commands/inject.rs`. If it writes Shift-JIS, check `shift_jis_skip_issue` in `crates/core/src/validation.rs`.
+6. Update the format list in `docs/ARCHITECTURE.md`.
+
+The WebAssembly loader in `docs/plugin-example` is not a way to add a format yet.
+
+## Add a translation provider
+
+1. Implement `TranslationProvider` in `crates/providers/src/<name>.rs`. A service with an OpenAI-compatible API needs no code of its own, only step 2.
+2. In `crates/providers/src/lib.rs`, a service with a key gets an entry in `KEY_GATED_PROVIDERS`. With `compatible_defaults` that is enough; with code of its own it is also registered in `default_registry()`. A service without a key is registered there, and its id goes in `KEYLESS_IDS`.
+3. Return `false` from `supports_instructions` if the service takes only the text to translate. Locust then sends no context or instructions with it.
+4. Set its requests per minute in `default_requests_per_minute` (`crates/core/src/translation/rate_limit.rs`); the default is 60.
+5. In the frontend, add its models to `MODELS` in `apps/desktop/src/pages/settings/ProvidersSection.tsx`, and an OpenAI-compatible name to `COMPATIBLE_PROVIDERS` in `apps/desktop/src/lib/apiError.ts`, so that its errors are translated.
+
+Test against a local mock server (`httpmock`), never the real service.
+
 ## Writing tests
 
 | Rule | Why |
@@ -93,7 +123,8 @@ This hold overrides the "Priority areas" in the README that name NScripter NSA a
 |---|---|
 | Commits | [Conventional Commits](https://www.conventionalcommits.org/): `fix(patch): ...`, `feat(formats): ...`, `docs: ...`. One logical change per commit, with its tests. |
 | Rust | `rustfmt` defaults; Clippy with `-D warnings`. Prefer a few lines of standard library over a new dependency. |
-| UI text | Every new user-facing string needs a key in both `apps/desktop/src/lib/i18n/en.ts` and `es.ts`. |
+| UI text | Every new user-facing string needs a key in both `apps/desktop/src/lib/i18n/en.ts` and `es.ts`, with the same placeholders. A text with a count needs a `.one` and an `.other` key. |
+| Spanish UI text | Address the user as *usted*. Write *copia de seguridad*, not *respaldo*; *inyectar*, not *insertar*; *idioma puente*, not *pivot*. Tests in `i18n.test.ts` check these words. |
 | Placeholders | A new placeholder or control-code syntax needs a detector in `crates/core/src/placeholder.rs`; validation only checks what the detectors find. |
 | New format plugins | Start as `Experimental`: override `FormatPlugin::stability`, whose default is `Stable`. Ship synthetic fixtures with the tests, never files from a commercial game. |
 
