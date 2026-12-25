@@ -36,7 +36,7 @@ import {
 	sumStringsSkipped,
 	sumStringsWritten,
 } from "../lib/injectOutcome";
-import { LANGUAGES, languageLabel } from "../lib/languages";
+import { languageCode, languageLabel, languageOptions } from "../lib/languages";
 import {
 	loadRegLabelOverride,
 	rememberRegLabelOverride,
@@ -63,7 +63,8 @@ const FOCUS_RING = "focus:outline-none focus:ring-2 focus:ring-accent-fg";
 /** The project's translation target, then that of the last game, the last injected language and Spanish. */
 function defaultInjectLanguages(projectKey: string): string[] {
 	const target = readTranslationTarget(projectKey);
-	if (typeof target === "string" && LANGUAGES.some((l) => l.code === target)) return [target];
+	const code = languageCode(String(target ?? ""));
+	if (code) return [code];
 	try {
 		const saved = JSON.parse(localStorage.getItem(INJECT_LANG_KEY) || "null") as unknown;
 		if (Array.isArray(saved) && typeof saved[0] === "string" && saved[0]) return [saved[0]];
@@ -531,7 +532,7 @@ export default function InjectModal({
 								)}
 							</label>
 							<div className="mt-1 grid grid-cols-3 gap-2 p-2 border border-border rounded bg-surface-muted">
-								{LANGUAGES.map((l) => (
+								{languageOptions(selectedLangs[0] ?? "").map((l) => (
 									<label
 										key={l.code}
 										className="flex items-center gap-1 text-body cursor-pointer"

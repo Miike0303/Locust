@@ -31,7 +31,7 @@ import {
 	saveTranslationFallbacks,
 	buildTranslationStartParams,
 } from "../lib/translationDefaults";
-import { LANGUAGES } from "../lib/languages";
+import { languageOptions } from "../lib/languages";
 import { useEditorStore } from "../stores/editorStore";
 import { useProjectStore } from "../stores/projectStore";
 import { addLog } from "../stores/logStore";
@@ -529,7 +529,7 @@ export default function TranslationModal({
 										className="mt-1 w-full p-2 border border-border rounded bg-surface text-body text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg"
 									>
 										<option value="auto">{t("translate.autoDetect")}</option>
-										{LANGUAGES.map((l) => (
+										{languageOptions(sourceLang).map((l) => (
 											<option key={l.code} value={l.code}>
 												{l.label}
 											</option>
@@ -543,7 +543,7 @@ export default function TranslationModal({
 										onChange={(e) => setTargetLang(e.target.value)}
 										className="mt-1 w-full p-2 border border-border rounded bg-surface text-body text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg"
 									>
-										{LANGUAGES.map((l) => (
+										{languageOptions(targetLang).map((l) => (
 											<option key={l.code} value={l.code}>
 												{l.label}
 											</option>

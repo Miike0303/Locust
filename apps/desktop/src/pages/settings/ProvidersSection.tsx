@@ -68,7 +68,7 @@ export default function ProvidersSection() {
     setTesting((p) => ({ ...p, [id]: false }));
   };
 
-  const saveKey = async (providerId: string, key: string, value: string) => {
+  const saveKey = async (providerId: string, key: string, value: string | null) => {
     setResults(({ [providerId]: _old, ...others }) => others);
     saving.changes[providerId] = (saving.changes[providerId] ?? 0) + 1;
     const save = saveSettings({ providers: { [providerId]: { [key]: value } } });
@@ -174,7 +174,8 @@ export default function ProvidersSection() {
                 placeholder={MODELS[p.id][0]}
                 onBlur={(e) => {
                   const value = e.target.value.trim();
-                  if (value && value !== config.providers?.[p.id]?.model) void saveKey(p.id, "model", value);
+                  // An empty field shows the default model, so it has to mean that one.
+                  if (value !== (config.providers?.[p.id]?.model ?? "")) void saveKey(p.id, "model", value || null);
                 }}
                 className={`mt-1 ${SETTINGS_INPUT_CLASS}`}
               />

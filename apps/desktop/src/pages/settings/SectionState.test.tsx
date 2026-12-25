@@ -123,6 +123,18 @@ test("Providers: empty list offers guidance without editable controls", () => {
   assert.ok(html.includes("No providers are available. Check your provider setup and refresh the list."));
 });
 
+test("Defaults: a language is saved as a code and suggested by its name", () => {
+  seed();
+  const { tree, html } = render("defaults");
+  const [source, target] = nodes(tree).filter(node => node.props?.required);
+  assert.equal(target.props.normalize("Español"), "es");
+  assert.equal(target.props.normalize("auto"), "", "a target has to be a language");
+  assert.equal(source.props.normalize(" Auto "), "auto");
+  assert.equal(source.props.normalize("not a language"), "");
+  assert.match(html, /<datalist[^>]*>.*<option value="ja" label="日本語">/);
+  assert.match(html, /<input[^>]* list="[^"]+"/);
+});
+
 test("Defaults: an empty providers list retains the loaded config and None option", () => {
   seed(); client.setQueryData(["providers"], []);
   const { html } = render("defaults");

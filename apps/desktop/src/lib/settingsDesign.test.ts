@@ -65,7 +65,7 @@ test("language selector retains its id, locale binding, options and persistence 
 test("existing appearance saves and provider health/save payloads remain identical across checkout line endings", () => {
   for (const [name, start, end, hash] of [
     ["AppearanceSection", "  const setTheme", "  if (configQuery.isError)", "6a4cd5e5119c4786be679d7eaada69f843bcd21e5addc6e6ae129fdf99b0cbd6"],
-    ["ProvidersSection", "  const handleTest", "  const grokSub", "0eb9dbf8e51333410e404e850ccd67ca37fb1ea4754a41446a97fdec4809334b"],
+    ["ProvidersSection", "  const handleTest", "  const grokSub", "91050299706c17025c8b126e7efcb449d5df27901c623980527e5ddc406e4900"],
   ]) {
     for (const newline of ["\n", "\r\n"]) {
       const text = source(name).replace(/\r\n/g, "\n").replace(/\n/g, newline);
