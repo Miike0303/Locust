@@ -521,6 +521,43 @@ fn ascii_digit(c: char) -> char {
         .unwrap_or(c)
 }
 
+/// The value of a run of digits and Japanese numerals such as `二十五` or `10万`.
+fn kanji_value(run: &[char]) -> u64 {
+    let (mut total, mut section, mut digits) = (0u64, 0u64, None::<u64>);
+    for &c in run {
+        let unit = match c {
+            '十' => 10,
+            '百' => 100,
+            '千' => 1_000,
+            '万' => 10_000,
+            '億' => 100_000_000,
+            digit => {
+                let digit = kanji_digit(digit).unwrap_or_default();
+                digits = Some(digits.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+                continue;
+            }
+        };
+        if unit < 10_000 {
+            let count = digits.take().unwrap_or(1);
+            section = section.saturating_add(count.saturating_mul(unit));
+        } else {
+            section = section.saturating_add(digits.take().unwrap_or(0)).max(1);
+            total = total.saturating_add(section.saturating_mul(unit));
+            section = 0;
+        }
+    }
+    total
+        .saturating_add(section)
+        .saturating_add(digits.unwrap_or(0))
+}
+
+fn kanji_digit(c: char) -> Option<u64> {
+    let kanji = "〇一二三四五六七八九".chars().position(|digit| digit == c);
+    kanji
+        .map(|digit| digit as u64)
+        .or_else(|| c.to_digit(10).map(u64::from))
+}
+
 /// Inspect only text left by the existing control/placeholder scanners. Remove
 /// their minted tokens too, without introducing word boundaries that could
 /// turn a formatted HP50 into a standalone visible integer.
@@ -551,7 +588,16 @@ fn visible_integers(text: &str) -> (BTreeMap<String, usize>, BTreeSet<String>) {
         spans.push((start, index));
     }
 
+    let mut uncertain = BTreeSet::new();
+    let numeral = |c: &char| kanji_digit(*c).is_some() || "十百千万億".contains(*c);
+    for run in chars.split(|c| !numeral(c)) {
+        if run.iter().any(|c| !c.is_ascii_digit()) {
+            uncertain.insert(kanji_value(run).to_string());
+        }
+    }
     let mut ambiguous = vec![false; spans.len()];
+    // `10.000` is also 10000 in another language.
+    let mut joined = String::new();
     for (i, &(start, end)) in spans.iter().enumerate() {
         let word_char = |c: &char| c.is_alphanumeric() || *c == '_';
         ambiguous[i] = start.checked_sub(1).is_some_and(|p| word_char(&chars[p]))
@@ -560,6 +606,7 @@ fn visible_integers(text: &str) -> (BTreeMap<String, usize>, BTreeSet<String>) {
             || start
                 .checked_sub(1)
                 .is_some_and(|p| matches!(chars[p], '.' | ',' | '．' | '，' | '٫' | '٬'));
+        let mut thousands = false;
         if i > 0 {
             let previous_end = spans[i - 1].1;
             let gap = &chars[previous_end..start];
@@ -590,11 +637,18 @@ fn visible_integers(text: &str) -> (BTreeMap<String, usize>, BTreeSet<String>) {
             if grouping || connected {
                 ambiguous[i - 1] = true;
                 ambiguous[i] = true;
+                thousands = end - start == 3;
             }
+        }
+        if !thousands {
+            joined.clear();
+        }
+        joined.extend(&chars[start..end]);
+        if thousands {
+            uncertain.insert(joined.clone());
         }
     }
     let mut counts = BTreeMap::new();
-    let mut uncertain = BTreeSet::new();
     for ((start, end), skip) in spans.into_iter().zip(ambiguous) {
         let number = chars[start..end].iter().collect();
         if skip {
