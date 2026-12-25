@@ -1094,6 +1094,20 @@ impl RpgMakerVxaPlugin {
                 },
             };
         }
+        if stem == "system" && marshal_has_class(root, "RPG::System") {
+            let rows = Self::menu_words(root).into_iter().map(|(word, text)| {
+                let id = format!("{filename}#{word}");
+                let mut entry =
+                    StringEntry::new(id, text, path.to_path_buf()).with_format_id("rpgmaker-vxa");
+                entry.tags = vec!["system".into(), "ui".into()];
+                entry
+            });
+            return Extraction {
+                entries: rows.collect(),
+                complete: true,
+                warnings: Vec::new(),
+            };
+        }
         if stem == "scripts" {
             let rows = rgss_vocab::messages(root).into_iter();
             let rows = rows.map(|(script, message)| {
@@ -1123,6 +1137,35 @@ impl RpgMakerVxaPlugin {
             complete: true,
             warnings: Vec::new(),
         }
+    }
+
+    /// The words that the menus of XP (`@words`) and VX (`@terms`) show. Each one has its
+    /// own field, unlike the lists of VX Ace.
+    fn menu_words(root: &MarshalValue) -> Vec<(String, &str)> {
+        let mut words = Vec::new();
+        for (field, class) in [
+            ("words", "RPG::System::Words"),
+            ("terms", "RPG::System::Terms"),
+        ] {
+            let Some(MarshalValue::OrderedObject { ivars, .. }) = root
+                .get_ivar(&format!("@{field}"))
+                .filter(|value| marshal_has_class(value, class))
+            else {
+                continue;
+            };
+            for (name, value) in ivars {
+                let name = name
+                    .symbol_bytes()
+                    .and_then(|name| std::str::from_utf8(name).ok())
+                    .and_then(|name| name.strip_prefix('@'));
+                if let (Some(name), Some(text)) = (name, value.as_str()) {
+                    if !text.trim().is_empty() {
+                        words.push((format!("{field}.{name}"), text));
+                    }
+                }
+            }
+        }
+        words
     }
 
     /// Validate the whole layout before publishing any rows. An incomplete
@@ -1438,6 +1481,21 @@ impl RpgMakerVxaPlugin {
             }
         } else if stem_lower == "system" && filename.ends_with(".rvdata2") {
             Self::apply_system_translations(root, filename, &lookup);
+        } else if stem_lower == "system" {
+            for (id, text) in &lookup {
+                let word = id
+                    .strip_prefix(filename)
+                    .and_then(|word| word.strip_prefix('#')?.split_once('.'));
+                let Some((field, name)) = word else {
+                    continue;
+                };
+                if let Some(MarshalValue::Str(word)) = root
+                    .get_ivar_mut(&format!("@{field}"))
+                    .and_then(|words| words.get_ivar_mut(&format!("@{name}")))
+                {
+                    *word = text.to_string();
+                }
+            }
         } else if stem_lower == "scripts" {
             rgss_vocab::translate(root, |script, name| {
                 let id = format!("{filename}#{script}#vocab#{name}");
@@ -2644,12 +2702,57 @@ mod tests {
     }
 
     #[test]
-    fn test_system_vx_remains_unextracted() {
+    fn the_menu_words_of_xp_and_vx_are_translated() {
+        for (filename, field, class) in [
+            ("System.rxdata", "words", "RPG::System::Words"),
+            ("System.rvdata", "terms", "RPG::System::Terms"),
+        ] {
+            let system = |attack: &str, currency: &str| MarshalValue::OrderedObject {
+                kind: b'o',
+                class: Box::new(MarshalValue::Symbol("RPG::System".into())),
+                ivars: vec![
+                    (
+                        MarshalValue::Symbol("@title_name".into()),
+                        MarshalValue::Str("001-Title01".into()),
+                    ),
+                    (
+                        MarshalValue::Symbol(format!("@{field}")),
+                        MarshalValue::OrderedObject {
+                            kind: b'o',
+                            class: Box::new(MarshalValue::Symbol(class.into())),
+                            ivars: [("@attack", attack), ("@guard", ""), ("@gold", currency)]
+                                .map(|(name, text)| {
+                                    let name = MarshalValue::Symbol(name.into());
+                                    (name, MarshalValue::Str(text.into()))
+                                })
+                                .into(),
+                        },
+                    ),
+                ],
+            };
+            let dir = write_system_fixture(filename, &system("Attack", "Gold"));
+            let plugin = RpgMakerVxaPlugin::new();
+            let mut rows = plugin.extract(dir.path()).unwrap();
+            let found: Vec<_> = rows.iter().map(|row| (&*row.id, &*row.source)).collect();
+            let id = |name: &str| format!("{filename}#{field}.{name}");
+            assert_eq!(found, [(&*id("attack"), "Attack"), (&*id("gold"), "Gold")]);
+            rows[0].translation = Some("Atacar".into());
+            let report = plugin.inject(dir.path(), &rows).unwrap();
+            assert_eq!((report.strings_written, report.strings_skipped), (1, 1));
+            assert_eq!(
+                fs::read(dir.path().join("Data").join(filename)).unwrap(),
+                system("Atacar", "Gold").try_serialize().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_vx_system_of_another_layout_gives_no_rows() {
         assert_legacy_system_ignored("rvdata");
     }
 
     #[test]
-    fn test_system_xp_remains_unextracted() {
+    fn an_xp_system_of_another_layout_gives_no_rows() {
         assert_legacy_system_ignored("rxdata");
     }
 
