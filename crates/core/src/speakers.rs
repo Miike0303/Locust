@@ -3,6 +3,8 @@ use crate::models::StringEntry;
 use serde::{Deserialize, Serialize};
 
 pub const NOTES_METADATA_KEY: &str = "locust.speakers.notes.v1";
+/// Only the message rows of Unity text scripts carry this field.
+const UNITY_SCRIPT_KEY: &str = "vn_engine_prefix";
 pub type SpeakerNotes = std::collections::BTreeMap<String, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +53,8 @@ pub fn resolve_speaker(entry: &StringEntry, project_format: &str) -> Option<Spea
             // Accept only native extractor locators when that hint is absent.
             if entry.metadata.contains_key("godot_dialogic") {
                 Some("godot-dialogic")
+            } else if entry.metadata.contains_key(UNITY_SCRIPT_KEY) {
+                Some("unity")
             } else if entry.id.rsplit_once('#').is_some_and(|(file, line)| {
                 entry.file_path.file_name().and_then(|s| s.to_str()) == Some(file)
                     && !line.is_empty()
@@ -84,6 +88,13 @@ pub fn resolve_speaker(entry: &StringEntry, project_format: &str) -> Option<Spea
             if entry.tags.iter().any(|tag| tag == "dialogue") && entry.id.ends_with("#msg") =>
         {
             identity("rpgmaker-mv", entry.context.as_deref()?)
+        }
+        // Lines of text scripts start with the identifier of the character.
+        "unity"
+            if entry.metadata.contains_key(UNITY_SCRIPT_KEY)
+                && entry.tags.iter().any(|tag| tag == "dialogue") =>
+        {
+            identity("unity", entry.context.as_deref()?)
         }
         "godot-dialogic" => {
             let locator = entry.metadata.get("godot_dialogic")?;
