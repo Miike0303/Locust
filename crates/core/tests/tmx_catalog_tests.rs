@@ -7,6 +7,7 @@ use locust_core::{
 fn row(id: &str, source: &str, target: &str) -> StringEntry {
     let mut row = StringEntry::new(id, source, "story.json".into());
     row.translation = Some(target.into());
+    row.status = StringStatus::Translated;
     row
 }
 

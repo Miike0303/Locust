@@ -69,6 +69,7 @@ impl Fixture {
     fn write(&self, format: &str, source: &str, target: &str) -> String {
         let mut row = StringEntry::new("id", "Source", "story.rpy".into());
         row.translation = Some("Imported".into());
+        row.status = StringStatus::Translated;
         let content = match format {
             "po" => export::export_po(&[row], source, target),
             "xliff" => export::export_xliff(&[row], source, target),

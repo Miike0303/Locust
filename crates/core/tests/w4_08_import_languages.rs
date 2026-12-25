@@ -13,6 +13,7 @@ fn pair(source: &str, target: &str) -> ImportLanguagePair {
 fn catalog(format: &str, source: &str, target: &str) -> String {
     let mut row = StringEntry::new("id", "Source", "story.rpy".into());
     row.translation = Some("Imported".into());
+    row.status = StringStatus::Translated;
     match format {
         "po" => export::export_po(&[row], source, target),
         "xliff" => export::export_xliff(&[row], source, target),

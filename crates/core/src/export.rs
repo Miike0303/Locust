@@ -197,6 +197,15 @@ fn push_po_comment(lines: &mut Vec<String>, prefix: &str, value: &str) {
     }
 }
 
+/// The text is of an older source, or somebody set its row back to pending. A
+/// catalog must not present it as finished: importing it again would confirm it.
+fn needs_review(entry: &StringEntry) -> bool {
+    let has_text = |text: &String| !text.trim().is_empty();
+    entry.metadata.contains_key(STALE_TRANSLATION_METADATA_KEY)
+        || (entry.status == StringStatus::Pending
+            && entry.translation.as_ref().is_some_and(has_text))
+}
+
 pub fn export_po(entries: &[StringEntry], source_lang: &str, target_lang: &str) -> String {
     let mut lines = Vec::new();
 
@@ -233,7 +242,7 @@ pub fn export_po(entries: &[StringEntry], source_lang: &str, target_lang: &str) 
             .replace('\n', "\\n")
             .replace('\t', "\\t");
         lines.push(format!("#: {reference}"));
-        if entry.metadata.contains_key(STALE_TRANSLATION_METADATA_KEY) {
+        if needs_review(entry) {
             lines.push("#, fuzzy".to_string());
         }
         // Full entry id for lossless import (preferred over legacy path#id).
@@ -530,7 +539,7 @@ pub fn export_xliff(entries: &[StringEntry], source_lang: &str, target_lang: &st
 
     for entry in entries {
         let translation = entry.translation.as_deref().unwrap_or("");
-        let target_state = if entry.metadata.contains_key(STALE_TRANSLATION_METADATA_KEY) {
+        let target_state = if needs_review(entry) {
             " state=\"needs-review-translation\""
         } else {
             ""
@@ -1398,6 +1407,7 @@ mod tests {
     fn language_catalog(format: &str, source: &str, target: &str) -> String {
         let mut row = StringEntry::new("id", "Source", "story.rpy".into());
         row.translation = Some("Traducción".into());
+        row.status = StringStatus::Translated;
         match format {
             "po" => export_po(&[row], source, target),
             "xliff" => export_xliff(&[row], source, target),
@@ -1682,10 +1692,12 @@ mod tests {
     fn make_entries() -> Vec<StringEntry> {
         let mut e1 = StringEntry::new("e1", "Hello", PathBuf::from("test.json"));
         e1.translation = Some("Hola".to_string());
+        e1.status = StringStatus::Translated;
         e1.context = Some("greeting".to_string());
 
         let mut e2 = StringEntry::new("e2", "World", PathBuf::from("test.json"));
         e2.translation = Some("Mundo".to_string());
+        e2.status = StringStatus::Reviewed;
 
         let e3 = StringEntry::new("e3", "Untranslated", PathBuf::from("test.json"));
 

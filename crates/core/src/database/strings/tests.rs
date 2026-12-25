@@ -2628,6 +2628,7 @@ async fn test_export_import_po_multi_hash_id_through_db() {
     // External CAT tool "edits" the PO.
     let mut e = db.get_entry(id).unwrap().unwrap();
     e.translation = Some("Hola alli".to_string());
+    e.status = StringStatus::Translated;
     let po = export_po(std::slice::from_ref(&e), "en", "es");
     let imported = import_po(&po).unwrap();
     assert_eq!(imported[0].id.as_deref(), Some(id));
