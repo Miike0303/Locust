@@ -78,6 +78,11 @@ fn extract_refuses_a_game_with_a_direct_injection_and_keeps_the_project() {
         stderr.contains("Direct injection") && stderr.contains("--force"),
         "{stderr}"
     );
+    // Restoring writes without a question, over the saved games of the folder too.
+    assert!(
+        stderr.contains("restore-backup <id>`, with `--dry-run`"),
+        "{stderr}"
+    );
     assert_eq!(fixture.rows(), before, "the project must stay untouched");
 }
 
