@@ -137,6 +137,9 @@ _MARKERS = "・■□●○◆◇★☆※▶▷•"
 # Rust char::is_whitespace uses Unicode White_Space, unlike Python's extra C0s.
 _WS = " \t\n\r\v\f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 _WORDS = re.compile("[^" + _WS + "]+")
+# `is_wide` in rpgmaker_mv.rs.
+_WIDE = re.compile("[\u3000-\u303f\u3041-\u3096\u30a1-\u30fc\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3"
+                   "\uf900-\ufaff\uff01-\uff60\uffe0-\uffe6\U00020000-\U0003ffff]")
 _NAME = re.compile(r"^(\\[A-Za-z]+<[^>]*>)(.*)$", re.DOTALL)
 
 
@@ -217,10 +220,27 @@ def _blank_layout(source, translation, wrap):
     return lines
 
 
+def _source_width(lines):
+    """Columns on screen: East Asian letters take two. `·` is any other letter."""
+    return max((_visible_len(_WIDE.sub("··", line)) for line in lines), default=0)
+
+
+def _rewrap_description(source, translation):
+    """No more lines than the source when 40 columns avoid it."""
+    usual, count = _rewrap(source, translation), len(_rust_lines(source))
+    if count < 2 or len(_rust_lines(usual)) <= count:
+        return usual
+    lines = _rust_lines(translation)
+    if len(lines) <= count and all(_visible_len(line) <= 40 for line in lines):
+        return translation
+    wide = _wrap(" ".join(_WORDS.findall(translation)), 40)
+    return "\n".join(wide) if len(wide) < len(_rust_lines(usual)) else usual
+
+
 def _rewrap(source, translation):
     if "\n" not in source:
         return translation
-    width = max(map(_visible_len, _rust_lines(source)), default=0)
+    width = _source_width(_rust_lines(source))
     if not width:
         return translation
     fits = lambda text: all(_visible_len(line) <= width for line in _rust_lines(text))
@@ -233,7 +253,7 @@ def _rewrap(source, translation):
 
 def _message_layout(source, translation):
     source_lines = source.split("\n")
-    width = max(40, *map(_visible_len, source_lines))
+    width = max(40, _source_width(source_lines))
     markers = {body.lstrip(_WS)[0] for line in source_lines
                for _, body in [_name_body(line)] if body.lstrip(_WS) and body.lstrip(_WS)[0] in _MARKERS}
 
@@ -313,8 +333,9 @@ def expected_layout(engine, entry, actual):
         raise AssertionError("RPG control inventory differs")
     if literal == physical:  # production's unchanged skip keeps original bytes
         return literal
-    wrapped = _rewrap(physical, literal)
-    return _message_layout(physical, wrapped) if message else wrapped
+    if field:
+        return _rewrap_description(physical, literal)
+    return _message_layout(physical, _rewrap(physical, literal))
 
 
 def assert_reextracted(engine, expected, expected_root, extracted, extracted_root):

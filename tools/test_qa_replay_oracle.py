@@ -17,10 +17,15 @@ LAYOUT_CASES = [
     ("name-spacing", "msg", r"\n<案内人>森へ進む", r"\n<Guía del bosque>   Hola amigos", r"\n<Guía del bosque>Hola amigos"),
     ("list", "msg", "・森へ\n・川へ", "・Bosque cercano ・Río lejano", "・Bosque cercano\n・Río lejano"),
     ("blanks", "msg", "\n森へ\n\n\n川へ\n", "Bosque\n\nRío", "\nBosque\n\n\nRío\n"),
-    ("profile", "profile", "森へ進む道\n川へ進む道", "Un héroe del norte lejano", "Un\nhéroe\ndel\nnorte\nlejano"),
+    ("profile", "profile", "森へ進む道\n川へ進む道", "Un héroe del norte lejano", "Un héroe del norte lejano"),
     ("profile-newlines-fit", "profile", "森へ進む道\n川へ進む道", "Uno\ndos", "Uno\ndos"),
-    ("description", "description", "森へ進む道\n川へ進む道", "Uno dos tres", "Uno\ndos\ntres"),
+    ("description", "description", "森へ進む道\n川へ進む道", "Uno dos tres", "Uno dos\ntres"),
     ("single-word-boundary", "profile", "森へ進む道\n川へ進む道", "extraordinario árbol", "extraordinario\nárbol"),
+    ("japanese-width", "msg", "昨日の夜、村の近くの森で大きな狼を見たんだ。",
+     "Anoche vi un lobo enorme en el bosque, cerca del pueblo.",
+     "Anoche vi un lobo enorme en el bosque, cerca\ndel pueblo."),
+    ("description-lines", "description", "HPを少し回復。\n飲み薬。", "Recupera algunos PV. Una poción que se bebe.",
+     "Recupera algunos PV. Una poción que se\nbebe."),
     ("dynamic-symbols", "msg", r"\C[2]森へ \V[1]\!", r"\C[2]Hola \V[1]\! amigos", r"\C[2]Hola \V[1]\! amigos"),
     ("literal-symbol", "msg", r"\c[27]森へ\c[0] \#", r"\c[27]Hola\c[0] \# amigos", r"\c[27]Hola\c[0] \# amigos"),
     ("embedded-name-controls", "msg", r"\n<\c[27]案内人\c[0]>森へ", r"\n<\c[27]Guía\c[0]>   Hola", r"\n<\c[27]Guía\c[0]>Hola"),
@@ -167,11 +172,11 @@ class OracleTests(unittest.TestCase):
             ("msg", "森へ\n\n川へ", "Uno dos tres", "Uno dos tres"),  # ambiguous paragraph mapping
             ("profile", "森へ\n\n川へ", "Uno dos tres", "Uno\ndos\ntres"),
             ("profile", "\n\n", "Uno dos tres", "Uno dos tres"),  # zero source width
-            ("profile", "森へ\n進む", "Uno\r\ndos", "Uno\ndos"),  # CRLF, overflow
+            ("profile", "森\n進", "Uno\r\ndos", "Uno\ndos"),  # CRLF, overflow
             ("msg", "森へ\n\n川へ\n", "森へ\n\n川へ\n", "森へ\n\n川へ\n"),  # unchanged skip
-            ("msg", "森" * 48, "uno dos tres cuatro cinco seis siete ocho nueve diez", "uno dos tres cuatro cinco seis siete ocho nueve\ndiez"),
-            ("profile", "森へ進む道\n川へ進む道", "áéí 😀 yo", "áéí 😀\nyo"),  # Rust scalar lengths, not UTF-16
-            ("profile", "森へ\n川へ", r"\# x", "\\#\nx"),  # literal '#' has width one
+            ("msg", "森" * 24, "uno dos tres cuatro cinco seis siete ocho nueve diez", "uno dos tres cuatro cinco seis siete ocho nueve\ndiez"),
+            ("profile", "森へ進\n川へ進", "áéí 😀 yo", "áéí 😀\nyo"),  # Rust scalar lengths, not UTF-16
+            ("profile", "森\n川", r"\# x", "\\#\nx"),  # literal '#' has width one
             ("msg", r"\#森へ", "Hola", "Hola"),  # source literal is not a protected escape
         ):
             original = layout_row(kind, physical, literal)

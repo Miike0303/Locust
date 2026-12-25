@@ -1446,7 +1446,6 @@ impl RpgMakerMvPlugin {
             _ => return,
         };
 
-        let measure = line_measure(translation);
         let mut run_len = 0usize;
         let mut max_width = 0usize;
         let mut source_lines = Vec::new();
@@ -1460,7 +1459,7 @@ impl RpgMakerMvPlugin {
                 .and_then(|p| p.first())
                 .and_then(|v| v.as_str())
             {
-                max_width = max_width.max(measure(text));
+                max_width = max_width.max(display_width(text));
                 source_lines.push(text);
             } else {
                 source_lines.push("");
@@ -1471,9 +1470,8 @@ impl RpgMakerMvPlugin {
             return;
         }
 
-        // Wrap to the width the game's own text was wrapped at; the floor
-        // keeps messages with only short lines from wrapping absurdly early.
-        let width = max_width.max(40);
+        // Wrap to the width the game's own text was wrapped at.
+        let width = max_width.max(MIN_WIDTH);
         let markers = source_line_markers(&source_lines);
         let wrap = |text: &str| {
             let flat = one_line(text);
@@ -1771,11 +1769,16 @@ pub(crate) fn visible_len(s: &str) -> usize {
 }
 
 /// The columns of a text on screen: Chinese, Japanese and Korean characters take two.
-fn display_width(s: &str) -> usize {
+pub(crate) fn display_width(s: &str) -> usize {
     measure(s, |c| if is_wide(c) { 2 } else { 1 })
 }
 
-/// How to measure the lines of a message and its translation.
+/// The columns that the windows of every game have. Sources with only short lines
+/// would wrap a translation absurdly early.
+pub(crate) const MIN_WIDTH: usize = 40;
+
+/// How to measure the lines of a translation. Those of a source are always as wide
+/// as on screen.
 pub(crate) fn line_measure(translation: &str) -> fn(&str) -> usize {
     if translation.contains(is_cjk_letter) {
         display_width
@@ -2103,11 +2106,7 @@ pub(crate) fn rewrap_to_source_width(source: &str, translation: &str) -> String 
     if !source.contains('\n') {
         return translation.to_string();
     }
-    let width = source
-        .lines()
-        .map(line_measure(translation))
-        .max()
-        .unwrap_or(0);
+    let width = source.lines().map(display_width).max().unwrap_or(0);
     if width == 0 {
         return translation.to_string();
     }
@@ -2116,6 +2115,36 @@ pub(crate) fn rewrap_to_source_width(source: &str, translation: &str) -> String 
         return format!("{speaker}\n{}", rewrap_lines(source_body, body, width));
     }
     rewrap_lines(source, translation, width)
+}
+
+/// The translation of a row with the line width of its source.
+pub(crate) fn rewrap_row(entry: &StringEntry, translation: &str) -> String {
+    if entry.tags.iter().any(|tag| tag == "description") {
+        rewrap_description(&entry.source, translation)
+    } else {
+        rewrap_to_source_width(&entry.source, translation)
+    }
+}
+
+/// [`rewrap_to_source_width`] for a description. The game does not show more lines
+/// than the source has, and its window is wider than a source with short lines.
+fn rewrap_description(source: &str, translation: &str) -> String {
+    let usual = rewrap_to_source_width(source, translation);
+    let count = source.lines().count();
+    if count < 2 || usual.lines().count() <= count {
+        return usual;
+    }
+    let measure = line_measure(translation);
+    let written = translation.lines();
+    if written.clone().count() <= count && written.clone().all(|line| measure(line) <= MIN_WIDTH) {
+        return translation.to_string();
+    }
+    let wide = wrap_message(&one_line(translation), MIN_WIDTH);
+    if wide.len() < usual.lines().count() {
+        wide.join("\n")
+    } else {
+        usual
+    }
 }
 
 /// Re-wrap `translation` to `width` unless it already fits, keeping the
@@ -2712,10 +2741,7 @@ impl FormatPlugin for RpgMakerMvPlugin {
                         // restore the source's line width and speaker line.
                         map.insert(
                             entry.id.clone(),
-                            serde_json::Value::String(rewrap_to_source_width(
-                                &entry.source,
-                                translation,
-                            )),
+                            serde_json::Value::String(rewrap_row(entry, translation)),
                         );
                         strings_written += 1;
                     } else {
@@ -2752,10 +2778,7 @@ impl FormatPlugin for RpgMakerMvPlugin {
                     if let Some(ref translation) = entry.translation {
                         strings_map.insert(
                             entry.source.clone(),
-                            serde_json::Value::String(rewrap_to_source_width(
-                                &entry.source,
-                                translation,
-                            )),
+                            serde_json::Value::String(rewrap_row(entry, translation)),
                         );
                         strings_written += 1;
                     } else {
@@ -3041,7 +3064,7 @@ impl RpgMakerMvPlugin {
             return Some(translation.to_string());
         }
         if !is_show_choices_row(&entry.id) {
-            return Some(rewrap_to_source_width(&entry.source, translation));
+            return Some(rewrap_row(entry, translation));
         }
         let kept = choice_translation_keeping_conditions(&entry.source, translation)?;
         let wrapped = rewrap_to_source_width(&entry.source, &kept);
@@ -3594,7 +3617,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mv_actor_text_profiles_keep_existing_width_rules() {
+    fn test_mv_actor_text_profiles_follow_the_width_rules() {
         let source = "A former knight.\nNow a wanderer.";
         let translation = "Un antiguo caballero que ahora recorre todos los caminos del mundo.";
         let mut written_profiles = Vec::new();
@@ -3631,8 +3654,8 @@ mod tests {
                 serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
             let again = plugin.extract(&file).unwrap();
             let profile = &again.iter().find(|e| e.id == id).unwrap().source;
-            assert!(profile.contains('\n'));
-            assert!(profile.lines().all(|line| visible_len(line) <= 16));
+            assert_eq!(profile.lines().count(), 2);
+            assert!(profile.lines().all(|line| visible_len(line) <= 40));
             assert_eq!(
                 profile.split_whitespace().collect::<Vec<_>>(),
                 translation.split_whitespace().collect::<Vec<_>>()
@@ -5067,6 +5090,58 @@ mod tests {
     }
 
     #[test]
+    fn a_japanese_line_is_two_columns_wide_for_each_letter() {
+        // 20 letters, so 40 columns.
+        let source = "この剣はとても古くて重い剣です。本当に。\n売れない。";
+        let spanish = "Esta espada es muy vieja y pesa mucho. No se puede vender.";
+        let wrapped = "Esta espada es muy vieja y pesa mucho.\nNo se puede vender.";
+        assert_eq!(rewrap_to_source_width(source, spanish), wrapped);
+        // Short lines, and no space in the box for a third one.
+        for (source, spanish, wrapped) in [
+            (
+                "HPを少し回復。\n飲み薬。",
+                "Recupera algunos PV. Una poción que se bebe.",
+                "Recupera algunos PV. Una poción que se\nbebe.",
+            ),
+            (
+                "Heals.\nA drink.",
+                "Recupera PV.\nUna bebida dulce.",
+                "Recupera PV.\nUna bebida dulce.",
+            ),
+            ("Heals\na lot.", "Cura\nmucho.", "Cura\nmucho."),
+            // Not a name: it had one line and keeps it.
+            ("HP回復", "Recupera algunos PV", "Recupera algunos PV"),
+            // Too long for the box: as few lines as possible.
+            (
+                "Heals.\nOk.",
+                LONG,
+                wrap_message(LONG, 40).join("\n").as_str(),
+            ),
+        ] {
+            assert_eq!(rewrap_description(source, spanish), wrapped);
+        }
+        // Lines within the width of the source do not change.
+        let source = "A long first line for the wide window of this game.\nAnother.";
+        let same = "Una primera línea larga para la ventana ancha.\nOtra.";
+        assert_eq!(rewrap_description(source, same), same);
+    }
+
+    const LONG: &str = "Una bebida dulce que recupera algunos puntos de vida, \
+        quita el veneno y además da fuerza durante tres turnos de combate.";
+
+    #[test]
+    fn a_message_of_a_japanese_game_uses_the_width_of_its_box() {
+        let line = |text: &str| serde_json::json!({"code": 401, "parameters": [text]});
+        let source = "昨日の夜、村の近くの森で大きな狼を見たんだ。"; // 22 letters
+        let end = serde_json::json!({"code": 0, "parameters": []});
+        let mut list = vec![line(source), end];
+        let spanish = "Anoche vi un lobo enorme en el bosque, cerca del pueblo.";
+        RpgMakerMvPlugin::apply_message_block(&mut list, 0, spanish);
+        let first = "Anoche vi un lobo enorme en el bosque, cerca";
+        assert_eq!(list[..2], [line(first), line("del pueblo.")]);
+    }
+
+    #[test]
     fn test_rewrap_keeps_speaker_line_and_restores_its_capital() {
         let src =
             "Karen\n\"Hello. If there are little trailing edge,\nYou are here to work today.\"";
@@ -5163,10 +5238,9 @@ mod tests {
         let out: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&actors).unwrap()).unwrap();
         let written = out[1]["profile"].as_str().unwrap();
-        let width = src_profile.lines().map(visible_len).max().unwrap();
-        assert!(written.contains('\n'), "should be re-wrapped: {written:?}");
+        assert_eq!(written.lines().count(), 2, "{written:?}");
         for line in written.lines() {
-            assert!(visible_len(line) <= width, "line over budget: {line:?}");
+            assert!(visible_len(line) <= 40, "line over budget: {line:?}");
         }
         assert_eq!(
             written.split_whitespace().collect::<Vec<_>>(),
