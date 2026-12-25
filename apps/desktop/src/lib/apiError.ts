@@ -133,6 +133,8 @@ const COMPATIBLE_PATTERN = COMPATIBLE_PROVIDERS.map(name => name.replace(/[()]/g
 const CREDENTIALS = new RegExp(String.raw`^provider error: (${COMPATIBLE_PATTERN}|Claude|DeepL) returned status (?:401(?: Unauthorized)?|403(?: Forbidden)?)(?:: .*)?$`);
 const REFUSED = new RegExp(String.raw`^provider error: (${COMPATIBLE_PATTERN}|Claude|DeepL) returned status (402|429|456)(?: [^:]*)?(?:: (.*))?$`);
 const RATE_LIMITED = new RegExp(String.raw`^provider error: (?:${COMPATIBLE_PATTERN}|Claude|DeepL|Ollama|Google Translate|Argos) returned status 429(?: Too Many Requests)?(?:: .*)?$`);
+// google.rs `traffic_error`: Google also answers with 503 or a page with a challenge.
+const GOOGLE_LIMITED = /^provider error: Google Translate rate limit \([^()]*\)$/;
 
 const PREFIXES: PrefixRule[] = [
     { prefix: "backup error: cannot verify backup references; deletion refused: ", key: "api.error.backupReferencesUnverifiable", singleLine: true },
@@ -285,7 +287,7 @@ function mapProviderFailure(body: string): string | null {
 	if (status === "402" || status === "456" || CREDIT_CODES.test(detail) || (name === "OpenAI" && detail.includes("insufficient_quota"))) {
 		return t("api.error.providerOutOfCredit");
 	}
-	if (RATE_LIMITED.test(body)) {
+	if (RATE_LIMITED.test(body) || GOOGLE_LIMITED.test(body)) {
 		return t("api.error.providerRateLimited");
 	}
 

@@ -40,6 +40,14 @@ pub struct GoogleTranslateProvider {
     concurrency: usize,
 }
 
+/// The text of an error without the prefix that `ProviderError` adds again.
+fn provider_message(error: &LocustError) -> String {
+    match error {
+        LocustError::ProviderError(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
 impl GoogleTranslateProvider {
     pub fn new() -> Self {
         Self {
@@ -246,13 +254,13 @@ impl GoogleTranslateProvider {
                     failed.extend(chunk.iter().map(|r| {
                         (
                             r.entry_id.clone(),
-                            LocustError::ProviderError(error.to_string()),
+                            LocustError::ProviderError(provider_message(&error)),
                         )
                     }));
                 }
                 Ok((_, Err(ChunkError::Request(error)))) => {
                     if stopped.is_none() {
-                        stopped = Some(error.to_string());
+                        stopped = Some(provider_message(&error));
                         // Abort queued HTTP waits immediately after a block; waiting
                         // through their shared cooldown would bury known receipts.
                         // join_next still yields successful tasks already completed.
@@ -1493,6 +1501,10 @@ mod tests {
             error.to_string().contains(&format!("{status} {reason}")),
             "{error}"
         );
+        // The app explains an error by its beginning, so it is not wrapped twice.
+        let text = error.to_string();
+        assert!(text.starts_with("provider error: Google "), "{text}");
+        assert_eq!(text.matches("provider error").count(), 1, "{text}");
         assert_eq!(is_retryable(&error), retryable, "{error}");
         // HTTP errors are left to the engine retry policy, not amplified by splitting.
         mock.assert();

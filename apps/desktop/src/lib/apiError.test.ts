@@ -792,6 +792,9 @@ for (const locale of ["en", "es"] as const) {
 			"OpenAI returned status 429 Too Many Requests: project_spend_limit_exceeded",
 			"Claude returned status 429 Too Many Requests: retry after 9 s: enforced_spend_limit_reached",
 		]) check(`provider error: ${raw}`, expected);
+		for (const status of ["429 Too Many Requests", "503 Service Unavailable", "traffic challenge"]) {
+			check(`provider error: Google Translate rate limit (429/503 or traffic challenge; status ${status})`, providerGuidance.rate[locale]);
+		}
 		check("provider error: Custom endpoint returned status 429 Too Many Requests: insufficient_quota", providerGuidance.rate[locale]);
 	});
 	test(`a refused translated copy is explained in ${locale}`, () => {
