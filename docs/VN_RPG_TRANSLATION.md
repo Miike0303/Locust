@@ -104,9 +104,10 @@ The Tauri app talks to the same core/server as the CLI. For a full in-app loop:
 
 ### Translation gotchas (all engines)
 - **Count mismatch** (`sent 20 got 19`): grok merges adjacent short lines and the
-  count guard rejects the batch. The SAME batch fails every retry → permanent stall.
-  **Fix: shrink batch size** on stall (20→12→6→3→2). Small batches don't merge.
-  See `tonight_finish.sh` / `taimanin_translate.sh` `tr_until_done()`.
+  count guard rejects the answer. Locust then asks for the batch in halves, down to the
+  line that spoils it; the same happens when the model refuses a line. If many batches
+  are split, a smaller batch size costs less. With a cost limit, a paid provider does not
+  split: every request is checked against the limit before it is sent.
 - **Cost/usage**: grok-sub is a subscription ($0/token). Runs are logged in the DB
   `translation_runs` table — `locust stats <db>` or Desktop **Settings → History**.
 - Save the whole run in ONE sqlite transaction (Locust does) or 30k strings take minutes.

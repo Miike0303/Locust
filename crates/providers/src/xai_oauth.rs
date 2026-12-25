@@ -637,6 +637,21 @@ impl TranslationProvider for GrokSubscriptionProvider {
         Ok(results)
     }
 
+    async fn translate_partial(
+        &self,
+        requests: &[TranslationRequest],
+        successes: &mut Vec<TranslationResult>,
+    ) -> Option<Vec<(String, LocustError)>> {
+        // Without a login, `translate` tells what to do.
+        let provider = self.delegate().await.ok()?;
+        let earlier = successes.len();
+        let failures = provider.translate_partial(requests, successes).await;
+        for result in &mut successes[earlier..] {
+            result.provider = "grok-sub".to_string();
+        }
+        failures
+    }
+
     async fn estimate_cost(&self, _char_count: usize, _target_lang: &str) -> Option<f64> {
         None
     }

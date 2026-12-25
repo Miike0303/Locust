@@ -18,7 +18,7 @@ const MAX_PROMPT_UNITS: usize = 24_000;
 /// The rows without a translation, and why.
 type Failures = Vec<(String, LocustError)>;
 
-fn same_error(error: &LocustError) -> LocustError {
+pub(crate) fn same_error(error: &LocustError) -> LocustError {
     match error {
         LocustError::ProviderError(message) => LocustError::ProviderError(message.clone()),
         LocustError::ProviderNotConfigured(message) => {
