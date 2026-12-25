@@ -1820,6 +1820,49 @@ fn cleanup_work(operation: &Operation) -> Result<()> {
     remove_private_copies(&operation.directory, &operation.phase)
 }
 
+/// The reason of a failure says more than one of ending the operation.
+fn give_up(
+    operation: &mut Operation,
+    untracked: bool,
+    hook: &mut impl FnMut(Step) -> Result<()>,
+    reason: LocustError,
+) -> LocustError {
+    match abort(operation, untracked, hook) {
+        Ok(Err(e)) => tracing::warn!("copies of the injection stay: {e}"),
+        Err(e) => tracing::warn!("the injection stays unfinished: {e}"),
+        Ok(Ok(())) => {}
+    }
+    reason
+}
+
+/// End an operation that installed nothing. The inner result is of the cleanup.
+/// `untracked`: the plugin left files that nobody expected, which stay.
+fn abort(
+    operation: &mut Operation,
+    untracked: bool,
+    hook: &mut impl FnMut(Step) -> Result<()>,
+) -> Result<Result<()>> {
+    let directory = operation.directory.clone();
+    let mut publish = |operation: &mut Operation| {
+        hook(Step::Aborting)?;
+        operation.set_phase(Phase::Aborted)
+    };
+    if publish(operation).is_err() {
+        // A full disk has no room for the new phase before the copies are gone.
+        let _ = if untracked {
+            cleanup_known_work(operation)
+        } else {
+            remove_private_copies(&directory, &Phase::Aborted)
+        };
+        publish(operation)?;
+    }
+    Ok(if untracked {
+        cleanup_known_work(operation)
+    } else {
+        cleanup_work(operation)
+    })
+}
+
 /// Copies that could not be removed at the time, for example because a program was
 /// still reading them. No operation is pending when this is called.
 fn remove_earlier_copies(root: &Path) -> Result<()> {
@@ -1883,6 +1926,7 @@ enum Step {
     OperationPublished,
     Preparing,
     OutputsPrepared,
+    Aborting,
     PlanPublished,
     Installed(usize),
     FilesCommitted,
@@ -2043,28 +2087,21 @@ fn run_with_mode_hook<B, T>(
     let (mut report, plan) = match progress::settle(prepared) {
         Ok(value) => value,
         Err(e) => {
-            operation.set_phase(Phase::Aborted)?;
-            let _ = if untracked {
-                cleanup_known_work(&operation)
-            } else {
-                cleanup_work(&operation)
-            };
-            return Err(e);
+            return Err(give_up(&mut operation, untracked, hook, e));
         }
     };
     hook(Step::OutputsPrepared)?;
     let empty_plan = plan.files.is_empty() && plan.created_dirs.is_empty();
     if empty_plan && inventory(root, &selected, true)? != before {
-        operation.set_phase(Phase::Aborted)?;
-        let _ = cleanup_work(&operation);
-        return Err(error("game changed while staging an unchanged injection; no output installed and backup retained"));
+        let changed = error("game changed while staging an unchanged injection; no output installed and backup retained");
+        return Err(give_up(&mut operation, false, hook, changed));
     }
     if let Err(refused) = check_before_install(&operation, &plan) {
-        operation.set_phase(Phase::Aborted)?;
-        let _ = cleanup_work(&operation);
-        return Err(refused);
+        return Err(give_up(&mut operation, false, hook, refused));
     }
-    operation.set_phase(Phase::Applying)?;
+    if let Err(e) = operation.set_phase(Phase::Applying) {
+        return Err(give_up(&mut operation, false, hook, e));
+    }
     hook(Step::PlanPublished)?;
     let mut created_dirs: Vec<_> = plan.created_dirs.iter().collect();
     created_dirs.sort_by_key(|s| s.matches('/').count());
@@ -2697,8 +2734,7 @@ fn recover_locked_root(
     }
     report.transaction_id = Some(operation.active.transaction_id.clone());
     if operation.phase == Phase::Preparing {
-        operation.set_phase(Phase::Aborted)?;
-        if let Err(e) = cleanup_work(&operation) {
+        if let Err(e) = abort(&mut operation, false, hook)? {
             report
                 .messages
                 .push(format!("private preparation retained for diagnosis: {e}"));
