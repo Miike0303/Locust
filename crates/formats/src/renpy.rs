@@ -465,6 +465,7 @@ impl RenPyPlugin {
         for rpa_path in rpa_files {
             if let Err(error) = Self::extract_rpa(rpa_path, temp_dir, &mut warnings) {
                 tracing::warn!("Failed to extract {}: {}", rpa_path.display(), error);
+                warnings.push(format!("Failed to extract {}: {error}", rpa_path.display()));
             }
         }
 
@@ -847,10 +848,20 @@ impl RenPyPlugin {
             }
 
             let out_path = temp_dir.join(rel_path);
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)?;
+            let parent = out_path.parent().unwrap_or(temp_dir);
+            // Windows refuses names that are fine inside an archive, such as `what?.rpy`.
+            if let Err(error) =
+                std::fs::create_dir_all(parent).and_then(|()| std::fs::write(&out_path, &data))
+            {
+                let warning = format!(
+                    "{}: Skipping RPA member {name:?}: {error}",
+                    rpa_path.display()
+                );
+                tracing::warn!("{warning}");
+                warnings.push(warning);
+                let _ = std::fs::remove_file(&out_path);
+                continue;
             }
-            std::fs::write(&out_path, &data)?;
             extracted_files.push(out_path);
         }
 
@@ -7891,6 +7902,21 @@ mod tests {
         )
         .unwrap();
         assert_rpa_diagnostics(&archive, Some(("broken.rpy", "Failed to extract")));
+    }
+
+    #[test]
+    fn rpa_diagnostics_a_name_that_cannot_be_written_does_not_hide_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let archive = game.join("scripts.rpa");
+        // A file and a folder with one name fail on every system, as `what?.rpy` does on Windows.
+        let files = [
+            ("valid.rpy", b"\"Valid sibling\"\n".to_vec()),
+            ("valid.rpy/inner.rpy", b"\"Inner\"\n".to_vec()),
+        ];
+        fs::write(&archive, build_rpa(&files)).unwrap();
+        assert_rpa_diagnostics(&archive, Some(("valid.rpy/inner.rpy", "Skipping")));
     }
 
     #[test]

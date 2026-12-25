@@ -181,6 +181,32 @@ impl UnrealPlugin {
         paks
     }
 
+    /// Warnings for the archives in the engine's own folder whose end is missing or
+    /// changed. Elsewhere a `.pak` can belong to another program.
+    fn paks_without_index(root: &Path, readable: &[PathBuf]) -> Vec<String> {
+        if !root.is_dir() {
+            return Vec::new();
+        }
+        let mut found: Vec<_> = walkdir::WalkDir::new(root)
+            .max_depth(5)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(crate::discovery::is_game_entry)
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| entry.into_path())
+            .filter(|path| path.extension().is_some_and(|e| e == "pak"))
+            .filter(|path| {
+                let folder = path.parent().and_then(|p| p.file_name());
+                folder.is_some_and(|name| name.eq_ignore_ascii_case("Paks"))
+            })
+            .filter(|path| !readable.contains(path))
+            .map(|path| format!("{}: no Unreal pak index at its end", path.display()))
+            .collect();
+        found.sort();
+        found
+    }
+
     /// True when a `.pak` has Unreal footer magic near EOF.
     /// Filters Chromium/NW.js packs (`resources.pak`, `nw_*.pak`, `locales/*.pak`)
     /// that otherwise made NW.js RPG Maker deploys misdetect as Unreal.
@@ -372,6 +398,7 @@ impl UnrealPlugin {
 
     /// Seek-based classic/modern LocRes extraction, grouped by virtual resource.
     /// Large archives never take the heuristic fallback.
+    /// An archive that Locust does not support is an `UnsupportedFormat` error.
     fn extract_from_pak_path(pak: &Path) -> Result<PakExtraction> {
         let label = pak.display().to_string();
         let mut file = std::fs::File::open(pak)?;
@@ -438,13 +465,14 @@ impl UnrealPlugin {
                 }
                 Ok((resources, Vec::new()))
             }
+            Err(e) if index_error_is_unsupported(&e) => Err(LocustError::UnsupportedFormat(
+                format!("{label}: {}", e.message),
+            )),
             Err(e) => {
                 if !index_error_allows_heuristic(&e, file_len) {
                     return Err(LocustError::ParseError {
                         file: label,
-                        message: if file_len > HEURISTIC_PAK_MAX_BYTES
-                            && !index_error_is_unsupported(&e)
-                        {
+                        message: if file_len > HEURISTIC_PAK_MAX_BYTES {
                             format!(
                                 "{}; refusing to load {file_len}-byte pak for heuristic scan \
                                  (classic v3–v8 index required; encrypted/signed/IoStore unsupported)",
@@ -541,6 +569,10 @@ fn filename_of(path: &Path) -> String {
 
 fn index_error_is_unsupported(err: &unreal_pak::PakError) -> bool {
     let m = err.message.as_str();
+    // A damaged index, and an update that deletes texts, are not missing features.
+    if m.contains("SHA-1 mismatch") || m.contains("deleted/pruned") {
+        return false;
+    }
     m.contains("encrypted")
         || m.contains("unsupported")
         || m.contains("frozen/path-hash")
@@ -548,7 +580,7 @@ fn index_error_is_unsupported(err: &unreal_pak::PakError) -> bool {
 }
 
 fn index_error_allows_heuristic(err: &unreal_pak::PakError, file_len: u64) -> bool {
-    if file_len > HEURISTIC_PAK_MAX_BYTES || index_error_is_unsupported(err) {
+    if file_len > HEURISTIC_PAK_MAX_BYTES {
         return false;
     }
     let m = err.message.as_str();
@@ -1743,7 +1775,7 @@ impl FormatPlugin for UnrealPlugin {
         let mut loose_locres_values: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         // What could not be read. The rest of the game is still offered.
-        let mut unread = Vec::new();
+        let mut unread = Self::paks_without_index(path, &paks);
 
         for lr in &locres_files {
             match Self::extract_from_locres_file(lr) {
@@ -1753,9 +1785,10 @@ impl FormatPlugin for UnrealPlugin {
                     }
                     all.extend(entries);
                 }
-                Err(e) => {
-                    return Err(e);
-                }
+                // The last file that has a key gives the row its plain id. The rows of
+                // this one must not go to another culture.
+                Err(e) if !all.is_empty() => return Err(e),
+                Err(e) => unread.push(e.to_string()),
             }
         }
 
@@ -1787,7 +1820,12 @@ impl FormatPlugin for UnrealPlugin {
         let archive_count = archives.len();
         let mut total_native_bytes = 0usize;
 
+        // The lowest rank that has texts: an unread update can hold newer ones.
+        let mut first_rank = None;
+
         for (archive, is_toc) in &archives {
+            let (class, number, _) = pak_override_key(&archive.with_extension("pak"));
+            let rank = (class, number);
             let (resources, heur) = if *is_toc {
                 match unreal_iostore_native::read_index(archive) {
                     Ok(index) => (
@@ -1806,8 +1844,24 @@ impl FormatPlugin for UnrealPlugin {
                     }
                 }
             } else {
-                Self::extract_from_pak_path(archive)?
+                match Self::extract_from_pak_path(archive) {
+                    Ok(found) => found,
+                    Err(LocustError::UnsupportedFormat(message)) => {
+                        if first_rank.is_some_and(|first| first < rank) {
+                            return Err(LocustError::ParseError {
+                                file: archive.display().to_string(),
+                                message: format!("{message}; an older archive has its texts"),
+                            });
+                        }
+                        unread.push(message);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             };
+            if !resources.is_empty() {
+                first_rank.get_or_insert(rank);
+            }
             for (virtual_path, state) in resources {
                 let key = virtual_path.to_lowercase();
                 if !seen.insert(key.clone()) {

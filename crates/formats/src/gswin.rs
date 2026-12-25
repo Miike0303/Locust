@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use encoding_rs::SHIFT_JIS;
 use locust_core::backup::RevisionOriginal;
 use locust_core::error::{LocustError, Result};
-use locust_core::extraction::{FormatPlugin, FormatStability, InjectionReport};
+use locust_core::extraction::{Extraction, FormatPlugin, FormatStability, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
 use locust_core::patch::GameLock;
 
@@ -599,6 +599,10 @@ impl FormatPlugin for GsWinPlugin {
     }
 
     fn extract(&self, path: &Path) -> Result<Vec<StringEntry>> {
+        Ok(self.extract_with_diagnostics(path)?.entries)
+    }
+
+    fn extract_with_diagnostics(&self, path: &Path) -> Result<Extraction> {
         let archive = Self::archive_path(path).ok_or_else(|| {
             LocustError::UnsupportedFormat(format!(
                 "no DataPack5 script archive in {}",
@@ -611,6 +615,9 @@ impl FormatPlugin for GsWinPlugin {
             .to_string_lossy()
             .into_owned();
         let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        // The first script that could not be read.
+        let mut damaged = None;
         // Any number of records may name the same string.
         let mut budget = DecodeBudget::new(MAX_DECODED_BYTES as u64);
         for member in Self::read_archive(&archive)?.entries {
@@ -618,7 +625,14 @@ impl FormatPlugin for GsWinPlugin {
                 continue;
             }
             let label = format!("{}/{}", archive.display(), member.name);
-            let script = Script::parse(&member.data, &label)?;
+            let script = match Script::parse(&member.data, &label) {
+                Ok(script) => script,
+                Err(error) => {
+                    warnings.push(format!("skipped {}: {error}", member.name));
+                    damaged.get_or_insert(error);
+                    continue;
+                }
+            };
             let file_path = archive.join(&member.name);
             for &(record, role, index) in &script.texts {
                 budget.consume(script.strings[index].len() as u64 + 64)?;
@@ -657,7 +671,14 @@ impl FormatPlugin for GsWinPlugin {
                 }
             }
         }
-        Ok(entries)
+        if let Some(error) = damaged.filter(|_| entries.is_empty()) {
+            return Err(error);
+        }
+        Ok(Extraction {
+            complete: warnings.is_empty(),
+            entries,
+            warnings,
+        })
     }
 
     fn inject_revision(
@@ -734,7 +755,16 @@ impl FormatPlugin for GsWinPlugin {
                 continue;
             };
             let label = format!("{}/{}", archive.display(), member.name);
-            let mut script = Script::parse(&member.data, &label)?;
+            let mut script = match Script::parse(&member.data, &label) {
+                Ok(script) => script,
+                Err(error) => {
+                    let rows = records.values().flatten();
+                    let ids = rows.map(|(_, entry)| entry.id.as_str());
+                    refused.entry("decode_error").or_default().extend(ids);
+                    report.warnings.push(error.to_string());
+                    continue;
+                }
+            };
             let displayed: HashMap<usize, (Role, usize)> = script
                 .texts
                 .iter()
@@ -830,6 +860,7 @@ impl FormatPlugin for GsWinPlugin {
                 "unencodable" => "Shift-JIS lacks a character of the translation",
                 "control_codes_changed" => "the translation changes the frame of the name",
                 "source_changed" => "the game now has another text there",
+                "decode_error" => "their script is damaged",
                 _ => "they are not in the archive",
             };
             ids.sort_unstable();
@@ -1187,6 +1218,46 @@ mod tests {
         std::fs::write(&path, pack.build().unwrap()).unwrap();
         let error = GsWinPlugin::new().extract(dir.path()).unwrap_err();
         assert!(error.to_string().contains("exceeds budget"), "{error}");
+    }
+
+    #[test]
+    fn a_damaged_script_does_not_hide_the_others() {
+        let dir = game_dir();
+        let plugin = GsWinPlugin::new();
+        let before = plugin.extract(dir.path()).unwrap();
+        let path = dir.path().join("System.dat");
+        let mut pack = Pack::parse(&std::fs::read(&path).unwrap(), "x").unwrap();
+        let mut index = pack.entries[0].index.clone();
+        index[..3].copy_from_slice(b"S02");
+        let mut data = sample_script();
+        data.pop();
+        pack.entries.push(PackEntry {
+            name: "S02".into(),
+            index,
+            data,
+        });
+        put_u32(&mut pack.header, PACK_COUNT, 3).unwrap();
+        std::fs::write(&path, pack.build().unwrap()).unwrap();
+        let found = plugin.extract_with_diagnostics(dir.path()).unwrap();
+        assert_eq!(found.entries.len(), before.len());
+        assert!(!found.complete, "its saved rows must stay");
+        assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+        assert!(found.warnings[0].contains("S02"), "{:?}", found.warnings);
+
+        // Saved rows of the damaged script do not stop the injection of the others.
+        let mut good = before[0].clone();
+        good.translation = Some("Translated".into());
+        let mut saved = good.clone();
+        saved.id = saved.id.replace("S01", "S02");
+        assert_ne!(saved.id, good.id);
+        let report = plugin.inject(dir.path(), &[good, saved]).unwrap();
+        assert_eq!(report.strings_written, 1);
+        assert_eq!(report.skip_reasons["decode_error"], 1);
+
+        pack.entries.remove(0);
+        put_u32(&mut pack.header, PACK_COUNT, 2).unwrap();
+        std::fs::write(&path, pack.build().unwrap()).unwrap();
+        assert!(plugin.extract(dir.path()).is_err(), "no script is readable");
     }
 
     #[test]
