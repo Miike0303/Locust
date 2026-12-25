@@ -4,6 +4,8 @@ import { X, Replace, AlertCircle } from "lucide-react";
 import { batchPatchStrings, getStrings, type StringEntry } from "../lib/api";
 import { addLog } from "../stores/logStore";
 import { addToast } from "../stores/toastStore";
+import { useProjectStore } from "../stores/projectStore";
+import { placeholderCheck, placeholderParts } from "../lib/placeholders";
 import {
 	useModalA11y,
 	MODAL_BACKDROP_CLASS,
@@ -60,6 +62,34 @@ function replaceAll(
 	return text.replace(re, () => replace);
 }
 
+/** The translation after the replacement. A tag or a variable that would no longer
+ * be the one of the source stays as it is (`tagsKept`): it would stop the injection. */
+function replaceKeepingTags(
+	entry: StringEntry,
+	find: string,
+	replace: string,
+	caseSensitive: boolean,
+): { text: string; count: number; tagsKept: boolean } {
+	const before = entry.translation ?? "";
+	const count = countMatches(before, find, caseSensitive);
+	if (!count) return { text: before, count, tagsKept: false };
+	const format = useProjectStore.getState().project?.format_id ?? "";
+	const tags = (text: string) => placeholderParts(text, format).filter((part) => part.token).map((part) => part.text);
+	const sourceTags = tags(entry.source);
+	const broken = (text: string) => {
+		const { missing, extra } = placeholderCheck(sourceTags, tags(text));
+		return missing.length + extra.length;
+	};
+	const already = broken(before);
+	const all = replaceAll(before, find, replace, caseSensitive);
+	if (broken(all) <= already) return { text: all, count, tagsKept: false };
+	const parts = placeholderParts(before, format);
+	const text = parts.map((part) => (part.token ? part.text : replaceAll(part.text, find, replace, caseSensitive))).join("");
+	if (broken(text) > already) return { text: before, count: 0, tagsKept: true };
+	const outside = parts.reduce((sum, part) => sum + (part.token ? 0 : countMatches(part.text, find, caseSensitive)), 0);
+	return { text, count: outside, tagsKept: true };
+}
+
 export default function SearchReplaceModal({
 	open,
 	onClose,
@@ -74,6 +104,8 @@ export default function SearchReplaceModal({
 		entries: number;
 		occurrences: number;
 		outdated: number;
+		tagsKept: number;
+		reviewsLost: number;
 		samples: { id: string; before: string; after: string }[];
 	} | null>(null);
 	const findRef = useRef<HTMLInputElement>(null);
@@ -116,32 +148,34 @@ export default function SearchReplaceModal({
 			if (!entries) return;
 			let entriesHit = 0;
 			let outdated = 0;
+			let tagsKept = 0;
+			let reviewsLost = 0;
 			let occurrences = 0;
 			const samples: { id: string; before: string; after: string }[] = [];
 			for (const e of entries) {
 				const target = e.translation;
 				if (!target) continue;
-				const nTr = countMatches(target, find, caseSensitive);
-				if (nTr === 0) continue;
+				if (countMatches(target, find, caseSensitive) === 0) continue;
 				if (isOutdated(e)) {
 					outdated++;
 					continue;
 				}
+				const next = replaceKeepingTags(e, find, replace, caseSensitive);
+				if (next.tagsKept) tagsKept++;
+				if (next.count === 0) continue;
 				entriesHit++;
-				occurrences += nTr;
+				occurrences += next.count;
+				if (next.text !== target && (e.status === "reviewed" || e.status === "approved")) reviewsLost++;
 				if (samples.length < 5) {
 					samples.push({
 						id: e.id,
 						before: target.slice(0, 120),
-						after: replaceAll(target, find, replace, caseSensitive).slice(
-							0,
-							120,
-						),
+						after: next.text.slice(0, 120),
 					});
 				}
 			}
-			setPreview({ entries: entriesHit, occurrences, outdated, samples });
-			if (entriesHit === 0 && outdated === 0) {
+			setPreview({ entries: entriesHit, occurrences, outdated, tagsKept, reviewsLost, samples });
+			if (entriesHit === 0 && outdated === 0 && tagsKept === 0) {
 				addToast("info", t("replace.toast.noMatches"));
 			}
 		} catch (err: unknown) {
@@ -164,22 +198,28 @@ export default function SearchReplaceModal({
 			if (!entries) return;
 			let occurrences = 0;
 			let outdated = 0;
+			let tagsKept = 0;
 			const updates: { id: string; translation: string; expected_translation: string }[] = [];
 			for (const e of entries) {
 				if (!e.translation) continue;
-				const n = countMatches(e.translation, find, caseSensitive);
-				if (n === 0) continue;
-				const next = replaceAll(e.translation, find, replace, caseSensitive);
-				if (next === e.translation) continue;
+				if (replaceAll(e.translation, find, replace, caseSensitive) === e.translation) continue;
 				if (isOutdated(e)) {
 					outdated++;
 					continue;
 				}
-				updates.push({ id: e.id, translation: next, expected_translation: e.translation });
-				occurrences += n;
+				const next = replaceKeepingTags(e, find, replace, caseSensitive);
+				if (next.tagsKept) tagsKept++;
+				if (next.text === e.translation) continue;
+				updates.push({ id: e.id, translation: next.text, expected_translation: e.translation });
+				occurrences += next.count;
 			}
+			const reportLeft = () => {
+				if (outdated) addToast("info", t("replace.outdated", { count: outdated }));
+				if (tagsKept) addToast("info", t("replace.tagsKept", { count: tagsKept }));
+			};
 			if (updates.length === 0) {
-				addToast("info", outdated ? t("replace.outdated", { count: outdated }) : t("replace.toast.nothing"));
+				if (!outdated && !tagsKept) addToast("info", t("replace.toast.nothing"));
+				reportLeft();
 				return;
 			}
 			const result = await batchPatchStrings(updates, "search-replace");
@@ -198,7 +238,7 @@ export default function SearchReplaceModal({
 					})
 					: t("replace.toast.replaced", { applied: result.applied, occurrences });
 			addToast(partial ? "warning" : "success", summary);
-			if (outdated) addToast("info", t("replace.outdated", { count: outdated }));
+			reportLeft();
 			addLog(
 				partial ? "warning" : "info",
 				partial ? summary : t("activity.replace.completed", {
@@ -300,6 +340,12 @@ export default function SearchReplaceModal({
 							</p>
 							{preview.outdated > 0 && (
 								<p className="mt-1 text-caption text-text-muted">{t("replace.outdated", { count: preview.outdated })}</p>
+							)}
+							{preview.tagsKept > 0 && (
+								<p className="mt-1 text-caption text-text-muted">{t("replace.tagsKept", { count: preview.tagsKept })}</p>
+							)}
+							{preview.reviewsLost > 0 && (
+								<p className="mt-1 text-caption text-warning">{t("replace.reviewsLost", { count: preview.reviewsLost })}</p>
 							)}
 							{preview.samples.length > 0 && (
 								<ul className="mt-2 space-y-2 text-caption font-mono max-h-32 overflow-y-auto">
