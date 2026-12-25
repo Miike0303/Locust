@@ -1989,8 +1989,11 @@ fn custom_statement_lines(content: &str, words: &HashSet<String>) -> HashSet<usi
     lines
 }
 
-/// Routes the rows of every script (its path as rows record it, its file
-/// name and its text) once the statements all of them register are known.
+/// Moves the dialogue rows read from a registered statement's line or block
+/// to the strings table (they lose `label`), where the game's own parser
+/// looks them up; Add mode would otherwise write them as says. The rows stay,
+/// so saved translations and Replace keep working. A script is its path as rows
+/// record it, its file name and its text.
 fn route_registered_statements(entries: &mut [StringEntry], scripts: &[(PathBuf, String, String)]) {
     let mut words = HashSet::new();
     for (_, _, content) in scripts {
@@ -2007,39 +2010,25 @@ fn route_registered_statements(entries: &mut [StringEntry], scripts: &[(PathBuf,
             .entry((path.as_path(), filename.as_str()))
             .or_default() += 1;
     }
+    let mut statements: HashMap<(&Path, &str), HashSet<usize>> = HashMap::new();
     for (path, filename, content) in scripts {
-        if shared[&(path.as_path(), filename.as_str())] > 1 {
+        let script = (path.as_path(), filename.as_str());
+        if shared[&script] > 1 {
             continue;
         }
-        route_custom_statement_rows(
-            entries,
-            |entry| entry.file_path == *path,
-            content,
-            filename,
-            &words,
-        );
+        let lines = custom_statement_lines(content, &words);
+        if !lines.is_empty() {
+            statements.insert(script, lines);
+        }
     }
-}
-
-/// Moves the dialogue rows read from a registered statement's line or block
-/// to the strings table (they lose `label`), where the game's own parser
-/// looks them up; Add mode would otherwise write them as says. The rows stay,
-/// so saved translations and Replace keep working.
-fn route_custom_statement_rows(
-    entries: &mut [StringEntry],
-    in_script: impl Fn(&StringEntry) -> bool,
-    content: &str,
-    filename: &str,
-    words: &HashSet<String>,
-) {
-    let lines = custom_statement_lines(content, words);
-    if lines.is_empty() {
-        return;
-    }
-    for entry in entries.iter_mut() {
-        if in_script(entry)
-            && entry_line_number(&entry.id, filename).is_some_and(|line| lines.contains(&line))
-        {
+    for entry in entries {
+        let in_statement = split_place(&entry.id).is_some_and(|(filename, place)| {
+            statements
+                .get(&(entry.file_path.as_path(), filename))
+                .zip(line_place(place))
+                .is_some_and(|(lines, (line, _))| lines.contains(&line))
+        });
+        if in_statement {
             entry.metadata.remove("label");
         }
     }
@@ -3714,9 +3703,14 @@ fn line_places(line: usize) -> std::ops::RangeInclusive<LinePlace> {
     (line, 0)..=(line, usize::MAX)
 }
 
-fn entry_place(id: &str, filename: &str) -> Option<LinePlace> {
+/// The file name and the place that a row id ends in.
+fn split_place(id: &str) -> Option<(&str, &str)> {
     let (prefix, place) = id.rsplit_once('#')?;
-    let id_filename = prefix.rsplit('#').next().unwrap_or(prefix);
+    Some((prefix.rsplit('#').next().unwrap_or(prefix), place))
+}
+
+fn entry_place(id: &str, filename: &str) -> Option<LinePlace> {
+    let (id_filename, place) = split_place(id)?;
     (id_filename == filename)
         .then(|| line_place(place))
         .flatten()
