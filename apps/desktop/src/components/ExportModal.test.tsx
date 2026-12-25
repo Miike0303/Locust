@@ -28,7 +28,7 @@ const importPreview = (keep: boolean): ImportPreview => ({
 const h = {
   t, a11y, project: project as ProjectInfo | null, scopeAllowed: true,
   states: [] as any[], cursor: 0, effects: [] as (() => void)[], changed: false,
-  facets: ready(facets), files: ready(files), source: ready({ source_lang: "ja" }), queries: [] as any[],
+  facets: ready(facets), files: ready(files), source: ready({ source_lang: "ja" }), target: ready(null as string | null), queries: [] as any[],
   calls: [] as { command: string; args: any }[], requests: [] as URL[],
   bodies: [] as { path: string; body: any }[],
   saveHandler: null as null | (() => Promise<string | null>),
@@ -67,7 +67,7 @@ const hooks = registerHooks({
     if (context.parentURL?.endsWith("/components/ExportModal.tsx")) {
       const stubs: Record<string, string> = {
         react: "export const useState=initial=>h.state(initial);export const useRef=initial=>h.state(()=>({current:initial}))[0];export const useEffect=(fn,deps)=>h.effect(fn,deps);export const useId=()=> 'export-scope';",
-        "@tanstack/react-query": "export const useQuery=options=>{h.queries.push(options);return options.queryKey[0]==='export-source-language'?h.source:options.queryKey[0]==='file-stats'?h.files:h.facets;};",
+        "@tanstack/react-query": "export const useQuery=options=>{h.queries.push(options);return options.queryKey[0]==='export-source-language'?h.source:options.queryKey[0]==='last-run-target'?h.target:options.queryKey[0]==='file-stats'?h.files:h.facets;};",
         "../lib/projectScope": "export const draftProjectKey=p=>JSON.stringify([p.database_path??null,p.path,p.format_id]);export const useProjectScopedQueryEnabled=(_key,enabled)=>()=>enabled&&h.scopeAllowed;export const projectScopedQueryFn=(_key,fn)=>fn;",
         "../lib/i18n": "export const useT=()=>h.t;",
         "../stores/projectStore": "export const useProjectStore=Object.assign(()=>({project:h.project}),{getState:()=>({project:h.project})});",
@@ -142,7 +142,7 @@ beforeEach(() => {
   h.bodies = []; h.previewHandler = null; h.saveHandler = null;
   h.toasts = []; h.logs = []; h.downloads = []; h.revoked = []; h.closed = 0; h.imported = 0;
   h.output = "assignment.po"; h.failure = ""; h.scopeAllowed = true; h.project = project;
-  h.facets = ready(facets); h.files = ready(files); h.source = ready({ source_lang: "ja" }); h.setTauri(true); setLocale("en");
+  h.facets = ready(facets); h.files = ready(files); h.source = ready({ source_lang: "ja" }); h.target = ready(null); h.setTauri(true); setLocale("en");
 });
 after(() => {
   hooks.deregister(); globalThis.fetch = originalFetch;
@@ -245,7 +245,7 @@ for (const native of [true, false]) {
       await clickExport();
       if (native) {
         const call = h.calls.find(call => call.command === "export_translations");
-        assert.deepEqual(call?.args, { format, lang: "es", path: "assignment.po", expectedDatabase: project.database_path, file: FILE, status: ["translated", "reviewed"], ...(format === "tmx" ? { sourceLang: "ja" } : {}) });
+        assert.deepEqual(call?.args, { format, lang: "es", path: "assignment.po", expectedDatabase: project.database_path, file: FILE, status: ["translated", "reviewed"], ...(format === "po" ? {} : { sourceLang: "ja" }) });
         const dialog = h.calls.find(call => call.command === "plugin:dialog|save");
         assert.equal(dialog?.args.options.defaultPath, `translation_es.${format}`);
         if (format === "tmx") assert.deepEqual(dialog?.args.options.filters, [{ name: "TMX", extensions: ["tmx"] }]);
@@ -256,7 +256,7 @@ for (const native of [true, false]) {
         assert.equal(url.searchParams.get("file"), FILE);
         assert.deepEqual(url.searchParams.getAll("status"), ["translated", "reviewed"]);
         assert.equal(url.searchParams.get("lang"), "es");
-        assert.equal(url.searchParams.get("source_lang"), format === "tmx" ? "ja" : null);
+        assert.equal(url.searchParams.get("source_lang"), format === "po" ? null : "ja");
         assert.deepEqual(h.downloads, [{ href: "blob:assignment", download: `translation_es.${format}` }]);
         assert.deepEqual(h.revoked, ["blob:assignment"]);
       }
@@ -298,13 +298,18 @@ test("omitted and explicitly empty status lists keep distinct HTTP and Tauri pay
 });
 
 for (const locale of ["en", "es"] as const) {
-  test(`${locale}: TMX alone shows associated source and target selects and requires distinct languages`, async () => {
+  test(`${locale}: XLIFF and TMX show associated source and target selects, and TMX requires distinct languages`, async () => {
     setLocale(locale);
-    for (const format of ["po", "xliff"]) {
-      select("format", format);
-      assert.ok(!nodes(render()).some(node => node.props?.id === "export-scope-source-lang"));
-      assert.equal(primary().props.disabled, false);
-    }
+    select("format", "po");
+    assert.ok(!nodes(render()).some(node => node.props?.id === "export-scope-source-lang"));
+    assert.equal(primary().props.disabled, false);
+    select("format", "xliff");
+    assert.ok(nodes(render()).some(node => node.props?.id === "export-scope-source-lang"));
+    // A project whose engine found the language alone does not know its name.
+    h.source = ready({ source_lang: "auto" });
+    assert.equal(primary().props.disabled, true);
+    h.source = ready({ source_lang: "ja" });
+    assert.equal(primary().props.disabled, false);
     select("format", "tmx");
     const tree = render();
     const source = nodes(tree).find(node => node.props?.id === "export-scope-source-lang");
@@ -452,7 +457,7 @@ for (const format of ["po", "xliff", "tmx"] as const) {
     await flush();
     assert.deepEqual(h.calls.find(call => call.command === "export_translations")?.args, {
       format, lang: "es", path: `project-A.${format}`, file: FILE, status: ["reviewed"],
-      expectedDatabase: project.database_path, ...(format === "tmx" ? { sourceLang: "ja" } : {}),
+      expectedDatabase: project.database_path, ...(format === "po" ? {} : { sourceLang: "ja" }),
     });
     assert.equal(h.closed, 1);
     assert.equal(h.toasts[0]?.[0], "success");
@@ -779,6 +784,21 @@ test("an export starts with the language of the last translation", () => {
     else Reflect.deleteProperty(globalThis, "localStorage");
   }
   h.states = [];
+  assert.equal(language(), "es");
+});
+
+test("the language of the project wins over the one that this browser remembers", async () => {
+  const language = () => nodes(render()).find(node => node.type === "select" && node.props.id === "export-scope-lang").props.value;
+  h.target = { ...ready(null), isPending: true };
+  assert.equal(primary().props.disabled, true, "the project has not answered");
+  h.target = ready("fr");
+  assert.equal(language(), "fr");
+  select("lang", "it");
+  assert.equal(language(), "it");
+  await clickExport();
+  assert.equal(h.calls.find(call => call.command === "export_translations")?.args.lang, "it");
+  h.target = { ...ready(null), isError: true };
+  render(false);
   assert.equal(language(), "es");
 });
 

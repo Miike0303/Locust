@@ -16,6 +16,7 @@ import {
 	type StringStatus,
 } from "../lib/api";
 import { LANGUAGES, languageCode, languageOptions } from "../lib/languages";
+import { lastRunTarget } from "../lib/projectTarget";
 import { readTranslationTarget } from "../lib/translationDefaults";
 import { useProjectStore } from "../stores/projectStore";
 import { addLog } from "../stores/logStore";
@@ -62,7 +63,8 @@ export default function ExportModal({
 	const { project } = useProjectStore();
 	const [mode, setMode] = useState<Mode>("export");
 	const [format, setFormat] = useState<ImportFormat>("po");
-	const [lang, setLang] = useState(() => defaultExportLanguage(""));
+	const [defaultLang, setDefaultLang] = useState(() => defaultExportLanguage(""));
+	const [pickedLang, setPickedLang] = useState<string | null>(null);
 	const [sourceLang, setSourceLang] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [file, setFile] = useState("");
@@ -82,18 +84,29 @@ export default function ExportModal({
 	const currentImportContext = useRef(importContext);
 	currentImportContext.current = importContext;
 	const scopeEnabled = useProjectScopedQueryEnabled(projectKey, open && !!project && mode === "export");
+	// The project knows its language; the storage of this browser may not.
+	const targetQuery = useQuery({
+		queryKey: ["last-run-target", projectKey],
+		queryFn: projectScopedQueryFn(projectKey, () => lastRunTarget()),
+		enabled: scopeEnabled,
+		staleTime: 0,
+		retry: false,
+	});
+	const lang = pickedLang ?? (languageCode(targetQuery.data ?? "") || defaultLang);
+	// In a PO file the source language is only a comment; the other two need it.
+	const namesSource = format !== "po";
 	const sourceQuery = useQuery({
 		queryKey: ["export-source-language", projectKey, lang],
 		queryFn: projectScopedQueryFn(projectKey, () => getExportSourceLanguage(lang)),
-		enabled: () => scopeEnabled() && format === "tmx",
+		enabled: () => scopeEnabled() && namesSource,
 		staleTime: 0,
 		retry: false,
 	});
 	const suggestedSource = sourceQuery.data?.source_lang ?? "";
 	const concreteSource = /^[a-z]{2,8}(?:-[a-z0-9]{1,8})*$/i.test(suggestedSource)
 		&& !["auto", "und", "mul", "zxx"].includes(suggestedSource.split("-")[0].toLowerCase());
-	const tmxSource = sourceLang ?? (concreteSource ? suggestedSource : "");
-	const sameLanguage = !!tmxSource && tmxSource.toLowerCase() === lang.toLowerCase();
+	const source = sourceLang ?? (concreteSource ? suggestedSource : "");
+	const sameLanguage = format === "tmx" && !!source && source.toLowerCase() === lang.toLowerCase();
 	const facetsQuery = useQuery({
 		queryKey: ["string-facets", projectKey],
 		queryFn: projectScopedQueryFn(projectKey, () => getStringFacets()),
@@ -111,7 +124,8 @@ export default function ExportModal({
 	});
 	// The dialog stays mounted, so each visit takes the language of the last translation.
 	useEffect(() => {
-		if (open) setLang(defaultExportLanguage(projectKey));
+		setPickedLang(null);
+		if (open) setDefaultLang(defaultExportLanguage(projectKey));
 	}, [open, projectKey]);
 	useEffect(() => {
 		setFile("");
@@ -134,7 +148,7 @@ export default function ExportModal({
 	const scopePending = facetsQuery.isPending || filesQuery.isPending || filesQuery.isFetching;
 	const scopeFailed = facetsQuery.isError || filesQuery.isError;
 	const exportDisabled = loading || !scopeEnabled() || scopePending || scopeFailed || count === undefined || count === 0
-		|| (format === "tmx" && (!tmxSource || sameLanguage));
+		|| targetQuery.isPending || targetQuery.isFetching || sameLanguage || (namesSource && !source);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	const { dialogRef, dialogProps, titleProps } = useModalA11y({
 		open,
@@ -177,7 +191,7 @@ export default function ExportModal({
 			}
 
 			const result = await exportTranslations(format, lang, path, { file: file || undefined, status: statuses },
-				format === "tmx" ? tmxSource : undefined, expectedDatabase);
+				namesSource ? source : undefined, expectedDatabase);
 			addToast("success", t("export.toast.exported", { format: format.toUpperCase(), path: result.path }));
 			addLog(
 				"info",
@@ -431,15 +445,15 @@ export default function ExportModal({
 					)}
 
 					{mode === "export" && (
-						<div className={clsx(format === "tmx" && "grid grid-cols-1 sm:grid-cols-2 gap-4")}>
-							{format === "tmx" && (
+						<div className={clsx(namesSource && "grid grid-cols-1 sm:grid-cols-2 gap-4")}>
+							{namesSource && (
 								<div>
 									<label htmlFor={`${scopeId}-source-lang`} className="text-body font-medium">{t("export.sourceLang")}</label>
-									<select id={`${scopeId}-source-lang`} value={tmxSource}
+									<select id={`${scopeId}-source-lang`} value={source}
 										onChange={event => setSourceLang(event.target.value)} disabled={loading}
 										className="mt-1 w-full p-2 border border-border rounded bg-surface text-body text-text focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg">
 										<option value="">{t("export.chooseSourceLang")}</option>
-										{tmxSource && !LANGUAGES.some(language => language.code === tmxSource) && <option value={tmxSource}>{tmxSource}</option>}
+										{source && !LANGUAGES.some(language => language.code === source) && <option value={source}>{source}</option>}
 										{LANGUAGES.map(language => <option key={language.code} value={language.code}>{language.label} ({language.code})</option>)}
 									</select>
 								</div>
@@ -449,7 +463,7 @@ export default function ExportModal({
 							<select
 								id={`${scopeId}-lang`}
 								value={lang}
-								onChange={(e) => setLang(e.target.value)}
+								onChange={(e) => setPickedLang(e.target.value)}
 								className="mt-1 w-full p-2 border border-border rounded bg-surface text-body text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg"
 							>
 								{languageOptions(lang).map((l) => (
@@ -459,7 +473,7 @@ export default function ExportModal({
 								))}
 							</select>
 							</div>
-							{format === "tmx" && sameLanguage && <p role="status" className="text-caption text-text-muted sm:col-span-2">{t("export.distinctLanguages")}</p>}
+							{sameLanguage && <p role="status" className="text-caption text-text-muted sm:col-span-2">{t("export.distinctLanguages")}</p>}
 						</div>
 					)}
 

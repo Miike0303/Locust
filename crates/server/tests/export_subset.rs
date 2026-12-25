@@ -596,6 +596,22 @@ async fn source_language_suggestion_uses_project_history_then_configuration_and_
             json!({ "source_lang": source })
         );
     }
+    // XLIFF takes the suggestion too, unless the user chose another language.
+    for (chosen, source) in [(None, "en-US"), (Some("pt-BR"), "pt-BR")] {
+        let mut query = vec![("lang", "es")];
+        query.extend(chosen.map(|source| ("source_lang", source)));
+        let response = client
+            .get(format!("{base}/api/export/xliff"))
+            .query(&query)
+            .send()
+            .await
+            .unwrap();
+        let catalog = response.text().await.unwrap();
+        assert!(
+            catalog.contains(&format!("source-language=\"{source}\"")),
+            "{catalog}"
+        );
+    }
     let held = locust_server::try_project_operation(&state).unwrap();
     assert_eq!(
         client
