@@ -1813,7 +1813,7 @@ pub(crate) fn line_measure(translation: &str) -> fn(&str) -> usize {
     }
 }
 
-fn is_hangul(c: char) -> bool {
+pub(crate) fn is_hangul(c: char) -> bool {
     matches!(c, '\u{ac00}'..='\u{d7a3}')
 }
 
@@ -1829,7 +1829,7 @@ fn is_cjk_letter(c: char) -> bool {
             | '\u{20000}'..='\u{3ffff}')
 }
 
-fn is_wide(c: char) -> bool {
+pub(crate) fn is_wide(c: char) -> bool {
     is_cjk_letter(c)
         || matches!(c,
             '\u{3000}'..='\u{303f}'
