@@ -707,6 +707,41 @@ async fn language_mismatches_refuse_preview_direct_and_changed_apply_with_zero_w
     }
 }
 
+/// Settings that nobody changed are no evidence of the languages of a project.
+#[tokio::test]
+async fn untouched_settings_ask_instead_of_refusing_before_the_first_translation() {
+    for format in FORMATS {
+        let state = seeded_state().await;
+        *state.config.write().await = Default::default();
+        let (base, server) = start_test_server(state.clone()).await;
+        let client = client();
+        // The pair of the settings needs no question.
+        let content = language_catalog(format, "ja", "en");
+        let plan = preview(&client, &base, format, &content, false).await;
+        assert_eq!(plan["languages"]["requires_confirmation"], false);
+
+        let content = language_catalog(format, "en", "es");
+        let plan = preview(&client, &base, format, &content, false).await;
+        assert_eq!(
+            plan["languages"]["requires_confirmation"], true,
+            "{format}: {plan}"
+        );
+        let send = |allow: bool| {
+            client
+                .post(format!("{base}/api/import/{format}/apply"))
+                .json(&json!({"content": content, "keep_existing": false,
+                    "plan_token": plan["plan_token"], "allow_undeclared_language": allow}))
+                .send()
+        };
+        assert_eq!(send(false).await.unwrap().status(), 400);
+        let applied = send(true).await.unwrap();
+        assert_eq!(applied.status(), 200, "{}", applied.text().await.unwrap());
+        let row = state.db.get_entry("fill").unwrap().unwrap();
+        assert_eq!(row.translation.as_deref(), Some("Imported"));
+        server.abort();
+    }
+}
+
 #[tokio::test]
 async fn undeclared_languages_warn_in_preview_and_require_explicit_apply_and_direct_confirmation() {
     for format in FORMATS {

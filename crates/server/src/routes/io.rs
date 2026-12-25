@@ -1,6 +1,7 @@
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
+use locust_core::config::AppConfig;
 use locust_core::database::EntryFilter;
 use locust_core::export;
 use locust_core::font_validation::{
@@ -441,11 +442,7 @@ async fn import_catalog_owned(
     if state.current_project.read().await.is_none() {
         return Err(err(StatusCode::BAD_REQUEST, "no project open"));
     }
-    let project_languages = import_project_languages(&state).await?;
-    let catalog = export::parse_import_catalog(format, &body, &project_languages)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let languages = export::validate_import_languages(&catalog.languages, &project_languages)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let (catalog, languages) = read_catalog(&state, format, &body).await?;
     languages
         .require_confirmation(allow_undeclared_language)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
@@ -464,16 +461,43 @@ async fn import_catalog_owned(
     Ok(import_result(&report, pre_skipped, attempted, &languages))
 }
 
-async fn import_project_languages(
+/// Read a catalog and compare its languages with those of the project.
+async fn read_catalog(
     state: &AppState,
-) -> Result<export::ImportLanguagePair, ApiError> {
-    let config = state.config.read().await;
-    export::project_import_languages(
-        &state.db,
-        &config.default_source_lang,
-        &config.default_target_lang,
-    )
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
+    format: &str,
+    content: &str,
+) -> Result<
+    (
+        export::ParsedImportCatalog,
+        export::ImportLanguageValidation,
+    ),
+    ApiError,
+> {
+    let (source, target) = {
+        let config = state.config.read().await;
+        let source = config.default_source_lang.clone();
+        (source, config.default_target_lang.clone())
+    };
+    let languages = |source: &str, target: &str| {
+        export::project_import_languages(&state.db, source, target)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
+    };
+    let read = |project: &export::ImportLanguagePair| -> locust_core::error::Result<_> {
+        let catalog = export::parse_import_catalog(format, content, project)?;
+        let languages = export::validate_import_languages(&catalog.languages, project)?;
+        Ok((catalog, languages))
+    };
+    let mut result = read(&languages(&source, &target)?);
+    // Settings that nobody changed say nothing about this project: before its
+    // first translation its languages are unknown, and the user confirms them.
+    let factory = AppConfig::default();
+    if result.is_err()
+        && source == factory.default_source_lang
+        && target == factory.default_target_lang
+    {
+        result = read(&languages("", "")?);
+    }
+    result.map_err(|e| err(StatusCode::BAD_REQUEST, e))
 }
 
 #[derive(Default, Deserialize)]
@@ -619,11 +643,7 @@ pub async fn preview_catalog(
         .await
         .clone()
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "no project open"))?;
-    let project_languages = import_project_languages(&state).await?;
-    let catalog = export::parse_import_catalog(&format, &content, &project_languages)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let languages = export::validate_import_languages(&catalog.languages, &project_languages)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let (catalog, languages) = read_catalog(&state, &format, &content).await?;
     let (updates, pre_skipped) = (catalog.updates, catalog.skipped);
     let preview = state
         .db
@@ -702,11 +722,12 @@ pub async fn apply_catalog_preview(
         }
         // A valid preview cannot have an invalid catalog. Changed/malformed
         // bytes are stale too, with no partial writes during parsing.
-        let project_languages = import_project_languages(&state).await?;
-        let catalog = export::parse_import_catalog(&format, &content, &project_languages)
-            .map_err(|_| stale())?;
-        let languages = export::validate_import_languages(&catalog.languages, &project_languages)
-            .map_err(|_| stale())?;
+        let (catalog, languages) = read_catalog(&state, &format, &content).await.map_err(
+            |(status, body)| match status {
+                StatusCode::BAD_REQUEST => stale(),
+                _ => (status, body),
+            },
+        )?;
         let (updates, pre_skipped) = (catalog.updates, catalog.skipped);
         state
             .db
