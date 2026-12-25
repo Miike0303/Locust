@@ -68,6 +68,10 @@ test("QA completed-run keys isolate project databases", () => {
   assert.notDeepEqual(qaLastRunKey("project-a"), qaLastRunKey("project-b"));
 });
 
+test("Japanese text left in a translation is only a notice", () => {
+  assert.equal(qaIsAdvisoryKind("JapaneseLeft"), true);
+});
+
 test("number mismatches are advisory in badges, summaries and filters", () => {
   assert.equal(qaIsAdvisoryKind("NumberMismatch"), true);
   assert.equal(qaKindBadgeClass("NumberMismatch"), "bg-warning-muted text-warning");

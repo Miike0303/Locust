@@ -16,7 +16,7 @@ import EmptyState from "../components/EmptyState";
 const FILTER_KINDS: readonly string[] = [
   "MissingPlaceholder", "ExtraPlaceholder", "ExceedsCharLimit", "ExceedsBinarySlot",
   "UnencodableTranslation", "EmptyTranslation", "IdenticalToSource",
-  "InconsistentTranslation", "NumberMismatch", "StaleTranslation", "InvalidInjectionProvenance",
+  "InconsistentTranslation", "NumberMismatch", "JapaneseLeft", "StaleTranslation", "InvalidInjectionProvenance",
 ];
 
 const ACTION_BASE = "inline-flex items-center justify-center gap-1 rounded-md px-3 py-2 text-body font-medium disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-fg";

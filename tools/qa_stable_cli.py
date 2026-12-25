@@ -88,7 +88,7 @@ class Commands:
         self.config = root / "config.json"
         self.config.write_text("{}", encoding="utf-8")
 
-    def run(self, stage, *args):
+    def run(self, stage, *args, accepted=(0,)):
         command = [str(self.cli), "--config", str(self.config), *map(str, args)]
         record = {"stage": stage, "argv": command[1:]}
         self.summary["commands"].append(record)
@@ -107,7 +107,7 @@ class Commands:
         record["exit"] = result.returncode
         out = result.stdout.decode("utf-8", errors="replace")
         err = result.stderr.decode("utf-8", errors="replace")
-        if result.returncode:
+        if result.returncode not in accepted:
             # Keep the exact diagnostic; successful commands need only exits.
             record.update({"stdout": out, "stderr": err})
             raise RuntimeError(f"{stage}: CLI exited {result.returncode}: " + (err.strip() or out.strip()))
@@ -182,9 +182,12 @@ def lifecycle(case, root, cli, timeout, summary):
         summary["provider"] = "mock"
         summary["checks"]["mock_attribution_and_no_memory"] = True
 
-        validation = json.loads(commands.run("validate", "validate", db, "--json"))
-        require(validation == {"count": 0, "ignored": 0, "issues": []},
+        validation = json.loads(commands.run("validate", "validate", db, "--json", accepted=(0, 1)))
+        # Mock reverses the text, so what it leaves is Japanese. Nothing else may be reported.
+        require(validation["ignored"] == 0 and validation["count"] == len(validation["issues"])
+                and all(list(issue["kind"]) == ["JapaneseLeft"] for issue in validation["issues"]),
                 "validation issues: " + json.dumps(validation))
+        require(summary["commands"][-1]["exit"] == (1 if validation["count"] else 0), "validation exit/report mismatch")
         summary["checks"]["validation"] = True
 
         output = root / "injected"
