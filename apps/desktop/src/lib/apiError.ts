@@ -90,6 +90,12 @@ const EXACT: Record<string, MessageKey> = {
 // Match the original line so trimming cannot turn a multiline diagnostic into guidance.
 // ProviderError adds its prefix in core/error.rs:14; batch entry-ID errors are bare.
 const SINGLE_LINE_EXACT: Record<string, MessageKey> = {
+	"legacy patch requires explicit confirmation: zip has no locust-patch.json — pass --confirm-legacy to apply":
+		"patch.verify.unconfirmedLegacy",
+	"legacy patch requires explicit confirmation: structural-tier patch (no original hashes) requires --confirm-legacy or --force":
+		"patch.verify.unconfirmed",
+	"patch verification failed: dry-run cannot preview a patch transition that requires rollback; no files changed. Run verify to inspect the incoming version, or apply without dry-run when ready to replace the installed patch.":
+		"api.error.patchDryRunReplaces",
     "backup error: Locust cannot confirm that no project still needs this backup": "api.error.backupUnverified",
 	"injection error: invalid target language code: use 1 to 35 ASCII letters, digits, '-' or '_'":
 		"api.error.invalidTargetLanguageCode",
@@ -439,6 +445,11 @@ const COPY_REFUSALS: readonly (MessageKey | undefined)[] = [
 /** The backend refused a translated copy before it wrote anything. */
 export function isCopyRefusal(error: unknown): boolean {
 	return error instanceof ApiError && COPY_REFUSALS.includes(error.key);
+}
+
+/** The backend refused the originals of a patch before it wrote the patch. */
+export function isPackRefusal(error: unknown): boolean {
+	return error instanceof ApiError && /^(\d{3}: )?backup error: /.test(error.raw);
 }
 
 /** HTTP 200 health responses carry diagnostics rather than translated UI text. */

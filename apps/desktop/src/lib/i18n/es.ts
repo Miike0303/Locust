@@ -1740,6 +1740,8 @@ export const es: Record<keyof typeof en, string> = {
     "Este parche ya está instalado. Reviértalo antes de volver a instalarlo o use Forzar.",
   "api.error.patchDowngradeBlocked":
     "Hay una versión más reciente del parche instalada. Revierta el parche instalado antes de instalar una versión anterior.",
+  "api.error.patchDryRunReplaces":
+    "Una simulación no puede mostrar cómo este parche reemplaza al instalado. No se modificó nada. Use Verificar para comprobarlo o desactive Simulación para instalarlo.",
   "api.error.patchDowngradeVersions":
     "Hay una versión más reciente del parche instalada ({installed}); la versión seleccionada es {incoming}. Revierta el parche instalado antes de instalar una versión anterior.",
   "api.error.noTranslatedToPivot":

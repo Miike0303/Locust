@@ -1074,8 +1074,8 @@ test("actual adapter saves inject baseline before its write and packs with fast 
   assert.deepEqual(packed, { outputPath: options.patchOutputPath, patchId: "packed-id" });
 });
 
-for (const mode of ["add", "replace"] as const) {
-  test(`actual adapter ${mode} injection uses existing mode/output arguments and packs the recorded root`, async () => {
+for (const mode of ["add", "replace"] as const) for (const originals of [true, false]) {
+  test(`actual adapter ${mode} injection uses existing mode/output arguments and packs the recorded root (originals=${originals})`, async () => {
     resetTransport();
     const receipt = directReceipt("inject");
     receipt.options.injectMode = mode;
@@ -1083,7 +1083,7 @@ for (const mode of ["add", "replace"] as const) {
     receipt.optionsHash = fastWorkflowOptionsHash(receipt.options);
     const root = mode === "replace" ? "C:/translated-copy/fixture-es" : project.path;
     transport.responses.inject = { mode, languages_processed: ["es"], languages_failed: [], backup_id: "backup", strings_written: 4, reports: {}, injected_roots: { es: root } };
-    transport.responses.getPatchRecordings = { languages: ["es"], roots: { es: root } };
+    transport.responses.getPatchRecordings = { languages: ["es"], pristine_languages: originals ? ["es"] : [], roots: { es: root } };
     transport.responses.patchPack = { output_path: options.patchOutputPath, patch_id: "packed-id", files_packed: 1, language: "es", engine: "renpy", recorded_root: root };
     const injected = await fastWorkflowAdapter.execute("inject", receipt, contextFor(receipt, "inject"));
     stage(receipt, "inject").result = { ...stage(receipt, "inject").result, ...injected };
@@ -1097,6 +1097,7 @@ for (const mode of ["add", "replace"] as const) {
     assert.equal(packArgs.game_path, root);
     assert.equal(packArgs.compression, "fast");
     assert.equal(packArgs.pristine_backup_id, undefined);
+    assert.equal(packArgs.pristine, originals ? true : undefined, "without their hashes a clean game refuses the patch");
   });
 }
 
@@ -1174,6 +1175,18 @@ for (const mode of ["direct", "add"] as const) {
     assert.equal(hasUncertainWorkflowWrite(result), true);
   });
 }
+
+test("a patch whose originals are damaged is refused before it is written", async () => {
+  resetTransport();
+  const root = "C:/translated-copy/fixture-es";
+  const damaged = "500: backup error: injection backup inventory/hash mismatch; packing refused";
+  transport.responses.inject = { mode: "replace", languages_processed: ["es"], languages_failed: [], backup_id: "backup", strings_written: 4, reports: {}, injected_roots: { es: root } };
+  transport.responses.getPatchRecordings = { languages: ["es"], pristine_languages: ["es"], roots: { es: root } };
+  transport.responses.patchPack = () => { throw new ApiError(damaged); };
+  const { result } = await run(replaceReceipt(), fastWorkflowAdapter);
+  assert.equal(result.error, localizeApiError(damaged));
+  assert.equal(hasUncertainWorkflowWrite(result), false);
+});
 
 test("an unknown failure of a copy still blocks a second write", async () => {
   resetTransport();

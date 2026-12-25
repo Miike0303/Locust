@@ -92,7 +92,7 @@ interface InjectModalProps {
 	open: boolean;
 	onClose: () => void;
 	/** Optional: open Patch modal on Pack after a recorded injection. */
-	onOpenPack?: (backupId?: string) => void;
+	onOpenPack?: (backupId?: string, language?: string) => void;
 }
 
 export default function InjectModal({
@@ -960,7 +960,7 @@ export default function InjectModal({
 							type="button"
 							onClick={() => {
 								onClose();
-								onOpenPack(result?.pristine_backup_id || undefined);
+								onOpenPack(result?.pristine_backup_id || undefined, result?.languages_processed[0]);
 							}}
 							className={`mt-2 rounded text-caption font-medium text-sky-700 dark:text-sky-300 hover:underline ${FOCUS_RING}`}
 						>

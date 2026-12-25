@@ -131,6 +131,7 @@ export default function Editor() {
 	const [showFontPatch, setShowFontPatch] = useState(false);
 	const [fontPatchSelection, setFontPatchSelection] = useState<{ path: string; gamePath: string } | null>(null);
 	const [patchBackupId, setPatchBackupId] = useState<string | undefined>();
+	const [patchLanguage, setPatchLanguage] = useState<string | undefined>();
 	const [validationResult, setValidationResult] =
 		useState<ValidationResponse | null>(null);
 	const [validating, setValidating] = useState(false);
@@ -679,8 +680,9 @@ export default function Editor() {
 			<InjectModal
 				open={showInjectModal}
 				onClose={() => setShowInjectModal(false)}
-				onOpenPack={(backupId) => {
+				onOpenPack={(backupId, language) => {
 					setPatchBackupId(backupId);
+					setPatchLanguage(language);
 					setShowInjectModal(false);
 					setPatchInitialTab("pack");
 					setShowPatchModal(true);
@@ -695,11 +697,13 @@ export default function Editor() {
 					setPatchInitialTab("apply");
 					setFontPatchSelection(null);
 					setPatchBackupId(undefined);
+					setPatchLanguage(undefined);
 				}}
 				defaultGamePath={fontPatchSelection?.gamePath ?? project?.path}
 				defaultGamePathIsFile={!fontPatchSelection && projectIsFile(project)}
 				initialZipPath={fontPatchSelection?.path}
 				initialBackupId={patchBackupId}
+				initialLanguage={patchLanguage}
 				initialTab={patchInitialTab}
 				onPatchStateChanged={bumpPatchStatus}
 			/>

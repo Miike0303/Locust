@@ -1769,6 +1769,8 @@ export const en = {
     "This patch is already installed. Roll it back before reinstalling it, or use Force.",
   "api.error.patchDowngradeBlocked":
     "A newer patch version is installed. Roll back the installed patch before installing an older version.",
+  "api.error.patchDryRunReplaces":
+    "A dry run cannot show how this patch replaces the one that is installed. Nothing was changed. Use Verify to check it, or uncheck Dry run to install it.",
   "api.error.patchDowngradeVersions":
     "A newer patch version is installed ({installed}); the selected version is {incoming}. Roll back the installed patch before installing an older version.",
   "api.error.noTranslatedToPivot":
