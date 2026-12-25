@@ -1,10 +1,10 @@
 import { create } from "zustand";
 import {
-  cancelTranslation, getConfig, getCurrentProject, getProviders, getStrings, getTranslationRuns, getInjectionStatus, getPatchRecordings, getStats, inject,
+  cancelFileActivity, cancelTranslation, getConfig, getCurrentProject, getProviders, getStrings, getTranslationRuns, getInjectionStatus, getPatchRecordings, getStats, inject,
   openProjectDb, patchPack, patchStatus, patchVerify, runPivot, startTranslation, validate, validationKindLabel,
   type ProjectInfo, type ProgressEventCompleted,
 } from "../lib/api";
-import { isCopyRefusal, isPackRefusal } from "../lib/apiError";
+import { ApiError, isCopyRefusal, isPackRefusal } from "../lib/apiError";
 import {
   canResumeFastWorkflow, createFastWorkflowReceipt, readFastWorkflowReceipt,
   hasUncertainWorkflowWrite, runFastWorkflow, writeFastWorkflowReceipt,
@@ -364,6 +364,14 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
       assertScope(receipt);
       context.checkpoint({ writeStarted: true });
       const isCopy = options.injectMode === "replace";
+      let ended = false;
+      const cancelInjection = async () => {
+        // It may not have begun yet. Too late, it goes on and its result counts.
+        while (!ended && !(await cancelFileActivity().catch(() => true))) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+      };
+      context.signal.addEventListener("abort", cancelInjection, { once: true });
       const report = await inject({
         project_path: receipt.project.path, format_id: receipt.project.format_id,
         mode: options.injectMode === "direct" ? undefined : options.injectMode,
@@ -371,8 +379,12 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
         output_dir: options.injectMode === "direct" ? undefined : options.outputDir.trim() || undefined,
         ...(isCopy ? { require_binary_slot_fit: true } : {}),
       }).catch((error: unknown) => {
-        if (isCopy && isCopyRefusal(error)) context.checkpoint({ writeStarted: false });
+        const cancelled = error instanceof ApiError && error.key === "api.error.injectionCancelled";
+        if (cancelled || (isCopy && isCopyRefusal(error))) context.checkpoint({ writeStarted: false });
         throw error;
+      }).finally(() => {
+        ended = true;
+        context.signal.removeEventListener("abort", cancelInjection);
       });
       const backupId = report.pristine_backup_id ?? report.backup_id;
       const reportedRoot = report.injected_roots?.[options.targetLang];

@@ -108,6 +108,14 @@ for (const tauri of [true, false]) {
     await assert.rejects(api.validate());
     assert.equal(queryClient.getQueryData(qaLastRunKey(projectKey)), undefined);
   });
+  test(`${transport}: a cancel of an injection says whether it came in time`, async () => {
+    h.setTauri(tauri); h.reject = false; h.calls = [];
+    for (const inTime of [true, false]) {
+      h.response = inTime;
+      assert.equal(await api.cancelFileActivity(), inTime);
+    }
+    assert.deepEqual(h.calls, Array(2).fill(["http://localhost:7842/api/file-activity/cancel", "POST", null]));
+  });
   test(`${transport}: failed writes and status-only approval leave validation current`, async () => {
     h.setTauri(tauri); h.reject = true; h.response = undefined;
     useProjectStore.getState().setProject(project);

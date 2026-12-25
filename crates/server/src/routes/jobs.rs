@@ -50,6 +50,14 @@ pub(crate) async fn file_activity(
     axum::Json(state.file_progress.now())
 }
 
+/// `POST /api/file-activity/cancel`: stop the running injection before it changes the
+/// game. The answer is false when it is too late.
+pub(crate) async fn cancel_file_activity(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+) -> axum::Json<bool> {
+    axum::Json(state.file_progress.cancel())
+}
+
 pub(crate) fn cancel_job(state: &AppState, job_id: &str) -> Result<StatusCode, ApiError> {
     if let Some(job) = state.active_jobs.get(job_id) {
         let already_done = job

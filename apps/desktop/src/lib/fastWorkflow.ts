@@ -339,7 +339,8 @@ export async function runFastWorkflow(
       const message = error instanceof Error ? error.message : String(error);
       // Completed earlier stages remain intact, including a finished provider pass.
       const cancelled = signal.aborted && message !== "fastWorkflow.storageUnavailable";
-      updateStage(id, { status: cancelled && id !== "inject" && id !== "pack" ? "pending" : "failed", error: cancelled ? undefined : message });
+      const wrote = (id === "inject" || id === "pack") && receipt.stages.find(s => s.id === id)!.result?.writeStarted !== false;
+      updateStage(id, { status: cancelled && !wrote ? "pending" : "failed", error: cancelled ? undefined : message });
       publish({ status: cancelled ? "cancelled" : "failed", error: cancelled ? undefined : message });
       return receipt;
     }

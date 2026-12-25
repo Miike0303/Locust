@@ -41,7 +41,7 @@ import {
 	loadRegLabelOverride,
 	rememberRegLabelOverride,
 } from "../lib/registerLangPrefs";
-import FileActivityLine from "./FileActivity";
+import FileActivityLine, { CancelInjection } from "./FileActivity";
 import { useProjectStore } from "../stores/projectStore";
 import { addLog } from "../stores/logStore";
 import { addToast } from "../stores/toastStore";
@@ -405,6 +405,11 @@ export default function InjectModal({
 			}
 		} catch (err: unknown) {
 			const msg = err instanceof Error ? err.message : String(err);
+			if (err instanceof ApiError && err.key === "api.error.injectionCancelled") {
+				addLog("info", msg, undefined, "inject");
+				addToast("info", msg);
+				return;
+			}
 			if (err instanceof ApiError && err.key === "api.error.binarySlotCapacity") {
 				setCapacityRecovery({ projectKey: draftProjectKey(project), message: msg });
 			}
@@ -942,6 +947,7 @@ export default function InjectModal({
 										? t("inject.copyAction")
 										: t("inject.injectAction")}
 						</button>
+						{loading && <CancelInjection />}
 						{isRpgMaker && <button
 							type="button"
 							onClick={handleRegisterLang}

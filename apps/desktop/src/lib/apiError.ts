@@ -35,6 +35,7 @@ const EXACT: Record<string, MessageKey> = {
 	[TRANSLATION_IN_FLIGHT_EN]: "api.error.translationInFlight",
 	[PATCH_APPLY_IN_FLIGHT_EN]: "api.error.patchApplyInFlight",
 	[PROJECT_BUSY_EN]: "api.error.projectBusy",
+	"The injection was cancelled. The game was not changed.": "api.error.injectionCancelled",
 	// `TRANSLATED_ELSEWHERE_MESSAGE` in core.
 	"Another Locust program is already translating this project. Wait for it to finish, or stop it there.":
 		"api.error.translatedElsewhere",

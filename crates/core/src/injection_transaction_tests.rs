@@ -2432,3 +2432,45 @@ fn files_that_differ_only_in_case_are_injected_on_linux() {
     assert_eq!(fs::read(root.join("data/story.rpy")).unwrap(), b"lower");
     ensure_no_pending(&root).unwrap();
 }
+
+#[test]
+fn a_cancelled_injection_leaves_the_game_and_no_copy_of_it() {
+    use crate::backup::progress::{track_cancellable, Progress};
+    let progress = std::sync::Arc::new(Progress::default());
+    // Cancelled before the copy, and while the translation is written.
+    for early in [true, false] {
+        let outer = fixture();
+        let root = outer.path().join("game");
+        let before = inventory(&root, &root, true).unwrap();
+        let result = track_cancellable(&progress, || {
+            run(
+                &root,
+                "fixture",
+                None,
+                || {
+                    if early {
+                        assert!(progress.cancel());
+                    }
+                    Ok(())
+                },
+                |work, selected| {
+                    assert!(!early, "nothing is written after a cancel");
+                    assert!(progress.cancel());
+                    plugin(work, selected)
+                },
+                |_| -> Result<()> { unreachable!("a cancelled injection is not recorded") },
+            )
+        });
+        assert!(
+            matches!(result, Err(LocustError::InjectionCancelled)),
+            "early: {early}"
+        );
+        assert_eq!(inventory(&root, &root, true).unwrap(), before);
+        ensure_no_pending(&root).unwrap();
+        if !early {
+            assert!(private_copies(&newest_operation(&root)).is_empty());
+        }
+        // The next one starts as if nothing had happened.
+        run(&root, "fixture", None, || Ok(()), plugin, |_| Ok(())).unwrap();
+    }
+}

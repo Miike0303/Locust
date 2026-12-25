@@ -43,7 +43,7 @@ export const en = {
   "fastWorkflow.startFresh": "Start new workflow",
   "fastWorkflow.resume": "Resume workflow",
   "fastWorkflow.cancel": "Cancel current stage",
-  "fastWorkflow.cancelling": "Stopping after the current operation finishes…",
+  "fastWorkflow.cancelling": "Cancelling… The current operation may have to finish first.",
   "fastWorkflow.resumeHint": "Saved progress found for this project and these options. Resume continues after the last completed stage; interrupted writes are checked first.",
   "fastWorkflow.restoreOptions": "Restore saved options",
   "fastWorkflow.restoreBeforeResume": "A previous operation needs to be checked. Restore the saved options and resume before starting a different workflow.",
@@ -1181,6 +1181,9 @@ export const en = {
   "fileActivity.write": "Writing the translation…",
   "fileActivity.check": "Checking the files…",
   "fileActivity.restore": "Restoring the files…",
+  "fileActivity.cancelling": "Cancelling…",
+  "inject.cancel": "Cancel injection",
+  "inject.cancelTooLate": "It is too late to cancel. The injection is being completed.",
   "inject.injecting": "Injecting...",
   "inject.directAction": "Direct inject & record",
   "inject.injectAction": "Inject Translations",
@@ -1674,6 +1677,7 @@ export const en = {
     "A translation is still running. Wait for it to finish or cancel it, and try again.",
   "api.error.patchApplyInFlight":
     "A patch is already being applied to this game folder. Wait for it to finish or cancel it before starting another.",
+  "api.error.injectionCancelled": "The injection was cancelled. The game was not changed.",
   "api.error.translatedElsewhere":
     "Another Locust program is already translating this project. Wait for it to finish, or stop it there.",
   "api.error.projectBusy":

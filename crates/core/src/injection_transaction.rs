@@ -2013,7 +2013,7 @@ fn run_with_mode_hook<B, T>(
         &mut untracked,
         |work, selected| inject(work, selected, &backup),
     );
-    let (mut report, plan) = match prepared {
+    let (mut report, plan) = match progress::settle(prepared) {
         Ok(value) => value,
         Err(e) => {
             operation.set_phase(Phase::Aborted)?;

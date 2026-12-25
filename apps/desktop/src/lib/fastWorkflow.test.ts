@@ -485,7 +485,7 @@ const hooks = registerHooks({
       };
     }
     if (["/stores/fastWorkflowStore.ts", "/lib/projectTarget.ts"].some(path => context.parentURL?.replace(/\\/g, "/").endsWith(path))) {
-      const apiNames = ["cancelTranslation", "getConfig", "getProviders", "getCurrentProject", "getStrings", "getTranslationRuns", "getInjectionStatus", "getPatchRecordings", "getStats", "inject", "openProjectDb", "patchPack", "patchStatus", "patchVerify", "runPivot", "startTranslation", "validate"];
+      const apiNames = ["cancelFileActivity", "cancelTranslation", "getConfig", "getProviders", "getCurrentProject", "getStrings", "getTranslationRuns", "getInjectionStatus", "getPatchRecordings", "getStats", "inject", "openProjectDb", "patchPack", "patchStatus", "patchVerify", "runPivot", "startTranslation", "validate"];
       const stubs: Record<string, string> = {
         [specifier === "./api" ? "./api" : "../lib/api"]: apiNames.map(name => `export const ${name}=(...args)=>h.rpc('${name}',args);`).join("\n") + "\nexport const validationKindLabel=kind=>typeof kind==='string'?kind:Object.keys(kind)[0];",
         "../lib/ws": "export function subscribeToJob(jobId,handlers){h.subscriptions.push({jobId,handlers});return()=>{h.unsubscribed++;};}",
@@ -1187,6 +1187,33 @@ test("a patch whose originals are damaged is refused before it is written", asyn
   assert.equal(result.error, localizeApiError(damaged));
   assert.equal(hasUncertainWorkflowWrite(result), false);
 });
+
+for (const mode of ["direct", "add", "replace"] as const) {
+  test(`a cancelled ${mode} injection leaves nothing to check and can start again`, async () => {
+    resetTransport();
+    const receipt = replaceReceipt();
+    receipt.options.injectMode = mode;
+    receipt.optionsHash = fastWorkflowOptionsHash(receipt.options);
+    const controller = new AbortController();
+    let refuse!: (error: Error) => void;
+    let requests = 0;
+    transport.responses.cancelFileActivity = () => {
+      if (++requests === 1) return false; // The injection has not begun.
+      refuse(new ApiError("409: The injection was cancelled. The game was not changed."));
+      return true;
+    };
+    transport.responses.inject = () => {
+      queueMicrotask(() => controller.abort());
+      return new Promise((_, reject) => { refuse = reject; });
+    };
+    const { result } = await run(receipt, fastWorkflowAdapter, { controller });
+    assert.equal(result.status, "cancelled");
+    assert.equal(result.error, undefined);
+    assert.equal(hasUncertainWorkflowWrite(result), false);
+    assert.equal(transport.calls.filter(([name]) => name === "cancelFileActivity").length, 2);
+    assert.equal(result.stages.find(stage => stage.id === "inject")!.status, "pending");
+  });
+}
 
 test("an unknown failure of a copy still blocks a second write", async () => {
   resetTransport();

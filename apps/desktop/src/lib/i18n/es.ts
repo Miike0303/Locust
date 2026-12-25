@@ -45,7 +45,7 @@ export const es: Record<keyof typeof en, string> = {
   "fastWorkflow.startFresh": "Iniciar un flujo nuevo",
   "fastWorkflow.resume": "Reanudar el flujo",
   "fastWorkflow.cancel": "Cancelar la etapa actual",
-  "fastWorkflow.cancelling": "El flujo se detendrá cuando termine la operación actual…",
+  "fastWorkflow.cancelling": "Cancelando… Es posible que la operación actual tenga que terminar antes.",
   "fastWorkflow.resumeHint": "Se encontró progreso guardado para este proyecto y estas opciones. La reanudación continúa tras la última etapa completada; primero se comprueban las escrituras interrumpidas.",
   "fastWorkflow.restoreOptions": "Restaurar las opciones guardadas",
   "fastWorkflow.restoreBeforeResume": "Es necesario comprobar una operación anterior. Restaure las opciones guardadas y reanude antes de iniciar otro flujo.",
@@ -1161,6 +1161,9 @@ export const es: Record<keyof typeof en, string> = {
   "fileActivity.write": "Escribiendo la traducción…",
   "fileActivity.check": "Comprobando los archivos…",
   "fileActivity.restore": "Restaurando los archivos…",
+  "fileActivity.cancelling": "Cancelando…",
+  "inject.cancel": "Cancelar la inyección",
+  "inject.cancelTooLate": "Ya no se puede cancelar. La inyección se está completando.",
   "inject.injecting": "Inyectando...",
   "inject.directAction": "Inyección directa y registro",
   "inject.injectAction": "Inyectar traducciones",
@@ -1645,6 +1648,7 @@ export const es: Record<keyof typeof en, string> = {
     "Todavía hay una traducción en curso. Espere a que termine o cancélela, y vuelva a intentarlo.",
   "api.error.patchApplyInFlight":
     "Ya se está aplicando un parche a esta carpeta de juego. Espere a que termine o cancélelo antes de iniciar otro.",
+  "api.error.injectionCancelled": "La inyección se canceló. El juego no se modificó.",
   "api.error.translatedElsewhere":
     "Otro programa de Locust ya está traduciendo este proyecto. Espere a que termine o deténgalo allí.",
   "api.error.projectBusy":
