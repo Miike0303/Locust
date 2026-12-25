@@ -170,10 +170,18 @@ test("without a saved model the field names the default instead of selecting one
 
 test("only a changed model is saved", async () => {
   h.config.providers.openai = { model: "gpt-6-luna" };
-  for (const value of ["gpt-6-luna", " gpt-6-luna ", "", "  "]) await modelInput().props.onBlur({ target: { value } });
+  for (const value of ["gpt-6-luna", " gpt-6-luna "]) await modelInput().props.onBlur({ target: { value } });
   assert.deepEqual(h.saves, []);
   await modelInput().props.onBlur({ target: { value: " gpt-6.2-sol " } });
   assert.deepEqual(h.saves, [{ providers: { openai: { model: "gpt-6.2-sol" } } }]);
+});
+
+test("an empty model field goes back to the default model", async () => {
+  await modelInput().props.onBlur({ target: { value: "" } });
+  assert.deepEqual(h.saves, [], "nothing was saved before");
+  h.config.providers.openai = { model: "gpt-6-luna" };
+  await modelInput().props.onBlur({ target: { value: "  " } });
+  assert.deepEqual(h.saves, [{ providers: { openai: { model: null } } }]);
 });
 
 test("every provider with a model has a model field that names the default", async () => {

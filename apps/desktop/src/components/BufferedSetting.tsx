@@ -7,7 +7,7 @@ export const SETTINGS_INPUT_CLASS = "w-full min-w-0 rounded-md border border-bor
 /** Keep intermediate typing local; persist a text edit on blur/Enter and a
  * slider edit on release. Responses cannot replace a newer local edit. */
 export default function BufferedSetting({
-  label, value, onSave, type = "text", min, max, step, required, placeholder, normalize = value => value,
+  label, value, onSave, type = "text", min, max, step, required, placeholder, normalize = value => value, options,
 }: {
   label: string | ((draft: string) => string);
   value: string | number;
@@ -15,6 +15,8 @@ export default function BufferedSetting({
   type?: "text" | "number" | "range";
   min?: number; max?: number; step?: number; required?: boolean; placeholder?: string;
   normalize?: (value: string) => string;
+  /** Suggestions, not a limit. */
+  options?: readonly { code: string; label: string }[];
 }) {
   const t = useT();
   const id = useId();
@@ -70,7 +72,7 @@ export default function BufferedSetting({
   const dirty = draft !== String(value);
   return <div>
     <label htmlFor={id} className="text-body font-medium">{typeof label === "function" ? label(draft) : label}</label>
-    <input id={id} ref={input} type={type} value={draft} min={min} max={max} step={step} required={required} placeholder={placeholder}
+    <input id={id} ref={input} list={options && `${id}-options`} type={type} value={draft} min={min} max={max} step={step} required={required} placeholder={placeholder}
       aria-invalid={invalid || undefined} aria-describedby={dirty || saving || invalid ? `${id}-status` : undefined}
       onChange={event => { draftRef.current = event.target.value; setDraft(event.target.value); setInvalid(false); }}
       onBlur={() => void commit()}
@@ -78,6 +80,9 @@ export default function BufferedSetting({
       onKeyUp={type === "range" ? () => void commit() : undefined}
       onPointerUp={type === "range" ? () => void commit() : undefined}
       className={type === "range" ? "mt-1 w-full accent-accent" : `mt-1 ${SETTINGS_INPUT_CLASS}`} />
+    {options && <datalist id={`${id}-options`}>
+      {options.map(({ code, label }) => <option key={code} value={code} label={label} />)}
+    </datalist>}
     {(dirty || saving > 0 || invalid) && <p id={`${id}-status`} role="status" className="text-caption text-text-muted mt-1">
       {invalid ? t("settings.field.invalid") : saving ? t("settings.field.saving") : t("settings.field.unsaved")}
     </p>}

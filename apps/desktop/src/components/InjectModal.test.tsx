@@ -237,6 +237,17 @@ for (const locale of ["en", "es"] as const) {
     }
   });
 
+  test(`${locale} Inject offers the project's language when the list does not have it`, () => {
+    reset(locale, "replace", false);
+    const key = draftProjectKey(h.project as never);
+    saveProjectLanguages(key, { source: "ja", target: "es-MX" });
+    h.values = [];
+    const radios = nodes(render()).filter(node => node.props?.name === "inject-target-language");
+    assert.deepEqual(radios.filter(node => node.props.checked).length, 1);
+    assert.equal(radios[0].props.checked, true);
+    storage.clear();
+  });
+
   test(`${locale} Inject warns only for known empty translation counts without gating injection`, () => {
     reset(locale, "add");
     queryClient.clear();
@@ -673,7 +684,7 @@ test("Inject defaults the target language from the last-used translation target"
   assert.ok(text(render()).includes(t("inject.selected", { langs: "Français" })));
   remount({ "locust.translation.langs": JSON.stringify({ target: "de" }), "locust.inject.langs": JSON.stringify(["es"]) });
   assert.deepEqual(checkedLanguages(), ["Deutsch"], "the last translation target outranks an older injection");
-  remount({ "locust.translation.langs": JSON.stringify({ target: "xx" }), "locust.inject.langs": JSON.stringify(["it"]) });
+  remount({ "locust.translation.langs": JSON.stringify({ target: "not a code" }), "locust.inject.langs": JSON.stringify(["it"]) });
   assert.deepEqual(checkedLanguages(), ["Italiano"], "an unknown target falls back to the last injected language");
   remount({ "locust.translation.langs": "not json" });
   assert.deepEqual(checkedLanguages(), ["Español"]);

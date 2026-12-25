@@ -15,7 +15,7 @@ import {
 } from "../lib/fastWorkflow";
 import { useLocale, useT, type MessageKey, type TranslateFn } from "../lib/i18n";
 import { availableInjectModes, defaultInjectMode, type InjectUiMode } from "../lib/injectModes";
-import { LANGUAGES } from "../lib/languages";
+import { languageOptions } from "../lib/languages";
 import {
 	MODAL_BACKDROP_CLASS, MODAL_BODY_CLASS, MODAL_FOOTER_CLASS,
 	MODAL_HEADER_CLASS, modalPanelClass, useModalA11y,
@@ -183,12 +183,12 @@ export default function FastWorkflowModal({ open, onClose, project, sampleSource
 					<legend className="sr-only">{t("fastWorkflow.options")}</legend>
 					<label className="text-caption font-medium">{t("fastWorkflow.source")}
 						<select value={selected.sourceLang} onChange={(event) => patch({ sourceLang: event.target.value, englishPivot: false })} className={fieldClass}>
-							<option value="auto">{t("fastWorkflow.autoSource")}</option>{LANGUAGES.map((language) => <option key={language.code} value={language.code}>{language.label}</option>)}
+							<option value="auto">{t("fastWorkflow.autoSource")}</option>{languageOptions(selected.sourceLang).map((language) => <option key={language.code} value={language.code}>{language.label}</option>)}
 						</select>
 					</label>
 					<label className="text-caption font-medium">{t("fastWorkflow.target")}
 						<select value={selected.targetLang} onChange={(event) => patch({ targetLang: event.target.value, englishPivot: event.target.value !== "en" && selected.englishPivot })} className={fieldClass}>
-							{LANGUAGES.map((language) => <option key={language.code} value={language.code}>{language.label}</option>)}
+							{languageOptions(selected.targetLang).map((language) => <option key={language.code} value={language.code}>{language.label}</option>)}
 						</select>
 					</label>
 					<label className="text-caption font-medium">{t("fastWorkflow.provider")}

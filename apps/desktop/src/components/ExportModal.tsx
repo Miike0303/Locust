@@ -15,7 +15,7 @@ import {
 	type ImportCounts,
 	type StringStatus,
 } from "../lib/api";
-import { LANGUAGES } from "../lib/languages";
+import { LANGUAGES, languageCode, languageOptions } from "../lib/languages";
 import { readTranslationTarget } from "../lib/translationDefaults";
 import { useProjectStore } from "../stores/projectStore";
 import { addLog } from "../stores/logStore";
@@ -44,7 +44,7 @@ function relativeFilePath(file: string, projectPath: string): string {
 /** The translation target of the project or the last game, as the other dialogs use, or Spanish. */
 function defaultExportLanguage(projectKey: string): string {
 	const target = readTranslationTarget(projectKey);
-	return LANGUAGES.find((l) => l.code === target)?.code ?? "es";
+	return languageCode(String(target ?? "")) || "es";
 }
 
 interface ExportModalProps {
@@ -452,7 +452,7 @@ export default function ExportModal({
 								onChange={(e) => setLang(e.target.value)}
 								className="mt-1 w-full p-2 border border-border rounded bg-surface text-body text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg"
 							>
-								{LANGUAGES.map((l) => (
+								{languageOptions(lang).map((l) => (
 									<option key={l.code} value={l.code}>
 										{l.label} ({l.code})
 									</option>
