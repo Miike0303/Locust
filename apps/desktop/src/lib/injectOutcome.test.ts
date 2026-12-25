@@ -353,7 +353,7 @@ for (const override of [
   assert.notEqual(classifyInjectReport({ ...unchangedReport, ...override }), "unchanged", JSON.stringify(override));
 }
 
-// --- skipReasonLabel: every reason an engine emits has a real label ---
+// --- skipReasonLabel: the reasons that the engines are known to emit have a real label ---
 import { skipReasonLabel } from "./injectOutcome.ts";
 import { en } from "./i18n/en.ts";
 import { es } from "./i18n/es.ts";
@@ -363,12 +363,24 @@ for (const reason of [
   "invalid_placeholders", "unsafe_controls", "invalid_translation", "unsafe_quoted_value", "not_encodable",
   "not_encodable_as_Shift-JIS", "unsupported", "unsupported_markup", "unsupported_container", "error", "read_error",
   "write_error", "decode_error", "archive_error", "rebuild_error", "unclassified",
+  "ambiguous_locator", "conflicting_shared_text", "control_codes_changed", "control_inventory_mismatch",
+  "embedded_control_char", "embedded_line_break", "heuristic_target_too_large", "invalid-translation", "line_mismatch",
+  "ambiguous_request", "destination_collision", "menu_delimiter", "not_a_string", "not_dialogue",
+  "numbered_patch_loading_unsupported", "patch_precedence_conflict", "patch_provenance_mismatch", "patch_sequence_gap",
+  "patch_target_conflict", "patch_provenance_invalid", "source_mismatch", "stale-member", "text_before_variable", "unencodable",
+  "unreadable-member", "unsafe_dialogue_grammar", "unsupported_marshal",
 ]) {
   const { key, vars } = skipReasonLabel(reason);
   assert.notEqual(key, "inject.skip.other", reason);
   assert.ok(key in en && key in es, `${reason} -> ${key} missing in i18n`);
   assert.equal(vars, undefined, reason);
 }
+for (const [reason, key] of Object.entries({
+  conflicting_shared_text: "shared_text", ambiguous_request: "duplicate", embedded_line_break: "line_break",
+  text_before_variable: "text_before_variable", menu_delimiter: "menu_delimiter", not_dialogue: "invalid_translation",
+  destination_collision: "loose_file", patch_sequence_gap: "patch_archives", unencodable: "not_encodable",
+  numbered_patch_loading_unsupported: "patch_archives",
+})) assert.equal(skipReasonLabel(reason).key, `inject.skip.${key}`, reason);
 // A reason only the engine knows is shown by its code, never as "not reported".
 assert.deepEqual(skipReasonLabel("future_reason"), { key: "inject.skip.other", vars: { reason: "future_reason" } });
 assert.ok("inject.skip.other" in en && "inject.skip.other" in es);

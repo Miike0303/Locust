@@ -389,6 +389,12 @@ export const en = {
   "inject.skip.unsafe_controls": "Would change the game's control codes",
   "inject.skip.invalid_translation": "Translation would break the script syntax",
   "inject.skip.not_encodable": "Characters the game's encoding cannot store",
+  "inject.skip.shared_text": "Shares its text in the game with a row that has a different translation",
+  "inject.skip.text_before_variable": "In this engine, a line with a variable must start with the variable, then a space and a word",
+  "inject.skip.line_break": "The translation must be on one line",
+  "inject.skip.menu_delimiter": "A colon in the translation would split the menu entry",
+  "inject.skip.loose_file": "The game loads a loose script instead of the archived one that has this text",
+  "inject.skip.patch_archives": "The game's patch archives leave no safe place for the translation (see the warnings)",
   "inject.skip.other": "Other ({reason})",
 
   "api.error.invalidCostLimit": "Enter a non-negative cost limit, or leave it blank for no limit.",
