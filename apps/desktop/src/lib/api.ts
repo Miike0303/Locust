@@ -408,6 +408,8 @@ export interface StoredValidationIssue {
   kind_data?: ValidationKind | null;
   message: string;
   ignored: boolean;
+  /** The row changed after the check and does not have this issue any more. */
+  solved?: boolean;
   source: string | null;
   translation: string | null;
   file_path: string | null;

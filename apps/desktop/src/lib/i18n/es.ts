@@ -178,6 +178,8 @@ export const es: Record<keyof typeof en, string> = {
   "qa.ignoreKind": "Ignorar todos los de este tipo ({count})",
   "qa.restoreKind": "Restaurar todos los de este tipo ({count})",
   "qa.ignored": "Ignorada",
+  "qa.solved": "Ya resuelto",
+  "qa.solvedHint": "Esta fila cambió después de la comprobación. Ejecute la validación de nuevo para actualizar la lista.",
   "qa.unavailable": "No disponible",
   "qa.noTranslation": "Sin traducción",
   "qa.notChecked": "Aún no se ha validado",

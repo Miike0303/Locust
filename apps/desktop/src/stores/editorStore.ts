@@ -36,7 +36,7 @@ interface EditorStore {
   setTranslating: (v: boolean) => void;
   setJobSnapshot: (snapshot: TranslationJobSnapshot | null) => void;
   patchJobSnapshot: (patch: Partial<TranslationJobSnapshot>) => void;
-  startValidationWorklist: (ids: string[]) => void;
+  startValidationWorklist: (ids: string[], index?: number) => void;
   clearValidationWorklist: () => void;
   stepValidationWorklist: (delta: number) => void;
 }
@@ -63,15 +63,15 @@ export const useEditorStore = create<EditorStore>((set) => ({
     set((s) =>
       s.jobSnapshot ? { jobSnapshot: { ...s.jobSnapshot, ...patch } } : s,
     ),
-  startValidationWorklist: (ids) => {
+  startValidationWorklist: (ids, index = 0) => {
     if (ids.length === 0) {
       set({ validationWorklist: null, validationWorklistIndex: 0 });
       return;
     }
     set({
       validationWorklist: ids,
-      validationWorklistIndex: 0,
-      selectedEntryId: ids[0],
+      validationWorklistIndex: index,
+      selectedEntryId: ids[index],
     });
   },
   clearValidationWorklist: () =>

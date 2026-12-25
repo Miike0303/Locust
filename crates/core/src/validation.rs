@@ -45,6 +45,9 @@ pub struct StoredValidationIssue {
     pub source: Option<String>,
     pub translation: Option<String>,
     pub file_path: Option<String>,
+    /// The row does not have this issue any more; it changed after the check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub solved: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -715,6 +718,50 @@ fn number_mismatch(source: &str, translation: &str) -> Option<(Vec<String>, Vec<
     let missing = difference(&source, &translation);
     let extra = difference(&translation, &source);
     (!missing.is_empty() || !extra.is_empty()).then_some((missing, extra))
+}
+
+/// Whether `entry` no longer has the `stored` kind of issue. False without a translation,
+/// when only the check of the whole project can tell, or for an unknown kind.
+pub(crate) fn is_solved(stored: &serde_json::Value, entry: &StringEntry) -> bool {
+    if entry.translation.as_deref().unwrap_or("").trim().is_empty() {
+        return false;
+    }
+    let kind = match serde_json::from_value::<ValidationKind>(stored.clone()) {
+        Err(_)
+        | Ok(
+            ValidationKind::InconsistentTranslation { .. }
+            | ValidationKind::InvalidInjectionProvenance { .. },
+        ) => return false,
+        Ok(ValidationKind::ExceedsBinarySlot { .. })
+            if entry
+                .metadata
+                .contains_key(crate::textasset_group::GROUP_ID_KEY) =>
+        {
+            return false
+        }
+        Ok(kind) => kind,
+    };
+    let one_of_many = matches!(
+        kind,
+        ValidationKind::MissingPlaceholder { .. } | ValidationKind::ExtraPlaceholder { .. }
+    );
+    let same = |issue: &ValidationIssue| {
+        if one_of_many {
+            serde_json::to_value(&issue.kind).is_ok_and(|kind| kind == *stored)
+        } else {
+            std::mem::discriminant(&issue.kind) == std::mem::discriminant(&kind)
+        }
+    };
+    // With these, other checks did not run.
+    let invalid = |issue: &ValidationIssue| {
+        matches!(
+            issue.kind,
+            ValidationKind::InvalidInjectionProvenance { .. } | ValidationKind::StaleTranslation
+        )
+    };
+    !Validator::validate_entry(entry)
+        .iter()
+        .any(|issue| same(issue) || invalid(issue))
 }
 
 impl Validator {

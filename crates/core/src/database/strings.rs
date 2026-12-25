@@ -2402,7 +2402,7 @@ fn raw_to_entry(
     Ok(entry)
 }
 
-fn read_entry(conn: &Connection, id: &str) -> Result<Option<StringEntry>> {
+pub(super) fn read_entry(conn: &Connection, id: &str) -> Result<Option<StringEntry>> {
     let mut stmt = conn.prepare(
         "SELECT id, source, translation, status, file_path, context, tags, metadata, char_limit, provider_used, created_at, translated_at, reviewed_at FROM strings WHERE id = ?1",
     )?;
