@@ -1097,6 +1097,23 @@ impl MultiLangInjector {
         } else {
             &selected
         };
+        refuse_output_inside_game(&selected, &output_dir)?;
+        // Known before the backup, which reads and writes the whole game.
+        let existing = destinations
+            .iter()
+            .find(|(_, dest)| std::fs::symlink_metadata(dest).is_ok());
+        if let Some((lang, dest)) = existing {
+            return Ok(MultiLangReport {
+                mode: OutputMode::Replace,
+                languages_processed: Vec::new(),
+                languages_failed: vec![((*lang).clone(), copy_exists(dest).to_string())],
+                backup_id: String::new(),
+                reports: HashMap::new(),
+                injected_roots: HashMap::new(),
+                recording_outcomes: HashMap::new(),
+            });
+        }
+        ensure_space_for_copy(&selected, &output_dir)?;
         // Keep the source generation stable from recovery preflight through
         // backup, copy, plugin dispatch and atomic provenance recording.
         let source_lock = crate::patch::GameLock::acquire(source_root)?;
@@ -1719,6 +1736,47 @@ fn ensure_replace_destination(output_dir: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn copy_exists(dest: &Path) -> LocustError {
+    LocustError::InjectionError(format!(
+        "output copy already exists: \"{}\"; choose a new output folder to preserve existing files",
+        dest.display()
+    ))
+}
+
+/// The nearest folder of `path` that exists.
+fn existing_ancestor(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let found = absolute.ancestors().find(|folder| folder.exists());
+    Ok(found.unwrap_or(&absolute).to_path_buf())
+}
+
+/// A copy inside the game would change the original, and would be part of its
+/// next backup and extraction. `game` is resolved; a single file has no inside.
+fn refuse_output_inside_game(game: &Path, output_dir: &Path) -> Result<()> {
+    let folder = existing_ancestor(output_dir)?;
+    if game.is_dir() && folder.canonicalize()?.starts_with(game) {
+        return Err(LocustError::InjectionError(
+            "the output folder is inside the game; choose a folder outside it".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_space_for_copy(game: &Path, output_dir: &Path) -> Result<()> {
+    let needed = WalkDir::new(game)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|entry| entry.ok()?.metadata().ok())
+        .filter(std::fs::Metadata::is_file)
+        .fold(0u64, |total, file| total.saturating_add(file.len()));
+    use crate::patch::diskspace::{check_space, volume_space};
+    match volume_space(&existing_ancestor(output_dir)?) {
+        // The smallest reserve: this copy is what the user wants the space for.
+        Some((free, _)) => check_space("the translated copy", needed, free, 0),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 fn copy_dir_for_inject(src: &Path, dst: &Path) -> Result<()> {
     let source = src.canonicalize()?;
@@ -1777,10 +1835,7 @@ fn copy_dir_for_inject_under_lock(
     // An existing output can contain junctions/hardlinks back to the original.
     // Reserve a fresh directory atomically instead of overwriting such a tree.
     if std::fs::symlink_metadata(dst).is_ok() {
-        return Err(LocustError::InjectionError(
-            "output copy already exists; choose a new output folder to preserve existing files"
-                .into(),
-        ));
+        return Err(copy_exists(dst));
     }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2971,6 +3026,87 @@ mod tests {
             Some(&dest),
             "Replace mode must report the per-language copy as the injected root"
         );
+    }
+
+    async fn replace_into(
+        injector: &MultiLangInjector,
+        game: &Path,
+        output: &Path,
+    ) -> Result<MultiLangReport> {
+        let (tx, _rx) = mpsc::channel(100);
+        let languages = vec!["es".to_string()];
+        let output = Some(output.to_path_buf());
+        injector
+            .inject(
+                game,
+                "contained",
+                OutputMode::Replace,
+                languages,
+                output,
+                tx,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_exists_is_refused_without_another_backup() {
+        let (_guards, injector, game_dir, output_dir) = setup_contained_injector();
+        let first = replace_into(&injector, &game_dir, &output_dir)
+            .await
+            .unwrap();
+        assert!(!first.backup_id.is_empty());
+        let copy = output_dir.join("mygame-es");
+        fs::write(copy.join("save.dat"), "my game").unwrap();
+
+        let second = replace_into(&injector, &game_dir, &output_dir)
+            .await
+            .unwrap();
+        assert!(second.languages_processed.is_empty());
+        let (lang, reason) = &second.languages_failed[0];
+        assert_eq!(lang, "es");
+        assert!(reason.contains("already exists"), "{reason}");
+        assert!(reason.contains("mygame-es"), "{reason}");
+        assert_eq!(second.backup_id, "");
+        assert_eq!(injector.backup_manager.list_backups().unwrap().len(), 1);
+        assert_eq!(
+            fs::read_to_string(copy.join("save.dat")).unwrap(),
+            "my game"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_inside_the_game_is_refused() {
+        let (_guards, injector, game_dir, _output_dir) = setup_contained_injector();
+        for output in [game_dir.clone(), game_dir.join("new").join("folder")] {
+            let error = replace_into(&injector, &game_dir, &output)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("inside the game"), "{error}");
+        }
+        assert!(!game_dir.join("mygame-es").exists());
+        assert!(!game_dir.join("new").exists());
+        assert!(injector.backup_manager.list_backups().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_copy_without_enough_free_space_is_refused_before_the_backup() {
+        use crate::patch::diskspace::ForcedSpace;
+        let (_guards, injector, game_dir, output_dir) = setup_contained_injector();
+        // The game has a few bytes, and no volume may be filled completely.
+        let forced = ForcedSpace::set(1 << 20, 10 << 30);
+        let error = replace_into(&injector, &game_dir, &output_dir.join("new"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not enough free disk space"), "{error}");
+        assert!(!output_dir.join("new").exists());
+        assert!(injector.backup_manager.list_backups().unwrap().is_empty());
+        drop(forced);
+        let report = replace_into(&injector, &game_dir, &output_dir)
+            .await
+            .unwrap();
+        assert_eq!(report.languages_processed, ["es"]);
     }
 
     #[tokio::test]

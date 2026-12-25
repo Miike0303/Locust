@@ -794,6 +794,16 @@ for (const locale of ["en", "es"] as const) {
 		]) check(`provider error: ${raw}`, expected);
 		check("provider error: Custom endpoint returned status 429 Too Many Requests: insufficient_quota", providerGuidance.rate[locale]);
 	});
+	test(`a refused translated copy is explained in ${locale}`, () => {
+		setLocale(locale);
+		const [inside, space] = locale === "es"
+			? ["La carpeta de salida está dentro del juego. Elija una carpeta fuera de él, por ejemplo la que contiene el juego.",
+				"No hay suficiente espacio libre en el disco: se necesitan 14.0 GB y hay 2.5 GB libres."]
+			: ["The output folder is inside the game. Choose a folder outside it, for example the one that contains the game.",
+				"There is not enough free disk space: 14.0 GB are needed and 2.5 GB are free."];
+		check("injection error: the output folder is inside the game; choose a folder outside it", inside);
+		check("patch error: not enough free disk space for the translated copy: 13958643712 bytes needed plus a 1073741824 byte reserve, but only 2684354560 bytes are free on the target volume", space);
+	});
 	test(`provider timeout and connections give local-server guidance in ${locale}`, () => {
 		setLocale(locale);
 		check(providerTimeout, providerGuidance.network[locale]);

@@ -682,6 +682,20 @@ test("en: inject activity details keep their existing English text", async () =>
   assert.equal(h.logs[0][2], "Added translation folders in /game\nStrings written: 3\nFailed: fr: raw failure");
 });
 
+for (const locale of ["en", "es"] as const) {
+  test(`${locale}: a copy that already exists is explained in the message and in the result`, async () => {
+    reset(locale, "replace");
+    const reason = 'injection error: output copy already exists: "/out/Game-es"; choose a new output folder to preserve existing files';
+    injectExtra = { languages_processed: [], languages_failed: [["es", reason]], reports: {}, backup_id: "" };
+    await runInject("replace");
+    const message = t("api.error.copyExists", { path: "/out/Game-es" });
+    assert.match(message, /Game-es/);
+    assert.ok(h.toasts.some(toast => String(toast[1]).includes(message)), JSON.stringify(h.toasts));
+    assert.ok(text(render()).includes(message));
+    assert.ok(String(h.logs[h.logs.length - 1][2]).includes(reason), "the log keeps the original text");
+  });
+}
+
 for (const mode of ["direct", "add", "replace"] as const) {
   test(`es: ${mode} inject activity details and result mode use the Spanish catalog`, async () => {
     reset("es", mode);

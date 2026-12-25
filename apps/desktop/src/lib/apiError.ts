@@ -92,6 +92,7 @@ const SINGLE_LINE_EXACT: Record<string, MessageKey> = {
 		"api.error.invalidTargetLanguageCode",
 	"injection error: Replace destination must be a direct child of output_dir":
 		"api.error.replaceOutputContainment",
+	"injection error: the output folder is inside the game; choose a folder outside it": "api.error.copyInsideGame",
 	"provider error: xAI session expired — run `locust auth grok` to log in again": "api.error.grokSessionExpired",
 	"provider error: provider request timeout: retry deadline exceeded": "api.error.providerConnection",
 	"provider error: the model declined to translate this batch": "api.error.providerDeclined",
@@ -251,6 +252,21 @@ function mapRecoveryDetails(body: string): string | null {
 	return null;
 }
 
+const COPY_EXISTS = /^injection error: output copy already exists: "([^"\r\n]+)"; choose a new output folder to preserve existing files$/;
+const DISK_SPACE = /^patch error: not enough free disk space for [^\r\n]+: ([0-9]+) bytes needed plus a ([0-9]+) byte reserve, but only ([0-9]+) bytes are free on the target volume$/;
+
+/** Reasons to refuse a translated copy. Only the folder of the copy and the sizes are shown. */
+function mapCopyRefusal(body: string): string | null {
+	const exists = COPY_EXISTS.exec(body);
+	if (exists) return t("api.error.copyExists", { path: exists[1] });
+	const space = DISK_SPACE.exec(body);
+	if (space) {
+		const gigabytes = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+		return t("api.error.diskSpace", { needed: gigabytes(Number(space[1]) + Number(space[2])), free: gigabytes(Number(space[3])) });
+	}
+	return null;
+}
+
 /** Owned provider status/amount/count shapes; never interpolate opaque diagnostics. */
 function mapProviderFailure(body: string): string | null {
 	if (/[\r\n\u2028\u2029]/.test(body)) return null;
@@ -292,7 +308,7 @@ function mapBody(body: string, originalBody: string): string | null {
 		return t("api.error.binarySlotCapacity", { count: capacity[1] });
 	}
 
-	const provider = mapProviderFailure(originalBody);
+	const provider = mapProviderFailure(originalBody) ?? mapCopyRefusal(originalBody);
 	if (provider) return provider;
 
 	if (getLocale() === "es") {
