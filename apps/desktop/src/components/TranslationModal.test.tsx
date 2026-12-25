@@ -132,6 +132,19 @@ for (const locale of ["en", "es"] as const) {
   });
 }
 
+test("the description of a game is not sent with another game", async () => {
+  const description = (tree: any) => find(tree, node => node.props?.id === "translation-gameContext");
+  let tree = render();
+  description(tree).props.onChange({ target: { value: "A school in Kyoto" } });
+  tree = render();
+  assert.equal(description(tree).props.value, "A school in Kyoto");
+  h.project = { ...project, path: "other", database_path: "other/project.db" };
+  tree = render();
+  assert.equal(description(tree).props.value, "");
+  await start(tree).props.onClick();
+  assert.ok(!JSON.stringify(h.calls[0]).includes("Kyoto"));
+});
+
 test("selected rows submit the captured IDs without file scope", async () => {
   const selectedIds = ["a", "b"];
   let tree = render({ selectedIds }); radio(tree, "selected").props.onChange();

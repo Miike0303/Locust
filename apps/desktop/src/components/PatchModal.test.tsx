@@ -17,7 +17,8 @@ const h = {
   t, a11y, values: [] as unknown[], cursor: 0,
   toasts: [] as unknown[][], logs: [] as unknown[][], apiLogs: [] as unknown[][],
   changed: 0,
-  runEffects: false, effectCursor: 0, effectDeps: [] as unknown[][], effects: [] as (() => void)[],
+  runEffects: false, effectCursor: 0, effectDeps: [] as unknown[][], effects: [] as (() => void | (() => void))[],
+  cleanups: [] as (() => void)[], unsubscribed: 0,
   pickerCalls: [] as any[], selectedDirectory: null as string | null,
   a11yOptions: null as null | { open: boolean; ownEscape?: boolean; onClose?: () => void },
   effect(fn: () => void, deps: unknown[]) {
@@ -56,7 +57,7 @@ const hooks = registerHooks({
         "../lib/i18n": `export const useT=()=>globalThis.__patchModal.t;`,
         "../stores/toastStore": `export const addToast=(...args)=>globalThis.__patchModal.toasts.push(args);`,
         "../stores/logStore": `export const addLog=(...args)=>globalThis.__patchModal.logs.push(args);`,
-        "../lib/ws": `export const subscribeToJob=(_id,handlers)=>{globalThis.__patchModal.jobHandlers=handlers;return ()=>{};};`,
+        "../lib/ws": `export const subscribeToJob=(_id,handlers)=>{globalThis.__patchModal.jobHandlers=handlers;return ()=>{globalThis.__patchModal.unsubscribed++;};};`,
         "../lib/modalA11y": `const h=globalThis.__patchModal;
           export const MODAL_BACKDROP_CLASS=h.a11y.MODAL_BACKDROP_CLASS;
           export const MODAL_HEADER_CLASS=h.a11y.MODAL_HEADER_CLASS;
@@ -587,10 +588,95 @@ for (const locale of ["en", "es"] as const) test(`${locale} Rollback is outlined
 async function flushEffects() {
   for (let i = 0; i < 8; i++) {
     render();
-    h.effects.splice(0).forEach(effect => effect());
+    for (const effect of h.effects.splice(0)) {
+      const cleanup = effect();
+      if (cleanup) h.cleanups.push(cleanup);
+    }
     await new Promise(resolve => setTimeout(resolve, 0));
   }
 }
+
+test("Pack starts empty for another game and keeps its fields for the same one", async () => {
+  reset("en");
+  h.values = []; h.runEffects = true; h.effectDeps = [];
+  const options = { defaultGamePath: "/game", initialTab: "pack" as const, allowPack: true };
+  renderOptions = options;
+  recordedRoot = "/game";
+  const values = () => nodes(render()).filter(node => node.type === "input").map(node => node.props.value);
+  const field = (label: string) => {
+    const box = nodes(render()).find(node => node.type === "label" && text(node).startsWith(label));
+    return nodes(box).find(node => node.type === "input");
+  };
+  try {
+    await flushEffects();
+    nodes(render()).find(node => node.type === "input" && node.props.placeholder === t("patch.outputPlaceholder"))
+      .props.onChange({ target: { value: "/first.zip" } });
+    field(t("patch.publish.rjCode")).props.onChange({ target: { value: "RJ123456" } });
+    field(t("patch.publish.gameVersion")).props.onChange({ target: { value: "1.2" } });
+    await button(t("patch.packBtn"), 1).props.onClick();
+    await flushEffects();
+    renderOptions = { ...options, open: false };
+    await flushEffects();
+    renderOptions = options;
+    await flushEffects();
+    for (const value of ["/first.zip", "RJ123456", "1.2"]) assert.ok(values().includes(value), `same game keeps ${value}`);
+    const summary = renderToStaticMarkup(render());
+
+    recordedRoot = "/other";
+    renderOptions = { ...options, defaultGamePath: "/other" };
+    await flushEffects();
+    for (const value of ["/first.zip", "RJ123456", "1.2"]) assert.ok(!values().includes(value), `another game drops ${value}`);
+    assert.ok(summary.includes("godot") && !renderToStaticMarkup(render()).includes("godot"), "the old result is gone");
+  } finally {
+    h.runEffects = false; h.effects = []; h.effectDeps = []; renderOptions = {};
+  }
+});
+
+test("Force and the last result do not pass to another game", async () => {
+  reset("en");
+  h.values = []; h.runEffects = true; h.effectDeps = [];
+  const options = { defaultGamePath: "/game", initialTab: "apply" as const, allowPack: true };
+  const checked = () => nodes(render()).filter(node => node.type === "input" && node.props.type === "checkbox" && node.props.checked);
+  try {
+    renderOptions = options;
+    await flushEffects();
+    await verifyAndInterrupt();
+    const before = checked().length;
+    for (const box of nodes(render()).filter(node => node.type === "input" && node.props.type === "checkbox" && !node.props.checked)) {
+      box.props.onChange({ target: { checked: true } });
+    }
+    assert.ok(checked().length > before);
+    renderOptions = { ...options, defaultGamePath: "/other" };
+    await flushEffects();
+    assert.equal(checked().length, before);
+    assert.ok(!renderToStaticMarkup(render()).includes("verification retained"));
+  } finally {
+    h.runEffects = false; h.effects = []; h.effectDeps = []; renderOptions = {};
+  }
+});
+
+test("a patch job that is still running reports its end after the dialog is gone", async () => {
+  reset("en");
+  h.values = []; h.runEffects = true; h.effectDeps = []; h.cleanups = []; h.unsubscribed = 0;
+  renderOptions = { defaultGamePath: "/game", initialTab: "apply" as const };
+  try {
+    await flushEffects();
+    await verifyAndInterrupt();
+    await button(t("patch.applyBtn")).props.onClick();
+    h.cleanups.splice(0).forEach(cleanup => cleanup());
+    assert.equal(h.unsubscribed, 0, "leaving the page must not drop the job");
+    h.toasts = [];
+    h.jobHandlers!.onDone({ report: {
+      patch_id: "late", patch_version: "1", replaced: 2, added: 1,
+      baseline: "Pristine", dry_run: false, forced: false, user_edits_overwritten: [], messages: [],
+    } });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(h.toasts.length, 1);
+    assert.equal(h.unsubscribed, 1);
+  } finally {
+    h.runEffects = false; h.effects = []; h.effectDeps = []; renderOptions = {};
+  }
+});
 
 test("Pack includes the original hashes by default only when their backup is recorded", async () => {
   const box = () => nodes(render()).filter(node => node.type === "label" && text(node).startsWith(t("patch.pristine")))

@@ -119,6 +119,7 @@ export default function TranslationModal({
 		setScope("all");
 		setScopeFiles([]);
 		setPriorityFiles("");
+		setGameContext("");
 		setFailedIds([]);
 		lastStart.current = null;
 		receiptGeneration.current++;
