@@ -100,8 +100,9 @@ fn clip(text: &str) -> String {
     }
 }
 
-/// Lines of another event page of an RPG Maker map are another conversation. Its
-/// databases have no conversation at all.
+/// Rows of one file that are not one conversation: the event pages of an RPG Maker
+/// map (its databases have none at all), the scripts of an archive, and the passages
+/// of a SugarCube story, which are numbered as they were made and not as they are read.
 fn scene(row: &StringEntry) -> &str {
     let format = row.metadata.get(FORMAT_ID_METADATA_KEY);
     match row.id.find("#cmd_") {
@@ -112,7 +113,11 @@ fn scene(row: &StringEntry) -> &str {
         {
             &row.id
         }
-        None => "",
+        // A compiled Ren'Py script comes after the name of its archive.
+        None if row.file_path.extension().is_some_and(|ext| ext == "rpa") => {
+            row.id.rsplit_once('#').map_or("", |(script, _)| script)
+        }
+        None => row.id.split_once('#').map_or("", |(script, _)| script),
     }
 }
 
@@ -422,6 +427,57 @@ mod tests {
         );
         assert_eq!(window(&rows, "a.ks#2:text")["speaker"], "Akane");
         assert_eq!(window(&rows, "a.ks#4:text")["speaker"], "幸");
+    }
+
+    #[test]
+    fn a_window_stays_in_its_sugarcube_passage() {
+        let rows = [
+            ("passage_11#Cellar#0", "Rats"),
+            ("passage_12#Tower#0", "Wind"),
+            ("passage_12#Tower#1#f0", "Stairs"),
+            ("passage_13#Pier#0", "Boats"),
+        ]
+        .map(|(id, text)| {
+            let mut row = row(id, text, DIALOGUE_TAG);
+            row.file_path = "story.html".into(); // One file holds every passage.
+            row
+        });
+        assert_eq!(
+            window(&rows, &rows[1].id),
+            serde_json::json!({ "after": [{"source": "Stairs"}] })
+        );
+        assert_eq!(
+            window(&rows, &rows[2].id),
+            serde_json::json!({ "before": [{"source": "Wind"}] })
+        );
+        assert_eq!(window(&rows, &rows[0].id), serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_window_stays_in_its_script_of_an_archive() {
+        for (archive, ids) in [
+            ("scripts.rpa", ["a.rpy#8", "a.rpy#9", "b.rpy#2"]),
+            (
+                "scripts.rpa",
+                [
+                    "scripts.rpa#a.rpyc#s1",
+                    "scripts.rpa#a.rpyc#s2",
+                    "scripts.rpa#b.rpyc#s0",
+                ],
+            ),
+            ("data.xp3", ["a.ks#kag:8", "a.ks#kag:9", "b.ks#kag:2"]),
+        ] {
+            let rows = ids.map(|id| {
+                let mut row = row(id, id, DIALOGUE_TAG);
+                row.file_path = archive.into();
+                row
+            });
+            assert_eq!(
+                window(&rows, ids[1]),
+                serde_json::json!({ "before": [{"source": ids[0]}] })
+            );
+            assert_eq!(window(&rows, ids[2]), serde_json::Value::Null);
+        }
     }
 
     #[test]
