@@ -4,6 +4,7 @@ import clsx from "clsx";
 import type { StringEntry, StringStatus } from "../lib/api";
 import { encodedByteLen, getString, patchString } from "../lib/api";
 import { binaryBudgetHint } from "../lib/binaryBudget";
+import { refuseHeldEnter } from "../lib/hotkeyPolicy";
 import { useT } from "../lib/i18n";
 import { acknowledgeDraft, draftAlternatives, selectDraftAlternative, draftEntryKey, draftProjectKey, editDraft, loadLatestDraft, openDraft, restoreDraft, saveDraft, useDraftStore } from "../stores/draftStore";
 import { useProjectStore } from "../stores/projectStore";
@@ -146,6 +147,8 @@ export default function DetailPanel({
 	});
 
 	const handleStatusChange = async (status: StringStatus) => {
+		// The buttons are not disabled meanwhile: that would take their focus.
+		if (changingStatus) return;
 		const id = entry.id;
 		setChangingStatus(true);
 		try {
@@ -308,7 +311,8 @@ export default function DetailPanel({
 							<button
 								key={value}
 								aria-pressed={entry.status === value}
-								disabled={changingStatus}
+								aria-disabled={changingStatus}
+								onKeyDown={refuseHeldEnter}
 								onClick={() => handleStatusChange(value)}
 								className={clsx(
 									"px-2.5 py-0.5 rounded-full text-caption font-medium transition-colors",

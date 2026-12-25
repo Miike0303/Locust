@@ -2,6 +2,7 @@ import { formatObservedCost } from "../lib/translationCost";
 import { useQueueStore } from "../stores/queueStore";
 import { useEditorStore } from "../stores/editorStore";
 import { Loader2 } from "lucide-react";
+import ProgressBar from "./ProgressBar";
 import { wholePercent } from "../lib/percent";
 import { useT, type TranslateFn } from "../lib/i18n";
 
@@ -41,12 +42,7 @@ export default function BottomBar() {
 				{progress.projectName}
 			</span>
 
-			<div className="flex-1 max-w-64 h-2 bg-border rounded-full overflow-hidden">
-				<div
-					className="h-full bg-accent rounded-full transition-all duration-300"
-					style={{ width: `${percent}%` }}
-				/>
-			</div>
+			<ProgressBar label={progress.projectName} percent={percent} className="flex-1 max-w-64 h-2" />
 
 			<span className="text-text-muted tabular-nums shrink-0">
 				{progress.completed}/{progress.total} · {percent}%

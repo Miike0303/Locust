@@ -87,6 +87,7 @@ export default function ActivityLog() {
 					<button
 						key={f}
 						type="button"
+						aria-pressed={filter === f}
 						onClick={() => setFilter(f)}
 						className={clsx(
 							"px-3 py-1 rounded-full text-caption font-medium transition-colors capitalize focus:outline-none focus:ring-2 focus:ring-accent-fg",
@@ -97,7 +98,7 @@ export default function ActivityLog() {
 					>
 						{t(`log.${f}`)}
 						{f !== "all" && (
-							<span className="ml-1 opacity-60">
+							<span className="ml-1">
 								({entries.filter((e) => e.level === f).length})
 							</span>
 						)}
@@ -127,6 +128,7 @@ export default function ActivityLog() {
 								/>
 								<div className="flex-1 min-w-0">
 									<div className="text-body leading-snug text-text">
+										<span className="sr-only">{t(`log.${entry.level}`)}: </span>
 										{entry.message}
 									</div>
 									<div className="flex gap-2 mt-0.5 text-caption text-text-muted">

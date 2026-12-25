@@ -238,7 +238,7 @@ for (const scenario of ["translation", "status", "filtered removal", "five rapid
           drafts.editDraft(drafts.draftEntryKey(scope, row.id), `After ${row.id}`, row.translation);
           // Enter editing through the actual button, then blur its textarea.
           h.cursor = 0;
-          nodes(cell.type(cell.props)).find(node => node.props?.["aria-label"] === t("table.editTranslation"))!.props.onClick({ stopPropagation() {} });
+          nodes(cell.type(cell.props)).find(node => node.props?.["aria-label"]?.startsWith(`${t("table.editTranslation")}: `))!.props.onClick({ stopPropagation() {} });
           h.cursor = 0;
           await nodes(cell.type(cell.props)).find(node => node.type === "textarea")!.props.onBlur();
         }
@@ -262,6 +262,28 @@ for (const scenario of ["translation", "status", "filtered removal", "five rapid
 test("the four measured cases together remove at least 30 percent of refetch requests", () => {
   assert.equal(measured.length, 4);
   assert.ok(measured.reduce((sum, count) => sum + count, 0) <= Object.values(baseline).reduce((sum, count) => sum + count, 0) * 0.7);
+});
+
+test("a second press of a status button does nothing while the first one is written", async () => {
+  const refresh = reset({ limit: 2, offset: 0 });
+  h.states = [];
+  const render = () => {
+    h.cursor = 0;
+    return DetailPanel({ projectKey: scope, entry: structuredClone(h.rows[0]), onRefetch: refresh, onClose() {} });
+  };
+  let release!: () => void;
+  h.writeGate = new Promise<void>(resolve => { release = resolve; });
+  const first = statusButton(render(), "approved").props.onClick();
+  try {
+    const second = statusButton(render(), "reviewed");
+    assert.equal(second.props["aria-disabled"], true);
+    assert.ok(!second.props.disabled, "the button keeps the focus");
+    await second.props.onClick();
+  } finally { h.writeGate = null; release(); }
+  await first;
+  await settle();
+  assert.equal(h.rows[0].status, "approved");
+  assert.equal(h.history.get("row-0")!.length, 1);
 });
 
 test("a status change removes a filtered row, refills its page, and stales only related inactive pages", async () => {

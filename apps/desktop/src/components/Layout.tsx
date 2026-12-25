@@ -95,6 +95,8 @@ export default function Layout() {
 			i.status === "extracting",
 	).length;
 
+	const queueLabel = queueCount > 0 ? `${t("nav.queue")}: ${queueCount}` : t("nav.queue");
+	const logLabel = unreadErrors > 0 ? t("nav.activityLogErrors", { count: unreadErrors }) : t("nav.activityLog");
 	return (
 		<div className="flex h-screen">
 			<aside className="w-60 data-[collapsed=true]:w-16 shrink-0 flex flex-col bg-surface-muted dark:bg-surface border-r border-border" data-collapsed={collapsed}>
@@ -146,8 +148,8 @@ export default function Layout() {
 				<div className={clsx("border-t border-border space-y-2", collapsed ? "p-2" : "p-4")}>
 					<button
 						onClick={() => setQueueOpen(true)}
-						title={t("nav.queue")}
-						aria-label={t("nav.queue")}
+						title={queueLabel}
+						aria-label={queueLabel}
 						className={clsx(
 							utilityClass,
 							queueRunning
@@ -157,7 +159,7 @@ export default function Layout() {
 					>
 						<ListOrdered size={14} aria-hidden="true" />
 						{!collapsed && t("nav.queue")}
-						{tooltip(t("nav.queue"))}
+						{tooltip(queueLabel)}
 						{queueCount > 0 && (
 							<span className={clsx(badgePosition, "px-1.5 py-0.5 rounded-full text-caption font-medium bg-accent-muted text-accent-fg")}>
 								{queueCount}
@@ -166,13 +168,13 @@ export default function Layout() {
 					</button>
 					<button
 						onClick={() => setLogOpen(!logOpen)}
-						title={t("nav.activityLog")}
-						aria-label={t("nav.activityLog")}
+						title={logLabel}
+						aria-label={logLabel}
 						className={mutedUtilityClass}
 					>
 						<ScrollText size={14} aria-hidden="true" />
 						{!collapsed && t("nav.activityLog")}
-						{tooltip(t("nav.activityLog"))}
+						{tooltip(logLabel)}
 						{unreadErrors > 0 && (
 							<span className={clsx(badgePosition, "px-1.5 py-0.5 rounded-full text-caption font-medium bg-danger-muted text-danger")}>
 								{unreadErrors}

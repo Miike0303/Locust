@@ -219,15 +219,15 @@ export default function GrokSubCard({
             onClick={onTest}
             className="px-3 py-2 border border-border bg-surface-muted hover:bg-surface text-text rounded-md text-body font-medium"
           >
-            {testing ? <Loader size={14} className="animate-spin" /> : t("settings.providers.testConnection")}
+            {testing ? <span className="flex items-center gap-1.5"><Loader size={14} className="animate-spin" /> {t("settings.providers.testing")}</span> : t("settings.providers.testConnection")}
           </button>
         )}
-        {testResult && (
+        <div role="status" className="min-w-0">{testResult && (
           <span className={clsx("flex items-center gap-1 text-body break-words", testResult.ok ? "text-success" : "text-danger")}>
             {testResult.ok ? <CheckCircle size={14} /> : <XCircle size={14} />}
             {testResult.ok ? t("settings.providers.connected") : testResult.message.slice(0, 60)}
           </span>
-        )}
+        )}</div>
       </div>
     </div>
   );

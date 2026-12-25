@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Download, CheckCircle, AlertCircle } from "lucide-react";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { t as translateStandalone, useT } from "../lib/i18n";
+import ProgressBar from "./ProgressBar";
 import { getActiveJobs } from "../lib/api";
 import { addLog } from "../stores/logStore";
 
@@ -265,12 +266,7 @@ export default function UpdateChecker() {
       {state.kind === "downloading" && (
         <div className="bg-surface text-text border border-border rounded-lg shadow-xl p-4">
           <div className="text-body font-semibold mb-2">{t("update.downloading")}</div>
-          <div className="w-full bg-border rounded-full h-2">
-            <div
-              className="bg-accent h-2 rounded-full transition-all"
-              style={{ width: `${state.progress}%` }}
-            />
-          </div>
+          <ProgressBar label={t("update.downloading")} percent={state.progress} className="w-full h-2" />
           <div className="text-caption text-text-muted mt-1">
             {state.progress.toFixed(0)}%
           </div>

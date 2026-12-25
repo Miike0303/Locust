@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useId } from "react";
 import {
 	useModalA11y,
 	MODAL_BACKDROP_CLASS,
@@ -38,12 +38,11 @@ export default function ConfirmDialog({
 	const t = useT();
 	const resolvedConfirm = confirmLabel ?? t("common.confirm");
 	const resolvedCancel = cancelLabel ?? t("common.cancel");
-	const confirmRef = useRef<HTMLButtonElement>(null);
+	const messageId = useId();
 	const { dialogRef, dialogProps, titleProps } = useModalA11y({
 		open,
 		onClose: onCancel,
 		ownEscape: true,
-		initialFocusRef: destructive ? confirmRef : undefined,
 	});
 
 	if (!open) return null;
@@ -53,6 +52,7 @@ export default function ConfirmDialog({
 			<div
 				ref={dialogRef}
 				{...dialogProps}
+				aria-describedby={messageId}
 				className={modalPanelClass("max-w-sm")}
 				onClick={(e) => e.stopPropagation()}
 			>
@@ -62,7 +62,7 @@ export default function ConfirmDialog({
 					</h2>
 				</header>
 				<div className={`${MODAL_BODY_CLASS} px-5 pb-4`}>
-					<p className="text-body text-text-muted whitespace-pre-wrap">
+					<p id={messageId} className="text-body text-text-muted whitespace-pre-wrap">
 						{message}
 					</p>
 				</div>
@@ -75,7 +75,6 @@ export default function ConfirmDialog({
 						{resolvedCancel}
 					</button>
 					<button
-						ref={confirmRef}
 						type="button"
 						onClick={onConfirm}
 						className={`px-4 py-2 text-body font-medium rounded ${destructive

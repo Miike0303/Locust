@@ -522,7 +522,7 @@ export default function InjectModal({
 						)}
 
 						<div>
-							<label className="text-body font-medium">
+							<div id="inject-languages" className="text-body font-medium">
 								{t("inject.languages")}
 								{mode === "direct" && (
 									<span className="font-normal text-text-muted">
@@ -530,8 +530,8 @@ export default function InjectModal({
 										{t("inject.recordingKey")}
 									</span>
 								)}
-							</label>
-							<div className="mt-1 grid grid-cols-3 gap-2 p-2 border border-border rounded bg-surface-muted">
+							</div>
+							<div role="radiogroup" aria-labelledby="inject-languages" className="mt-1 grid grid-cols-3 gap-2 p-2 border border-border rounded bg-surface-muted">
 								{languageOptions(selectedLangs[0] ?? "").map((l) => (
 									<label
 										key={l.code}
@@ -563,11 +563,12 @@ export default function InjectModal({
 
 						{mode === "replace" && (
 							<div>
-								<label className="text-body font-medium">
+								<label htmlFor="inject-output-folder" className="text-body font-medium">
 									{t("inject.outputFolder")} <span className="text-danger">*</span>
 								</label>
 								<div className="flex gap-2 mt-1">
 									<input
+										id="inject-output-folder"
 										value={outputDir}
 										onChange={(e) => setOutputDir(e.target.value)}
 										placeholder={t("inject.outputPlaceholder")}
@@ -645,10 +646,11 @@ export default function InjectModal({
 								</label>
 								{selectedLangs.length === 1 && (
 									<div>
-										<label className="text-caption font-medium text-text-muted">
+										<label htmlFor="inject-menu-label" className="text-caption font-medium text-text-muted">
 											{t("inject.menuLabel")}
 										</label>
 										<input
+											id="inject-menu-label"
 											type="text"
 											value={regLabelFor(selectedLangs[0])}
 											onChange={(e) => setRegLabelAndRemember(selectedLangs[0], e.target.value)}
@@ -870,10 +872,11 @@ export default function InjectModal({
 								</p>
 								{selectedLangs.length === 1 && (
 									<div>
-										<label className="text-caption font-medium text-accent-fg">
+										<label htmlFor="inject-register-label" className="text-caption font-medium text-accent-fg">
 											{t("inject.menuLabel")}
 										</label>
 										<input
+											id="inject-register-label"
 											type="text"
 											value={regLabelFor(selectedLangs[0])}
 											onChange={(e) => setRegLabelAndRemember(selectedLangs[0], e.target.value)}

@@ -188,16 +188,15 @@ export default function ProvidersSection() {
           <div className="flex flex-wrap items-center gap-3">
             <button type="button" onClick={() => handleTest(p.id)} data-provider-test={p.id}
               disabled={!!testing[p.id]} aria-busy={!!testing[p.id]}
-              aria-label={testing[p.id] ? t("settings.providers.testConnection") : undefined}
               className="px-3 py-2 border border-border bg-surface-muted hover:bg-surface text-text rounded-md text-body font-medium disabled:opacity-60 disabled:cursor-wait">
-              {testing[p.id] ? <Loader size={14} className="animate-spin" /> : t("settings.providers.testConnection")}
+              {testing[p.id] ? <span className="flex items-center gap-1.5"><Loader size={14} className="animate-spin" /> {t("settings.providers.testing")}</span> : t("settings.providers.testConnection")}
             </button>
-            {results[p.id] && (
+            <div role="status" className="min-w-0">{results[p.id] && (
               <span className={clsx("flex min-w-0 items-center gap-1 text-body break-words", results[p.id].ok ? "text-success" : "text-danger")}>
                 {results[p.id].ok ? <CheckCircle size={14} className="shrink-0" /> : <XCircle size={14} className="shrink-0" />}
                 <span className="min-w-0 break-words">{results[p.id].ok ? t("settings.providers.connected") : results[p.id].message}</span>
               </span>
-            )}
+            )}</div>
           </div>
         </div>
         );

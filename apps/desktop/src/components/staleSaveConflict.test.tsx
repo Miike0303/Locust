@@ -100,7 +100,7 @@ test("memory Use edits the existing draft without saving and ignores stale proje
 async function editAndSave(kind: string) {
   let tree = render(kind);
   if (kind === "inline") {
-    nodes(tree).find(n => n.type === "button" && n.props["aria-label"] === t("table.editTranslation")).props.onClick({ stopPropagation() {} });
+    nodes(tree).find(n => n.type === "button" && n.props["aria-label"]?.startsWith(t("table.editTranslation"))).props.onClick({ stopPropagation() {} });
     tree = render(kind);
   }
   const textarea = nodes(tree).find(n => n.type === "textarea");
@@ -164,7 +164,7 @@ for (const kind of ["detail", "inline"]) {
 test("inline: cancelling a further edit does not disable explicit Overwrite", async () => {
   reset();
   await editAndSave("inline");
-  nodes(render("inline")).find(n => n.type === "button" && n.props["aria-label"] === t("table.editTranslation")).props.onClick({ stopPropagation() {} });
+  nodes(render("inline")).find(n => n.type === "button" && n.props["aria-label"]?.startsWith(t("table.editTranslation"))).props.onClick({ stopPropagation() {} });
   const textarea = nodes(render("inline")).find(n => n.type === "textarea");
   textarea.props.onChange({ target: { value: "Further edit to cancel" } });
   let focused = 0, prevented = false, stopped = false;

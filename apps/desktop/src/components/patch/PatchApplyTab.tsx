@@ -7,6 +7,7 @@ import {
 	type PatchVerifyResult,
 } from "../../lib/api";
 import type { TranslateFn } from "../../lib/i18n";
+import ProgressBar from "../ProgressBar";
 import { patchVerificationSummary } from "../../lib/patchVerification";
 import { isHttpPatchUrl, patchSourceReady, resolvePatchSource } from "../../lib/patchSource";
 
@@ -205,23 +206,7 @@ export default function PatchApplyTab({
 									})}
 								</div>
 							)}
-							<div className="w-full bg-border rounded-full h-2">
-								<div
-									className="bg-accent h-2 rounded-full transition-all"
-									style={{
-										width: `${
-											applyProgress.total > 0
-												? Math.min(
-														100,
-														(applyProgress.current /
-															applyProgress.total) *
-															100,
-													)
-												: 0
-										}%`,
-									}}
-								/>
-							</div>
+							<ProgressBar label={t("common.progress")} percent={applyProgress.total > 0 ? (applyProgress.current / applyProgress.total) * 100 : 0} className="w-full h-2" />
 							<div className="text-caption tabular-nums">
 								{t("patch.progress.counts", {
 									current: applyProgress.current,

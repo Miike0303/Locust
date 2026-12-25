@@ -89,6 +89,11 @@ export function isEditableKeyboardTarget(target: KeyboardTargetLike | null): boo
   return ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName.toUpperCase());
 }
 
+/** For buttons that keep the focus after each press: a held Enter would press them again. */
+export function refuseHeldEnter(event: { key: string; repeat: boolean; preventDefault: () => void }): void {
+  if (event.key === "Enter" && event.repeat) event.preventDefault();
+}
+
 export function shouldHandleEscape({ overlayOpen, target }: HotkeyPolicyContext): boolean {
   return overlayOpen || !isEditableKeyboardTarget(target);
 }
