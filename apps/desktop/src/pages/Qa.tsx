@@ -91,12 +91,16 @@ function ProjectQa({ project, projectKey }: { project: ProjectInfo | null; proje
   };
   const run = useMutation({
     mutationKey: ["validation-run", projectKey],
-    mutationFn: validate,
-    onSuccess: async () => {
-      const completedAt = Date.now();
+    mutationFn: async () => {
+      // An edit that is saved during the check may not be part of it.
+      const began = Date.now();
+      await validate();
+      return began;
+    },
+    onSuccess: async (began) => {
       setView({ offset: 0 });
       await refresh();
-      qc.setQueryData(qaLastRunKey(projectKey), completedAt);
+      qc.setQueryData(qaLastRunKey(projectKey), began);
     },
   });
   const ignore = useMutation({

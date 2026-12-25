@@ -39,7 +39,7 @@ import {
 } from "../lib/workflowGuide";
 import { wholePercent } from "../lib/percent";
 import { useWorkflowCheck } from "../lib/useWorkflowCheck";
-import { openValidation, qaLastRunKey } from "../lib/qaDashboard";
+import { openValidation } from "../lib/qaDashboard";
 import { addToast } from "../stores/toastStore";
 import { addLog, useLogStore } from "../stores/logStore";
 import FilterBar from "../components/FilterBar";
@@ -207,9 +207,6 @@ export default function Editor() {
 			if (!res.fonts) {
 				res.fonts = [];
 			}
-			const completedAt = Date.now();
-			await queryClient.invalidateQueries({ queryKey: ["validation-summary", projectKey] });
-			queryClient.setQueryData(qaLastRunKey(projectKey), completedAt);
 			setValidationResult(res);
 			setShowValidationModal(true);
 

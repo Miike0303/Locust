@@ -173,6 +173,24 @@ test("cancelled choice aborts only that queue item and is not reported as all co
   assert.ok(!h.toasts.some(([, message]) => message === t("queue.toast.allDone")));
 });
 
+test("a game that is added while the queue runs has its turn", async () => {
+  h.preflight = { kind: "extract" };
+  queue.getState().addItem("/fixture/first");
+  queue.getState().addItem("/fixture/mistake");
+  let last = true;
+  h.onOpen = async path => {
+    if (path === "/fixture/first") {
+      queue.getState().addItem("/fixture/second");
+      queue.getState().removeItem(queue.getState().items.find(item => item.projectPath === "/fixture/mistake")!.id);
+    }
+    if (path === "/fixture/second" && last) { last = false; queue.getState().addItem("/fixture/third"); }
+  };
+  await queue.getState().startQueue();
+  assert.deepEqual(h.openedPaths, ["/fixture/first", "/fixture/second", "/fixture/third"]);
+  assert.deepEqual(queue.getState().items.map(item => item.status), ["done", "done", "done"]);
+  assert.deepEqual(h.toasts.filter(([, message]) => message === t("queue.toast.allDone")).length, 1);
+});
+
 test("plain queued folder still extracts and translates without a choice", async () => {
   h.preflight = { kind: "extract" };
   queue.getState().addItem("/fixture/game");

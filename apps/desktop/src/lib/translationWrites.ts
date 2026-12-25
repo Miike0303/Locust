@@ -32,3 +32,19 @@ export async function trackTranslationWrite<T>(
   if (changed(result)) recordTranslationWrite(projectKey);
   return result;
 }
+
+/** Call it before a check. The result records that the open project was checked. */
+export function trackValidation(): () => Promise<void> {
+  const key = translationWriteProjectKey();
+  // An edit that is saved during the check may not be part of it.
+  const began = Date.now();
+  return async () => {
+    if (!key) return;
+    // The results from before must never appear with the time of this check.
+    const results = [["validation-issues", key], ["validation-summary", key]];
+    for (const queryKey of results) queryClient.removeQueries({ queryKey, type: "inactive" });
+    await Promise.all(results.map(queryKey => queryClient.invalidateQueries({ queryKey })));
+    queryClient.setQueryDefaults(qaLastRunKey(key), { gcTime: Infinity });
+    queryClient.setQueryData(qaLastRunKey(key), began);
+  };
+}

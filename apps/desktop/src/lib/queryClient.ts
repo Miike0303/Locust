@@ -22,6 +22,7 @@ function projectDataQueries(projectKey: string): QueryFilters {
         case "validation-issues":
         case "validation-summary":
         case "string-history":
+        case "speakers":
           return queryKey[1] === projectKey;
         default:
           return false;

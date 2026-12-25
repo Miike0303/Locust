@@ -213,8 +213,12 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
       finally { activeOpening = null; }
     }
 
-    for (let idx = 0; idx < pending.length; idx++) {
-      if (get().cancelRequested) break;
+    for (let idx = 0; ; idx++) {
+      // A game can be added while the queue runs.
+      const known = new Set(pending.map((item) => item.id));
+      pending.push(...get().items.filter((item) => item.status === "pending" && !known.has(item.id)));
+      if (idx >= pending.length || get().cancelRequested) break;
+      if (!get().items.some((item) => item.id === pending[idx].id)) continue; // Removed meanwhile.
 
       const item = pending[idx];
       const updateItem = (patch: Partial<QueueItem>) => patchQueueItem(item.id, patch);
