@@ -213,6 +213,10 @@ fn character_display_name_rows_are_literal_path_stable_and_keep_existing_timelin
             f.rows[0].id,
             "godot-dialogic:v1:[\"game.pck\",\"res://main.dtl\",0,\"text\",0,\"greet\"]"
         );
+        for row in &f.rows[..3] {
+            let choice = row.metadata["godot_dialogic"]["kind"] == "choice";
+            assert_eq!(row.tags, [if choice { "choice" } else { "dialogue" }]);
+        }
         for row in &f.rows[3..] {
             assert_eq!(row.source, "The Wanderer");
             assert_eq!(row.tags, ["actor_name", "speaker"]);

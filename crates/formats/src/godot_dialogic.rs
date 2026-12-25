@@ -179,6 +179,11 @@ impl Locator {
             "{} — {member}",
             span.speaker.as_deref().unwrap_or("Narration/choice")
         ));
+        row.tags = vec![match span.kind {
+            SpanKind::Text | SpanKind::TextContinued => "dialogue",
+            SpanKind::Choice => "choice",
+        }
+        .into()];
         row.metadata
             .insert(LOCATOR_KEY.into(), serde_json::to_value(locator)?);
         Ok(row)
