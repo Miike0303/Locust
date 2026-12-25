@@ -121,13 +121,13 @@ pub fn unencodable_translation_issue(entry: &StringEntry) -> Option<ValidationIs
 }
 
 /// The same diagnosis for the engines that leave out the texts that Shift-JIS lacks
-/// (no ñ, á, ¿) and write the others: Wolf RPG and GsWin.
+/// (no ñ, á, ¿) and write the others: Wolf RPG, GsWin and NScripter.
 fn shift_jis_skip_issue(entry: &StringEntry) -> Option<ValidationIssue> {
     let translation = entry.translation.as_deref()?;
     let is =
         |key: &str, value: &str| entry.metadata.get(key).and_then(|v| v.as_str()) == Some(value);
     let slot = is("binary_slot", "sjis");
-    if !slot && !is("format_id", "gswin") {
+    if !slot && !is("format_id", "gswin") && !is("format_id", "nscripter") {
         return None;
     }
     let (bytes, _, unmappable) = encoding_rs::SHIFT_JIS.encode(translation);
@@ -1244,6 +1244,8 @@ mod tests {
         assert_eq!(issues("wolf-rpg", Some("sjis"), "100¥"), 1);
         assert_eq!(issues("gswin", None, "Buenos días"), 1);
         assert_eq!(issues("gswin", None, "はい"), 0);
+        assert_eq!(issues("nscripter", None, "¿Vamos?"), 1);
+        assert_eq!(issues("nscripter", None, "Vamos"), 0);
         assert_eq!(issues("unity", Some("utf8"), "¿Vamos?"), 0);
         assert_eq!(issues("renpy", None, "¿Vamos?"), 0);
     }
