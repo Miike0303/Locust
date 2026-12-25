@@ -3,6 +3,7 @@ import { IS_TAURI } from "./runtime";
 import { refreshGameState } from "./queryClient";
 import { invoke } from "@tauri-apps/api/core";
 import { addLog } from "../stores/logStore";
+import { useProjectStore } from "../stores/projectStore";
 import { t } from "./i18n";
 import { ApiError, isMalformedPoStringError, normalizeProviderHealth, type ProviderHealthPayload } from "./apiError";
 import { mergeRequestInit } from "./requestInit";
@@ -57,11 +58,24 @@ function unreachableBackend(base: string, path: string): Error {
   return new Error(msg);
 }
 
+/** Requests that change the open project, or its game with the texts of it. */
+const CHANGES_PROJECT = /^\/(strings|validat|translate\/start$|inject$|register-lang$|import|memory|pivot$)/;
+
+/** Another browser tab can open another project in the same server, which then refuses these. */
+function inThisProject(path: string, options?: RequestInit) {
+  const init = mergeRequestInit(options);
+  const database = useProjectStore.getState().project?.database_path;
+  if (!IS_TAURI && database && options?.method && CHANGES_PROJECT.test(path)) {
+    init.headers.set("X-Locust-Database", encodeURIComponent(database));
+  }
+  return init;
+}
+
 async function request<T>(path: string, options?: RequestInit, quietStatus?: number): Promise<T> {
   const base = await baseUrl();
   let res: Response;
   try {
-    res = await fetch(`${base}${path}`, mergeRequestInit(options));
+    res = await fetch(`${base}${path}`, inThisProject(path, options));
   } catch (error) {
     if (options?.signal?.aborted) throw error;
     throw unreachableBackend(base, path);

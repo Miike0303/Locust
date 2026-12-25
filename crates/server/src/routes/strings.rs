@@ -290,6 +290,37 @@ mod tests {
     use std::path::PathBuf;
 
     #[tokio::test]
+    async fn a_change_for_the_project_of_another_tab_is_refused() {
+        let (url, _h, state) = setup_with_state().await;
+        mark_project_open(&state).await;
+        let row = StringEntry::new("row", "Hello", PathBuf::from("f.json"));
+        state.db.save_entries(&[row]).unwrap();
+        let edit = |database: &str| {
+            client()
+                .patch(format!("{url}/api/strings/row"))
+                .header("X-Locust-Database", database)
+                .json(&serde_json::json!({ "translation": "Hola", "expected_translation": null }))
+        };
+        let response = edit("C%3A%5Cother.db").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.text().await.unwrap(),
+            "another project was opened in another window; nothing was changed"
+        );
+        let saved = state.db.get_entry("row").unwrap().unwrap();
+        assert_eq!(saved.translation, None);
+
+        let path = state.db.path();
+        let own = crate::encode_uri_component(path.to_str().unwrap());
+        let response = edit(&own).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            crate::encode_uri_component("C:\\año (1).db"),
+            "C%3A%5Ca%C3%B1o%20(1).db"
+        );
+    }
+
+    #[tokio::test]
     async fn string_history_returns_newest_first_and_empty_for_unchanged_entry() {
         let (url, _h, state) = setup_with_state().await;
         mark_project_open(&state).await;
