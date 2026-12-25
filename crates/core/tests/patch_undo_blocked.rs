@@ -164,11 +164,70 @@ fn an_undo_goes_on_when_the_files_are_the_original_ones_gone_or_compiled_again()
         fs::write(root.join(name), b"orig").unwrap();
     }
     apply(root, &patch(root, &files), ApplyOptions::default(), |_| {}).unwrap();
+    fs::write(root.join("story.rpy"), b"script").unwrap();
     // An earlier undo stopped after the first file, and Ren'Py wrote its own again.
     fs::write(root.join("story.txt"), b"orig").unwrap();
     fs::remove_file(root.join("app/data.txt")).unwrap();
     fs::write(root.join("story.rpyc"), b"compiled by the game").unwrap();
     rollback(root, RollbackOptions::default()).unwrap();
+    for (name, _) in files {
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"orig", "{name}");
+    }
+}
+
+#[test]
+fn a_compiled_script_without_its_source_is_a_file_like_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("story.rpyc"), b"orig").unwrap();
+    let zip = patch(root, &[("story.rpyc", ORIG)]);
+    apply(root, &zip, ApplyOptions::default(), |_| {}).unwrap();
+    fs::write(root.join("story.rpyc"), b"version 2").unwrap();
+    let error = rollback(root, RollbackOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("story.rpyc"), "{error}");
+    assert_eq!(fs::read(root.join("story.rpyc")).unwrap(), b"version 2");
+}
+
+/// The undo deletes what the patch added before it restores the rest.
+#[test]
+fn an_undo_that_was_cut_goes_on_after_the_added_script_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("story.rpyc"), b"orig").unwrap();
+    let zip = patch(root, &[("story.rpyc", ORIG), ("story.rpy", None)]);
+    apply(root, &zip, ApplyOptions::default(), |_| {}).unwrap();
+    fs::write(root.join("story.rpyc"), b"compiled by the game").unwrap();
+    fs::remove_file(root.join("story.rpy")).unwrap();
+    rollback(root, RollbackOptions::default()).unwrap();
+    assert_eq!(fs::read(root.join("story.rpyc")).unwrap(), b"orig");
+}
+
+/// A launcher can repair or update the game after an install that did not end.
+#[test]
+fn an_undo_of_an_interrupted_install_asks_for_updated_files_too() {
+    let files = [("a.txt", ORIG), ("b.txt", ORIG), ("c.txt", ORIG)];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, _) in files {
+        fs::write(root.join(name), b"orig").unwrap();
+    }
+    let zip = patch(root, &files);
+    let interrupted = std::panic::catch_unwind(|| {
+        apply(root, &zip, ApplyOptions::default(), |progress| {
+            if progress.phase == "write" && progress.current == 2 {
+                panic!("simulated interruption");
+            }
+        })
+    });
+    assert!(interrupted.is_err());
+    fs::write(root.join("a.txt"), b"version 2").unwrap();
+    for run in [preview_rollback, rollback] {
+        let error = run(root, RollbackOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("a.txt"), "{error}");
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"version 2");
+    }
+    let report = rollback(root, FORCE).unwrap();
+    assert!(report.messages.iter().any(|text| text.contains("a.txt")));
     for (name, _) in files {
         assert_eq!(fs::read(root.join(name)).unwrap(), b"orig", "{name}");
     }
