@@ -16,6 +16,7 @@ import {
   hasUncertainWorkflowWrite,
   parseFastWorkflowReceipt,
   readFastWorkflowReceipt,
+  restartOptions,
   runFastWorkflow,
   writeFastWorkflowReceipt,
   type FastWorkflowAdapter,
@@ -505,7 +506,8 @@ const hooks = registerHooks({
 const { fastWorkflowAdapter, useFastWorkflowStore } = await import("../stores/fastWorkflowStore");
 transport.workflowStore = useFastWorkflowStore;
 const { setLocale, t } = await import("./i18n");
-const { default: FastWorkflowModal, FastWorkflowView } = await import("../components/FastWorkflowModal");
+const { ApiError, localizeApiError } = await import("./apiError");
+const { default: FastWorkflowModal, FastWorkflowView, initialOptions } = await import("../components/FastWorkflowModal");
 after(() => { setLocale("en"); hooks.deregister(); Reflect.deleteProperty(globalThis, "__fastWorkflowTransport"); });
 for (const locale of ["en", "es"] as const) {
   test(`${locale}: stage view shows pending, running, done, failed and skipped states with live progress`, () => {
@@ -980,7 +982,7 @@ test("an undispatched inject preflight revalidates changed content and retains i
   assert.equal(stage(result, "inject").status, "pending");
   assert.equal(stage(result, "inject").startedAt, 200);
   assert.deepEqual(stage(result, "inject").result, stage(receipt, "inject").result);
-  assert.ok(hasUncertainWorkflowWrite(result));
+  assert.equal(hasUncertainWorkflowWrite(result), false, "no write was ever sent");
   assert.ok(parseFastWorkflowReceipt(JSON.stringify(result)));
   assert.ok(!transport.calls.some(([name]) => ["inject", "patchPack"].includes(name)));
 });
@@ -1110,6 +1112,72 @@ for (const report of [
     assert.equal(hasUncertainWorkflowWrite(result), true);
   });
 }
+
+function replaceReceipt() {
+  const receipt = directReceipt("inject");
+  receipt.options.injectMode = "replace";
+  receipt.options.outputDir = "C:/translated-copy";
+  receipt.optionsHash = fastWorkflowOptionsHash(receipt.options);
+  return receipt;
+}
+
+const copyExists = 'injection error: output copy already exists: "C:/translated-copy/fixture-es"; choose a new output folder to preserve existing files';
+const noSpace = "patch error: not enough free disk space for the translated copy: 100 bytes needed plus a 10 byte reserve, but only 5 bytes are free on the target volume";
+const insideGame = "500: injection error: the output folder is inside the game; choose a folder outside it";
+for (const [label, respond, reason] of [
+  ["reported", () => ({ mode: "replace", languages_processed: [], languages_failed: [["es", copyExists]], backup_id: "", reports: {} }), () => copyExists],
+  ["full disk", () => { throw new ApiError(noSpace); }, () => localizeApiError(noSpace)],
+  ["inside the game", () => { throw new ApiError(insideGame); }, () => localizeApiError(insideGame)],
+] as const) {
+  test(`a refused copy (${label}) says why and lets the user change the options`, async () => {
+    resetTransport();
+    transport.responses.inject = respond;
+    const { result } = await run(replaceReceipt(), fastWorkflowAdapter);
+    assert.equal(result.status, "failed");
+    assert.equal(result.error, reason());
+    assert.equal(hasUncertainWorkflowWrite(result), false);
+    assert.ok(parseFastWorkflowReceipt(JSON.stringify(result)));
+    transport.responses.inject = { mode: "replace", languages_processed: ["es"], languages_failed: [], backup_id: "backup", strings_written: 4, reports: {}, injected_roots: { es: "C:/translated-copy/fixture-es" } };
+    transport.responses.getPatchRecordings = { languages: ["es"], roots: { es: "C:/translated-copy/fixture-es" } };
+    transport.responses.patchPack = { output_path: options.patchOutputPath, patch_id: "packed-id", files_packed: 1, language: "es", engine: "renpy", recorded_root: "C:/translated-copy/fixture-es", size_bytes: 9 };
+    const again = await run(result, fastWorkflowAdapter);
+    assert.equal(again.result.status, "completed", again.result.error);
+  });
+}
+
+test("starting again on the English project does not translate it to English once more", () => {
+  const receipt = fresh({ englishPivot: true, sourceLang: "ja", targetLang: "es" });
+  const english = { ...project, database_path: options.pivotOutputPath };
+  stage(receipt, "pivot").result = { pivotDatabasePath: options.pivotOutputPath, project: english };
+  const chosen = { ...receipt.options, outputDir: "C:/another" };
+  assert.deepEqual(restartOptions(receipt, fastWorkflowProjectKey(english), chosen), { ...chosen, englishPivot: false, sourceLang: "en" });
+  assert.deepEqual(restartOptions(receipt, receipt.projectKey, chosen), chosen, "the original project starts from its first step");
+});
+
+for (const mode of ["direct", "add"] as const) {
+  test(`the same refusal of a ${mode} injection stays uncertain`, async () => {
+    resetTransport();
+    const receipt = replaceReceipt();
+    receipt.options.injectMode = mode;
+    receipt.optionsHash = fastWorkflowOptionsHash(receipt.options);
+    transport.responses.inject = () => { throw new ApiError(noSpace); };
+    const { result } = await run(receipt, fastWorkflowAdapter);
+    assert.equal(hasUncertainWorkflowWrite(result), true);
+  });
+}
+
+test("an unknown failure of a copy still blocks a second write", async () => {
+  resetTransport();
+  transport.responses.inject = () => { throw new ApiError("500: database error: disk I/O error"); };
+  const { result } = await run(replaceReceipt(), fastWorkflowAdapter);
+  assert.equal(hasUncertainWorkflowWrite(result), true);
+});
+
+test("a new workflow proposes an output folder of its own", () => {
+  const first = initialOptions(project, [], "es"), second = initialOptions(project, [], "es");
+  assert.notEqual(first.outputDir, second.outputDir);
+  assert.ok(first.outputDir.startsWith(`${project.path}-translated-es-`), first.outputDir);
+});
 
 test("actual adapter reconciles a newly committed matching injection without injecting again", async () => {
   resetTransport();

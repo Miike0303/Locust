@@ -7,6 +7,8 @@ import {
 	canResumeFastWorkflow,
 	createFastWorkflowReceipt,
 	estimateWorkflowRemainingSeconds,
+	hasUncertainWorkflowWrite,
+	restartOptions,
 	type FastWorkflowOptions,
 	type FastWorkflowReceipt,
 	type FastWorkflowStageReceipt,
@@ -94,7 +96,7 @@ export function FastWorkflowView({ receipt, isRunning, cancelRequested = false, 
 	</section>;
 }
 
-function initialOptions(project: ProjectInfo, samples: readonly string[], locale: string): FastWorkflowOptions {
+export function initialOptions(project: ProjectInfo, samples: readonly string[], locale: string): FastWorkflowOptions {
 	const sourceLang = detectSourceLanguage(samples) ?? "auto";
 	const targetLang = sourceLang === locale ? (locale === "en" ? "es" : "en") : locale;
 	const base = project.path.replace(/[\\/]+$/, "");
@@ -102,7 +104,7 @@ function initialOptions(project: ProjectInfo, samples: readonly string[], locale
 	return {
 		sourceLang, targetLang, englishPivot: false, providerId: "google",
 		injectMode: defaultInjectMode(project.supported_modes, project.format_id), compression: "fast",
-		outputDir: `${base}-translated-${targetLang}`,
+		outputDir: `${base}-translated-${targetLang}-${runId}`,
 		patchOutputPath: `${base}-patch-${targetLang}-${runId}.zip`,
 		pivotOutputPath: `${base}-english-${runId}.locust.db`,
 	};
@@ -146,8 +148,8 @@ export default function FastWorkflowModal({ open, onClose, project, sampleSource
 	const selected = options ?? (saved ? saved.options : initialOptions(project, sampleSources, locale));
 	const matches = saved ? canResumeFastWorkflow(saved, projectKey, selected) : false;
 	const changed = !!saved && !matches;
-	const uncertainWrite = saved?.stages.some((stage) => ((stage.id === "inject" || stage.id === "pack") && stage.startedAt !== undefined && stage.status !== "done" && stage.status !== "skipped") ||
-		((stage.id === "translate" || stage.id === "translateTarget") && stage.status !== "done" && !!stage.result?.jobId && !stage.result.providerCompleted));
+	const uncertainWrite = !!saved && (hasUncertainWorkflowWrite(saved) || saved.stages.some((stage) =>
+		(stage.id === "translate" || stage.id === "translateTarget") && stage.status !== "done" && !!stage.result?.jobId && !stage.result.providerCompleted));
 	// A partially edited form is displayable even when it is not valid to start.
 	const preview = createFastWorkflowReceipt(project, initialOptions(project, sampleSources, locale));
 	preview.options = selected;
@@ -159,6 +161,11 @@ export default function FastWorkflowModal({ open, onClose, project, sampleSource
 		|| (selected.injectMode === "replace" && !selected.outputDir.trim()) || (selected.englishPivot && !selected.pivotOutputPath.trim());
 	const focusRing = "focus:outline-none focus:ring-2 focus:ring-accent-fg";
 	const fieldClass = `mt-1 w-full rounded border border-border bg-surface px-2.5 py-2 text-body text-text ${focusRing} disabled:opacity-60`;
+	const begin = () => {
+		const next = saved && changed ? restartOptions(saved, projectKey, selected) : selected;
+		setOptions(next);
+		void start(project, next, changed);
+	};
 	return <div className={`${MODAL_BACKDROP_CLASS} px-4`}>
 		<div ref={dialogRef} {...dialogProps} className={modalPanelClass("max-w-2xl")}>
 			<header className={`${MODAL_HEADER_CLASS} flex items-center justify-between gap-3 border-b border-border px-5 py-4`}>
@@ -212,7 +219,7 @@ export default function FastWorkflowModal({ open, onClose, project, sampleSource
 			<footer className={MODAL_FOOTER_CLASS}>
 				{isRunning ? <button type="button" onClick={cancel} disabled={cancelRequested} className={`rounded border border-border px-4 py-2 text-body hover:bg-surface-muted disabled:opacity-50 ${focusRing}`}>{t(cancelRequested ? "fastWorkflow.cancelling" : "fastWorkflow.cancel")}</button> : <>
 					<button type="button" onClick={close} className={`rounded border border-border px-4 py-2 text-body hover:bg-surface-muted ${focusRing}`}>{t("common.close")}</button>
-					<button type="button" onClick={() => void start(project, selected, changed)} disabled={invalid || !ready || (changed && uncertainWrite) || (matches && saved?.status === "completed")} className={`flex items-center gap-1.5 rounded bg-accent px-4 py-2 text-body font-medium text-white hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed ${focusRing}`}><Zap size={15} aria-hidden="true" />{t(changed ? "fastWorkflow.startFresh" : saved && saved.status !== "idle" ? "fastWorkflow.resume" : "fastWorkflow.start")}</button>
+					<button type="button" onClick={begin} disabled={invalid || !ready || (changed && uncertainWrite) || (matches && saved?.status === "completed")} className={`flex items-center gap-1.5 rounded bg-accent px-4 py-2 text-body font-medium text-white hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed ${focusRing}`}><Zap size={15} aria-hidden="true" />{t(changed ? "fastWorkflow.startFresh" : saved && saved.status !== "idle" ? "fastWorkflow.resume" : "fastWorkflow.start")}</button>
 				</>}
 			</footer>
 		</div>

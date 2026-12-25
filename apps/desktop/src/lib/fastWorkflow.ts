@@ -120,9 +120,18 @@ export function canResumeFastWorkflow(receipt: FastWorkflowReceipt, projectKey: 
     fastWorkflowProjectKey(planned) === projectKey);
 }
 
+/** Options to start again. The open English project of an earlier run already is the first half of the work. */
+export function restartOptions(receipt: FastWorkflowReceipt, projectKey: string, options: FastWorkflowOptions): FastWorkflowOptions {
+  const pivot = receipt.stages.find(stage => stage.id === "pivot")?.result?.project;
+  return receipt.options.englishPivot && pivot && fastWorkflowProjectKey(pivot) === projectKey && projectKey !== receipt.projectKey
+    ? { ...options, englishPivot: false, sourceLang: "en" } : options;
+}
+
 export function hasUncertainWorkflowWrite(receipt: FastWorkflowReceipt): boolean {
   return receipt.stages.some(stage => (stage.id === "inject" || stage.id === "pack") &&
-    stage.startedAt !== undefined && stage.status !== "done" && stage.status !== "skipped");
+    stage.startedAt !== undefined && stage.status !== "done" && stage.status !== "skipped" &&
+    // Saved before the request is sent, and again when the backend refused it.
+    stage.result?.writeStarted !== false);
 }
 
 const STORAGE_PREFIX = "locust.fastWorkflow.v1:";
