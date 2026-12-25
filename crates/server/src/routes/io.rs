@@ -74,6 +74,28 @@ pub(crate) async fn set_validation_issue_ignored(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub(crate) struct IgnoreValidationKindRequest {
+    kind: String,
+    ignored: bool,
+}
+
+pub(crate) async fn set_validation_kind_ignored(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<IgnoreValidationKindRequest>,
+) -> Result<StatusCode, ApiError> {
+    // Synchronous DB update: keep ownership until it returns.
+    let _guard = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
+    if state.current_project.read().await.is_none() {
+        return Err(err(StatusCode::BAD_REQUEST, "no project open"));
+    }
+    state
+        .db
+        .set_validation_kind_ignored(&request.kind, request.ignored)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(crate) async fn validate(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -745,10 +767,11 @@ mod tests {
             (reqwest::Method::GET, "/api/validation/issues"),
             (reqwest::Method::GET, "/api/validation/summary"),
             (reqwest::Method::PATCH, "/api/validation/issues/1"),
+            (reqwest::Method::PATCH, "/api/validation/issues"),
         ] {
             let response = client()
                 .request(method, format!("{url}{path}"))
-                .json(&serde_json::json!({ "ignored": true }))
+                .json(&serde_json::json!({ "kind": "EmptyTranslation", "ignored": true }))
                 .send()
                 .await
                 .unwrap();
@@ -1012,6 +1035,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validation_dashboard_ignores_a_whole_kind() {
+        let (url, _h, state) = setup_with_state().await;
+        mark_project_open(&state).await;
+        let issues = ["a", "b"].map(|id| qa_issue(id, ValidationKind::EmptyTranslation));
+        state.db.save_validation_issues(&issues).await.unwrap();
+        for ignored in [true, false] {
+            let response = client()
+                .patch(format!("{url}/api/validation/issues"))
+                .json(&serde_json::json!({ "kind": "EmptyTranslation", "ignored": ignored }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 204);
+            let summary = state.db.validation_summary().unwrap();
+            assert_eq!(
+                summary["EmptyTranslation"].open,
+                if ignored { 0 } else { 2 }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn validation_dashboard_unknown_issue_returns_404_and_requires_boolean() {
         let (url, _h, state) = setup_with_state().await;
         mark_project_open(&state).await;
@@ -1057,11 +1102,12 @@ mod tests {
                 (reqwest::Method::GET, "/api/validation/issues"),
                 (reqwest::Method::GET, "/api/validation/summary"),
                 (reqwest::Method::PATCH, "/api/validation/issues/1"),
+                (reqwest::Method::PATCH, "/api/validation/issues"),
             ] {
                 assert_eq!(
                     client()
                         .request(method, format!("{url}{path}"))
-                        .json(&serde_json::json!({ "ignored": true }))
+                        .json(&serde_json::json!({ "kind": "EmptyTranslation", "ignored": true }))
                         .send()
                         .await
                         .unwrap()

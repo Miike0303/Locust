@@ -164,6 +164,18 @@ impl Database {
         Ok(())
     }
 
+    /// The same for every issue of a kind.
+    pub fn set_validation_kind_ignored(&self, kind: &str, ignored: bool) -> Result<()> {
+        lock_connection(&self.conn).execute(
+            &format!(
+                "UPDATE validation_issues SET resolved = ?2
+                 WHERE id IN (SELECT id FROM ({ISSUE_ROWS}) WHERE kind = ?1)"
+            ),
+            params![kind, ignored],
+        )?;
+        Ok(())
+    }
+
     pub fn get_validation_issues(&self, entry_id: Option<&str>) -> Result<Vec<ValidationIssue>> {
         let conn = lock_connection(&self.conn);
         let (sql, params_vec): (String, Vec<Box<dyn rusqlite::types::ToSql>>) = match entry_id {
@@ -465,6 +477,37 @@ mod tests {
         // Legacy callers still see all issues, including ignored rows.
         assert_eq!(db.get_validation_issues(Some("a")).unwrap().len(), 1);
         assert_eq!(db.get_validation_issues(None).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn validation_ignores_and_restores_a_whole_kind() {
+        let db = Database::open_in_memory().unwrap();
+        let limit = |limit| ValidationKind::ExceedsCharLimit { limit, actual: 9 };
+        let issues = [
+            issue("a", limit(1)),
+            issue("b", limit(2)),
+            issue("c", ValidationKind::IdenticalToSource),
+        ];
+        db.save_validation_issues(&issues).await.unwrap();
+        let open = || {
+            let page = db.list_validation_issues(&Default::default()).unwrap();
+            page.issues
+                .into_iter()
+                .map(|issue| issue.entry_id)
+                .collect::<Vec<_>>()
+        };
+        for (kind, ignored, left) in [
+            ("ExceedsCharLimit", true, &["c"][..]),
+            ("Unknown", true, &["c"]),
+            ("IdenticalToSource", true, &[]),
+            ("ExceedsCharLimit", false, &["a", "b"]),
+        ] {
+            db.set_validation_kind_ignored(kind, ignored).unwrap();
+            assert_eq!(open(), left, "{kind} {ignored}");
+            // The next run remembers it.
+            db.save_validation_issues(&issues).await.unwrap();
+            assert_eq!(open(), left, "{kind} {ignored}");
+        }
     }
 
     #[tokio::test]

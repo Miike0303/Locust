@@ -1,5 +1,5 @@
 import type { FileStats, ProjectInfo, ProjectStats, StringStatus } from "./api";
-import { resolveWorkflowGuideStep } from "./workflowGuide";
+import { resolveWorkflowGuideStep, type WorkflowCheckState } from "./workflowGuide";
 
 const STATUSES: readonly StringStatus[] = ["pending", "translated", "reviewed", "approved", "error"];
 
@@ -23,11 +23,12 @@ function relativePath(filePath: string, gamePath: string): string {
 }
 
 /** Derive presentation only; workflow priorities remain owned by workflowGuide. */
-export function buildProjectDashboard({ project, stats, files, skipReview }: {
+export function buildProjectDashboard({ project, stats, files, skipReview, checkState }: {
   project: ProjectInfo;
   stats: ProjectStats;
   files: readonly FileStats[];
   skipReview: boolean;
+  checkState?: WorkflowCheckState;
 }) {
   const counts = STATUSES.map(status => stats[status]);
   const sum = counts.reduce((total, count) => total + count, 0);
@@ -43,7 +44,7 @@ export function buildProjectDashboard({ project, stats, files, skipReview }: {
   const sortedFiles = [...files].sort((a, b) => b.pending - a.pending || b.error - a.error || a.file_path.localeCompare(b.file_path));
   const displayFile = (file: FileStats) => ({ ...file, relativePath: relativePath(file.file_path, project.path), percent: donePercent(file) });
   const warnings = project.extraction_warnings ?? [];
-  const step = resolveWorkflowGuideStep({ hasProject: true, stats, skipReview });
+  const step = resolveWorkflowGuideStep({ hasProject: true, stats, skipReview, checkState });
   return {
     projectName: project.path.replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop() || project.name,
     percent: donePercent(stats),

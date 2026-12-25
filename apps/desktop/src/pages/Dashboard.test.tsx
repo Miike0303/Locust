@@ -114,6 +114,16 @@ test("run costs preserve unknown metadata, including a zero subtotal", () => {
   assert.ok(render().includes("$0.0012"));
 });
 
+test("the next step after a clean check is to write the translations", () => {
+  const done = { ...stats, total: 3, pending: 0, translated: 0, reviewed: 0, error: 0 };
+  seed({ stats: done, "validation-summary": { IdenticalToSource: { open: 4, ignored: 0 } }, "workflow-last-edit": null, "validation-last-run": null });
+  assert.ok(render().includes(t("workflow.checkAction")));
+  seed({ stats: done, "validation-summary": { IdenticalToSource: { open: 4, ignored: 0 } }, "workflow-last-edit": null, "validation-last-run": 100 });
+  assert.ok(render().includes(t("workflow.writeAction")));
+  seed({ stats: done, "validation-summary": { MissingPlaceholder: { open: 1, ignored: 0 } }, "workflow-last-edit": null, "validation-last-run": 100 });
+  assert.ok(!render().includes(t("workflow.writeAction")));
+});
+
 test("switching databases cannot reuse another project's dashboard data", () => {
   seed();
   const firstKeys = client.getQueryCache().getAll().map(q => q.queryKey);
@@ -121,8 +131,8 @@ test("switching databases cannot reuse another project's dashboard data", () => 
   const html = render();
   assert.ok(!html.includes("60%"));
   const nextQueries = client.getQueryCache().getAll().filter(q => !firstKeys.some(key => JSON.stringify(key) === JSON.stringify(q.queryKey)));
-  assert.equal(nextQueries.length, 5);
-  assert.ok(nextQueries.every(q => q.state.data === undefined));
+  assert.equal(nextQueries.length, 8);
+  assert.ok(nextQueries.every(q => q.state.data == null));
 });
 
 test("file stats use embedded HTTP and unwrap the server response even in Tauri", async () => {

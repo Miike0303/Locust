@@ -3,7 +3,7 @@ import { projectScopedQueryFn, useProjectScopedQueryEnabled } from "../lib/proje
 import { projectIsFile } from "../lib/gameSource";
 import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 	Languages,
 	Shield,
@@ -20,7 +20,6 @@ import {
 	getStrings,
 	getStats,
 	getString,
-	getValidationSummary,
 	validate,
 	type ProjectStats,
 	type ValidationResponse,
@@ -33,13 +32,12 @@ import { invalidateProjectData, refreshEditedString } from "../lib/queryClient";
 import {
 	readSkipReviewPreference,
 	readWorkflowGuideDismissed,
-	resolveWorkflowCheckState,
 	resolveWorkflowGuideStep,
 	resolveWorkflowGuideTarget,
 	saveSkipReviewPreference,
 	saveWorkflowGuideDismissed,
 } from "../lib/workflowGuide";
-import { workflowLastEditKey } from "../lib/translationWrites";
+import { useWorkflowCheck } from "../lib/useWorkflowCheck";
 import { openValidation, qaLastRunKey } from "../lib/qaDashboard";
 import { addToast } from "../stores/toastStore";
 import { addLog, useLogStore } from "../stores/logStore";
@@ -168,28 +166,7 @@ export default function Editor() {
 		enabled: scopedEnabled,
 	});
 
-	const validationSummaryQuery = useQuery({
-		queryKey: ["validation-summary", projectKey],
-		queryFn: projectScopedQueryFn(projectKey, ({ signal }) => getValidationSummary(signal)),
-		enabled: scopedEnabled,
-	});
-	const { data: lastCheckedAt } = useQuery<number | null>({
-		queryKey: qaLastRunKey(projectKey),
-		queryFn: () => null,
-		initialData: null,
-		enabled: false,
-		staleTime: Infinity,
-		gcTime: Infinity,
-	});
-	const { data: latestEditAt } = useQuery<number | null>({
-		queryKey: workflowLastEditKey(projectKey),
-		queryFn: () => null,
-		initialData: null,
-		enabled: false,
-		staleTime: Infinity,
-		gcTime: Infinity,
-	});
-	const pendingQaRuns = useIsMutating({ mutationKey: ["validation-run", projectKey] });
+	const workflowCheck = useWorkflowCheck(projectKey, scopedEnabled, validating);
 
 	const { data: selectedEntry } = useQuery({
 		queryKey: ["string", selectedEntryId, projectKey],
@@ -374,12 +351,6 @@ export default function Editor() {
 	const hasActiveFilters = Boolean(
 		filter.status || filter.search || filter.file_path || filter.tag,
 	);
-	const workflowCheck = resolveWorkflowCheckState({
-		summary: validationSummaryQuery.isError ? undefined : validationSummaryQuery.data,
-		lastCheckedAt: lastCheckedAt ?? null,
-		latestEditAt: latestEditAt ?? null,
-		isChecking: validating || pendingQaRuns > 0,
-	});
 	const workflowStep = resolveWorkflowGuideStep({
 		hasProject,
 		stats: statsData,

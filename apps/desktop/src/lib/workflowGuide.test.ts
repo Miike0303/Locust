@@ -108,6 +108,8 @@ for (const [name, context, expected] of [
   ["pending validation is checking", { ...unchecked, isChecking: true }, "checking"],
   ["pending validation takes priority over old issues", { ...checked, isChecking: true, summary: { Tags: { open: 3, ignored: 0 } } }, "checking"],
   ["open issues require attention", { ...checked, summary: { Tags: { open: 2, ignored: 3 }, Length: { open: 1, ignored: 0 } } }, "issues"],
+  ["notices that do not harm the game do not hold the guide back", { ...checked, summary: { IdenticalToSource: { open: 9, ignored: 0 }, InconsistentTranslation: { open: 2, ignored: 0 }, NumberMismatch: { open: 1, ignored: 0 } } }, "current"],
+  ["one problem among notices requires attention", { ...checked, summary: { IdenticalToSource: { open: 9, ignored: 0 }, MissingPlaceholder: { open: 1, ignored: 0 } } }, "issues"],
   ["persisted open issues still lead to QA", { ...unchecked, summary: { Tags: { open: 1, ignored: 0 } } }, "issues"],
   ["completed empty run is current", checked, "current"],
   ["ignored issues do not prevent a current run", { ...checked, summary: { Tags: { open: 0, ignored: 2 } } }, "current"],
@@ -119,6 +121,7 @@ for (const [name, context, expected] of [
 
 test("Check counts only open issues across validation kinds", () => {
   assert.equal(resolveWorkflowCheckState({ ...checked, summary: { Tags: { open: 2, ignored: 3 }, Length: { open: 1, ignored: 4 } } }).openIssues, 3);
+  assert.equal(resolveWorkflowCheckState({ ...checked, summary: { Tags: { open: 2, ignored: 3 }, IdenticalToSource: { open: 9, ignored: 0 } } }).openIssues, 2);
 });
 for (const state of ["not-checked", "checking", "issues", "current"] as const) {
   test(`Check ${state} selects the appropriate workflow step`, () => {
