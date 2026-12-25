@@ -484,10 +484,10 @@ const hooks = registerHooks({
         url: `data:text/javascript,${encodeURIComponent("const h=globalThis.__fastWorkflowTransport;" + stubs[specifier])}`,
       };
     }
-    if (context.parentURL?.replace(/\\/g, "/").endsWith("/stores/fastWorkflowStore.ts")) {
+    if (["/stores/fastWorkflowStore.ts", "/lib/projectTarget.ts"].some(path => context.parentURL?.replace(/\\/g, "/").endsWith(path))) {
       const apiNames = ["cancelTranslation", "getConfig", "getProviders", "getCurrentProject", "getStrings", "getTranslationRuns", "getInjectionStatus", "getPatchRecordings", "getStats", "inject", "openProjectDb", "patchPack", "patchStatus", "patchVerify", "runPivot", "startTranslation", "validate"];
       const stubs: Record<string, string> = {
-        "../lib/api": apiNames.map(name => `export const ${name}=(...args)=>h.rpc('${name}',args);`).join("\n") + "\nexport const validationKindLabel=kind=>typeof kind==='string'?kind:Object.keys(kind)[0];",
+        [specifier === "./api" ? "./api" : "../lib/api"]: apiNames.map(name => `export const ${name}=(...args)=>h.rpc('${name}',args);`).join("\n") + "\nexport const validationKindLabel=kind=>typeof kind==='string'?kind:Object.keys(kind)[0];",
         "../lib/ws": "export function subscribeToJob(jobId,handlers){h.subscriptions.push({jobId,handlers});return()=>{h.unsubscribed++;};}",
         "./projectStore": "export const useProjectStore=Object.assign(selector=>selector?selector(h.projectState):h.projectState,{getState:()=>h.projectState});",
         "./editorStore": "export const useEditorStore={getState:()=>h.editor};",
@@ -507,7 +507,7 @@ const { fastWorkflowAdapter, useFastWorkflowStore } = await import("../stores/fa
 transport.workflowStore = useFastWorkflowStore;
 const { setLocale, t } = await import("./i18n");
 const { ApiError, localizeApiError } = await import("./apiError");
-const { readProjectLanguages } = await import("./translationDefaults");
+const { readProjectLanguages, saveProjectLanguages: saveKnownLanguages } = await import("./translationDefaults");
 const { default: FastWorkflowModal, FastWorkflowView, initialOptions } = await import("../components/FastWorkflowModal");
 after(() => { setLocale("en"); hooks.deregister(); Reflect.deleteProperty(globalThis, "__fastWorkflowTransport"); });
 for (const locale of ["en", "es"] as const) {
@@ -686,6 +686,8 @@ test("partially cleared modal form remains renderable and explains invalid optio
 });
 
 function resetTransport() {
+  // Every test translates the same project, some into another language.
+  Object.getOwnPropertyDescriptor(globalThis, "localStorage")?.value?.setItem("locust.translation.projects", "[]");
   transport.calls = []; transport.subscriptions = []; transport.unsubscribed = 0;
   transport.editor.isTranslating = false; transport.queue.isRunning = false;
   transport.projectState.projectTransitionInProgress = false;
@@ -760,7 +762,7 @@ function appliedInjection(extra: Record<string, unknown> = {}) {
   };
 }
 async function waitForSubscription() {
-  for (let i = 0; i < 20 && transport.subscriptions.length === 0; i++) await Promise.resolve();
+  for (let i = 0; i < 40 && transport.subscriptions.length === 0; i++) await Promise.resolve();
   assert.equal(transport.subscriptions.length, 1, "translation subscribes after starting its job");
   return transport.subscriptions[0];
 }
@@ -1180,6 +1182,18 @@ test("a new workflow proposes an output folder of its own", () => {
   assert.ok(first.outputDir.startsWith(`${project.path}-translated-es-`), first.outputDir);
 });
 
+test("a workflow does not pack the translation of another language", async () => {
+  // Every row is translated into English: nothing would be left to translate.
+  for (const [englishPivot, held] of [[false, "en"], [true, "es"]] as const) {
+    resetTransport();
+    transport.responses.getTranslationRuns = [{ id: 1, target_lang: held, strings_translated: 4 }];
+    const receipt = fresh({ targetLang: "es", englishPivot });
+    await assert.rejects(fastWorkflowAdapter.execute("translate", receipt, contextFor(receipt, "translate")),
+      { message: englishPivot ? "fastWorkflow.otherLanguagePivot" : "fastWorkflow.otherLanguage" });
+    assert.ok(!transport.calls.some(([name]) => name === "startTranslation"));
+  }
+});
+
 test("actual adapter reconciles a newly committed matching injection without injecting again", async () => {
   resetTransport();
   transport.responses.getInjectionStatus = { game_root: project.path, pending: null, applied: [appliedInjection()] };
@@ -1350,6 +1364,8 @@ for (const [spent, complete, sent] of [[0.4, true, 1.1], [2, true, 0], [0.4, fal
     transport.calls.length = 0;
     transport.subscriptions.length = 0;
     assert.deepEqual(readProjectLanguages(receipt.projectKey), { source: receipt.options.sourceLang, target: "en" });
+    // The project of the second step is new.
+    transport.responses.getStats = { total: 4, pending: 0, error: 0, translated: 0, reviewed: 0, approved: 0, total_cost_usd: 0 };
     const target = fastWorkflowAdapter.execute("translateTarget", receipt, contextFor(receipt, "translateTarget"));
     if (typeof sent === "string") {
       await assert.rejects(target, { message: sent });
@@ -1362,6 +1378,19 @@ for (const [spent, complete, sent] of [[0.4, true, 1.1], [2, true, 0], [0.4, fal
     assert.deepEqual(readProjectLanguages(receipt.projectKey), { source: "en", target: receipt.options.targetLang });
   });
 }
+
+test("a new workflow proposes the languages of the project", () => {
+  const key = createFastWorkflowReceipt(project, initialOptions(project, [], "es")).projectKey;
+  const before = stored.get("locust.translation.projects");
+  stored.clear();
+  assert.equal(initialOptions(project, [], "es").targetLang, "es");
+  saveKnownLanguages(key, { source: "ja", target: "de" });
+  const own = initialOptions(project, [], "es");
+  assert.deepEqual([own.sourceLang, own.targetLang], ["ja", "de"]);
+  assert.match(own.outputDir, /-translated-de-/);
+  stored.clear();
+  if (before !== undefined) stored.set("locust.translation.projects", before);
+});
 
 test("a resumed workflow counts what its earlier jobs spent", async () => {
   resetTransport();

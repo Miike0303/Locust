@@ -16,6 +16,7 @@ const h = {
   logs: [] as unknown[][], jobError: null as string | null,
   connectedIds: [] as string[], manualSockets: false, cancelledIds: [] as string[], cancelError: null as Error | null,
   batchErrors: [] as string[], translated: 1, remaining: undefined as number | undefined, progressTotal: 100, onJob: () => {},
+  stats: {} as object, runs: [] as object[],
   openedPaths: [] as string[], onOpen: async (_path: string) => {},
   preflight: { kind: "resume_available", database_path: "/fixture/game.locust.db", project_path: "/fixture/game", format_id: "renpy" } as ProjectOpenPreflight,
 };
@@ -28,6 +29,8 @@ registerHooks({
         export async function preflightProjectOpen(){h.calls.push('preflight');return h.preflight;}
         export async function openProject(path){h.calls.push('extract');h.openedPaths.push(path);await h.onOpen(path);return {...result,project_path:path,database_path:path+'.locust.db'};}
         export async function resumeProject(){h.calls.push('resume');return result;}
+        export async function getStats(){return h.stats;}
+        export async function getTranslationRuns(){return h.runs;}
         export async function startTranslation(){h.calls.push('translate');return {job_id:'job'};}
         export async function cancelTranslation(id){h.calls.push('cancelTranslation');h.cancelledIds.push(id);if(h.cancelError)throw h.cancelError;}
         export async function getWsUrl(id){h.connectedIds.push(id);return 'ws://fixture/translation';}
@@ -101,6 +104,7 @@ beforeEach(() => {
   h.calls = []; h.toasts = []; h.logs = []; h.jobError = null; h.openedPaths = [];
   h.batchErrors = []; h.translated = 1; h.remaining = undefined; h.progressTotal = 100; h.onJob = () => {};
   h.onOpen = async () => {};
+  h.stats = { total: 1, pending: 1, translated: 0, reviewed: 0, approved: 0, error: 0 }; h.runs = [];
   h.preflight = { kind: "resume_available", database_path: "/fixture/game.locust.db", project_path: "/fixture/game", format_id: "renpy" };
   setLocale("en");
 });
@@ -174,6 +178,24 @@ test("plain queued folder still extracts and translates without a choice", async
   assert.equal(getProjectOpenChoice(), null);
   assert.deepEqual(h.calls, ["preflight", "extract", "translate", "validate"]);
   assert.equal(queue.getState().items[0].status, "done");
+});
+
+for (const locale of ["en", "es"] as const) test(`queue leaves a game alone that is translated into another language in ${locale}`, async () => {
+  setLocale(locale);
+  h.preflight = { kind: "extract" };
+  h.stats = { total: 9, pending: 4, translated: 5, reviewed: 0, approved: 0, error: 0 };
+  h.runs = [{ target_lang: "fr", strings_translated: 5 }];
+  queue.getState().addItem("/fixture/french");
+  queue.getState().addItem("/fixture/new");
+  h.onOpen = async path => {
+    if (path === "/fixture/new") h.stats = { total: 9, pending: 9, translated: 0, reviewed: 0, approved: 0, error: 0 };
+  };
+  await queue.getState().startQueue();
+  const [french, next] = queue.getState().items;
+  assert.equal(french.status, "error");
+  assert.equal(french.error, t("queue.otherLanguage", { held: "Français", target: "English" }));
+  assert.equal(next.status, "done", "the other games go on");
+  assert.equal(h.calls.filter(call => call === "translate").length, 1);
 });
 
 for (const locale of ["en", "es"] as const) {

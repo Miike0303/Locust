@@ -3,6 +3,8 @@ import { startTranslation, cancelTranslation, validate, type TranslationStartPar
 import { completeOpenProject, completeOpenProjectDb, projectFromOpenResponse } from "../lib/openProjectFlow";
 import { invalidateProjectData, queryClient } from "../lib/queryClient";
 import { draftProjectKey } from "../lib/projectScope";
+import { languageLabel } from "../lib/languages";
+import { otherTranslationTarget } from "../lib/projectTarget";
 import { saveProjectLanguages } from "../lib/translationDefaults";
 import { waitForJob, subscribeToJob, type JobWait } from "../lib/ws";
 import { useProjectStore } from "./projectStore";
@@ -259,6 +261,9 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
           },
         }));
 
+        const { target_lang: target } = translationParams.options;
+        const held = await otherTranslationTarget(draftProjectKey(projectFromOpenResponse(result)), target);
+        if (held) throw new Error(t("queue.otherLanguage", { held: languageLabel(held), target: languageLabel(target) }));
         const job = await startTranslation(translationParams);
         jobProjectKey = draftProjectKey(projectFromOpenResponse(result));
         saveProjectLanguages(jobProjectKey, { source: translationParams.options.source_lang, target: translationParams.options.target_lang });

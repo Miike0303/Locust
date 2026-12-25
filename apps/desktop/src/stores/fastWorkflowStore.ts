@@ -15,6 +15,7 @@ import { availableInjectModes } from "../lib/injectModes";
 import { classifyInjectReport } from "../lib/injectOutcome";
 import { openProjectTransition } from "../lib/openProjectFlow";
 import { projectInfoAfterPivotOpen } from "../lib/pivot";
+import { otherTranslationTarget } from "../lib/projectTarget";
 import { qaIsAdvisoryKind } from "../lib/qaDashboard";
 import { draftProjectKey } from "../lib/projectScope";
 import { invalidateProjectData, queryClient } from "../lib/queryClient";
@@ -189,6 +190,10 @@ async function translateStage(
     assertScope(receipt);
     const source = id === "translateTarget" ? "en" : receipt.options.sourceLang;
     const target = id === "translate" && receipt.options.englishPivot ? "en" : receipt.options.targetLang;
+    // With every row done in another language the job would finish at once, and
+    // its texts would be packed as `target`.
+    if (await otherTranslationTarget(ownerProjectKey, target)) throw failure(target === receipt.options.targetLang ? "otherLanguage" : "otherLanguagePivot");
+    assertNotCancelled(context);
     saveProjectLanguages(draftProjectKey(assertScope(receipt)), { source, target });
     const job = await startTranslation({
       provider_id: receipt.options.providerId,
