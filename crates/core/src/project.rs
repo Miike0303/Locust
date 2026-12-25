@@ -97,8 +97,8 @@ pub enum ProjectOpenPreflight {
     },
 }
 
-/// Advisory, read-only verification: no extraction, merge, writability probe,
-/// or game lock. SQLite reads include WAL and may create WAL/SHM sidecars.
+/// Advisory, read-only verification: no merge, writability probe or game lock, and
+/// an extraction only for a game with a patch installed. SQLite reads include WAL and may create WAL/SHM sidecars.
 pub fn preflight_project_open(
     registry: &FormatRegistry,
     raw_path: &Path,
@@ -125,6 +125,7 @@ fn preflight_project_open_with(
         }
         let mut recordings = Vec::new();
         let mut translated_files = Vec::new();
+        let mut translated = false;
         if let Some(database_path) = existing.first() {
             probe_locust_project_db(database_path)?;
             let saved = Database::read_project_snapshot(database_path)?;
@@ -142,13 +143,22 @@ fn preflight_project_open_with(
             }
             saved_extraction_warnings(&saved)?;
             translated_files = saved.translated_files()?;
+            let stats = saved.get_stats()?;
+            translated = stats.translated + stats.reviewed + stats.approved > 0;
         }
-        let Some(committed_format) = crate::injection_transaction::verify_saved_direct_recordings(
+        let injected = crate::injection_transaction::verify_saved_direct_recordings(
             &path,
             &recordings,
             &translated_files,
-        )?
-        else {
+        );
+        let store = crate::patch::PatchStore::new(game_folder(&path));
+        if translated && !matches!(injected, Ok(Some(_))) && store.patched_file(|_| true)?.is_some()
+        {
+            // The patch can have files that the game reads before those of the rows.
+            let entries = source_plugin(registry, raw_path, &path, format_id)?.extract(&path)?;
+            refuse_patched_game(&path, entries.iter().map(|entry| entry.file_path.as_path()))?;
+        }
+        let Some(committed_format) = injected? else {
             return Ok(ProjectOpenPreflight::Extract);
         };
         let plugin = registry.get(&committed_format).ok_or_else(|| {
@@ -1023,10 +1033,49 @@ fn update_project_with(
     updated
 }
 
+/// Extraction would take the texts of an installed patch for those of the game, and
+/// reset the translations of a saved project. `text_files` are those of the extraction:
+/// a patch can also have fonts, or files next to the ones of the game.
+pub fn refuse_patched_game<'a>(
+    path: &Path,
+    text_files: impl IntoIterator<Item = &'a Path>,
+) -> Result<()> {
+    let store = crate::patch::PatchStore::new(game_folder(path));
+    // By name, with the archives that hold them.
+    let mut named: std::collections::HashMap<_, std::collections::HashSet<PathBuf>> =
+        Default::default();
+    for file in text_files {
+        for path in output_key(file).ancestors() {
+            if let Some(name) = path.file_name() {
+                let paths = named.entry(name.to_owned()).or_default();
+                paths.insert(path.to_owned());
+            }
+        }
+    }
+    let has_text = |file: &Path| {
+        let file = output_key(file);
+        let paths = file.file_name().and_then(|name| named.get(name));
+        paths.is_some_and(|paths| paths.iter().any(|path| path.ends_with(&file)))
+    };
+    let Some(file) = store.patched_file(has_text)? else {
+        return Ok(());
+    };
+    Err(LocustError::IoError(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "a Locust patch is installed in this game: \"{file}\" is the file of the patch, not \
+             the original one. Its texts would become the source texts of the project, and the \
+             saved translations would go back to pending. Undo the patch first, or choose a \
+             clean copy of the game"
+        ),
+    )))
+}
+
 /// The text that an injection wrote must not become the text of the game. After an
 /// update in the same folder, some files can still be the translated ones, and a
 /// folder can be a copy of the translated game.
 fn refuse_injected_text(project: &Database, entries: &[StringEntry], path: &Path) -> Result<()> {
+    refuse_patched_game(path, entries.iter().map(|entry| entry.file_path.as_path()))?;
     let folder = game_folder(path);
     let files: std::collections::HashSet<&Path> = entries
         .iter()

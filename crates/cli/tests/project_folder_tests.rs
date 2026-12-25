@@ -274,3 +274,36 @@ fn a_game_file_open_in_another_program_is_named() {
     }
     drop(open);
 }
+
+#[test]
+fn a_patched_game_is_not_extracted_over_its_translations() {
+    let fixture = Fixture::new("game/script.rpy", SCRIPT);
+    let author = fixture.path("author/game");
+    fs::create_dir_all(&author).unwrap();
+    fs::write(author.join("script.rpy"), SCRIPT).unwrap();
+    for (game, project) in [("author", "a.db"), ("games/Hero", "hero.db")] {
+        succeeds(fixture.cli(&["extract", game, "-o", project]));
+        succeeds(fixture.translate(project, "es"));
+    }
+    let inject = ["inject", "author", "-P", "a.db", "--direct", "-l", "es"];
+    succeeds(fixture.cli(&inject));
+    let pack = ["patch", "author", "-P", "a.db", "-l", "es", "-o", "es.zip"];
+    succeeds(fixture.cli(&pack));
+    succeeds(fixture.cli(&["apply", "games/Hero", "es.zip"]));
+
+    let before = translations(&fixture.path("hero.db"));
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+    let extract = ["extract", "games/Hero", "-o", "hero.db"];
+    let refused = fixture.cli(&extract);
+    assert!(!refused.status.success());
+    let advice = stderr(&refused);
+    assert!(advice.contains("patch is installed"), "{advice}");
+    assert!(advice.contains("locust patch-rollback"), "{advice}");
+    let preview = succeeds(fixture.cli(&[&extract[..], &["--dry-run"]].concat()));
+    assert!(stderr(&preview).contains("patch is installed"));
+    assert_eq!(translations(&fixture.path("hero.db")), before);
+
+    succeeds(fixture.cli(&["patch-rollback", "games/Hero"]));
+    succeeds(fixture.cli(&extract));
+    assert_eq!(translations(&fixture.path("hero.db")), before);
+}

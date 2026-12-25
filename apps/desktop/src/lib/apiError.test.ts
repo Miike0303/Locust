@@ -1424,6 +1424,16 @@ test("a Direct injection into changed files says what to do in EN and ES", () =>
 	assert.notEqual(localizeApiError(`${body}\nmore`), localizeApiError(body));
 });
 
+test("a patched game says why it is not opened in EN and ES", () => {
+	const body = 'IO error: a Locust patch is installed in this game: "game/script.rpy" is the file of the patch, not the original one. Its texts would become the source texts of the project, and the saved translations would go back to pending. Undo the patch first, or choose a clean copy of the game';
+	for (const [locale, start] of [["en", "A Locust patch is installed in this game: the file game/script.rpy "], ["es", "Hay un parche de Locust instalado en este juego: el archivo game/script.rpy "]] as const) {
+		setLocale(locale);
+		assert.ok(localizeApiError(body).startsWith(start));
+		assert.ok(localizeApiError(`400: ${body}`).startsWith(start));
+	}
+	setLocale("en");
+});
+
 test("an update that is refused says why in EN and ES", () => {
 	const own = 'IO error: the new version already has a Locust project: "C:/games/New.locust.db". Close Locust, move that file to another folder and update again';
 	const other = "IO error: this is not a version of the same game: 3 of the 1200 translated texts are in it. Nothing was changed";

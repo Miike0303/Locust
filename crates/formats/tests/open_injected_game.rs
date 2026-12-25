@@ -7,13 +7,13 @@ use locust_core::{
     database::{Database, RecordedBackup},
     extraction::{inject_direct, FormatRegistry, MultiLangInjector},
     injection_transaction::write_files_and_record_under_lock,
-    models::OutputMode,
-    patch::GameLock,
+    models::{OutputMode, StringStatus},
+    patch::{apply, pack_with_pristine_backup, rollback, ApplyOptions, GameLock, PackOptions},
     project::{
         open_project, preflight_project_open, update_project, GameUpdate, ProjectOpenPreflight,
     },
 };
-use locust_formats::renpy::RenPyPlugin;
+use locust_formats::{kirikiri::KirikiriPlugin, kirikiri_xp3::write_xp3, renpy::RenPyPlugin};
 
 struct Fixture {
     temp: tempfile::TempDir,
@@ -110,6 +110,22 @@ impl Fixture {
         )
         .unwrap();
         backup
+    }
+
+    fn pack(&self) -> PathBuf {
+        let output = self.temp.path().join("es.zip");
+        let options = PackOptions {
+            game_path: self.game.clone(),
+            lang: Some("es".into()),
+            output: output.clone(),
+            pristine: None,
+            engine: Some("renpy".into()),
+            project: self.db.path(),
+            require_pristine: false,
+            game: None,
+        };
+        pack_with_pristine_backup(&self.db, options, &self.backups(), None, true).unwrap();
+        output
     }
 
     fn assert_asks(&self, step: &str) {
@@ -360,4 +376,128 @@ async fn a_direct_translation_is_still_checked_when_a_language_was_added_before(
         !matches!(preflight, ProjectOpenPreflight::Extract),
         "{preflight:?}"
     );
+}
+
+/// It has the texts next to those of the game.
+#[tokio::test]
+async fn a_patch_that_only_adds_a_language_opens_without_a_warning() {
+    let author = Fixture::new().await;
+    author.inject(OutputMode::Add).await;
+    let patch = author.pack();
+    let fixture = Fixture::new().await;
+    let options = ApplyOptions {
+        confirm_legacy: true,
+        ..Default::default()
+    };
+    apply(&fixture.game, &patch, options, |_| {}).unwrap();
+    assert!(fixture.game.join("game/tl/es/script.rpy").is_file());
+    fixture.assert_opens("with the added language");
+}
+
+/// A player's patch, made in another project, is in the folder of the translator.
+#[tokio::test]
+async fn a_game_with_a_patch_installed_asks_before_its_text_becomes_the_source() {
+    let author = Fixture::new().await;
+    author.translate("Amanece.").await;
+    author.direct();
+    let patch = author.pack();
+
+    let fixture = Fixture::new().await;
+    fixture.assert_opens("before the patch");
+    apply(&fixture.game, &patch, Default::default(), |_| {}).unwrap();
+    let ProjectOpenPreflight::NeedsAttention { reason } = fixture.preflight() else {
+        panic!("the patch is not seen");
+    };
+    assert!(reason.contains("patch is installed"), "{reason}");
+    assert!(reason.contains("script.rpy"), "{reason}");
+    let update = GameUpdate {
+        database_path: &fixture.db.path(),
+        old_game: &fixture.game,
+        new_game: &fixture.game,
+        format_id: "renpy",
+    };
+    let live = Database::open_in_memory().unwrap();
+    let error = update_project(&live, &fixture.registry, &update).unwrap_err();
+    assert!(error.to_string().contains("patch is installed"), "{error}");
+
+    // The files of a new version over it are not the ones of the patch.
+    let script = fixture.game.join("game/script.rpy");
+    let patched = fs::read(&script).unwrap();
+    fs::write(&script, "label start:\n    \"It is noon.\"\n").unwrap();
+    fixture.assert_opens("with the new version");
+    fs::write(&script, patched).unwrap();
+    rollback(&fixture.game, Default::default()).unwrap();
+    fixture.assert_opens("after undoing the patch");
+}
+
+#[tokio::test]
+async fn a_direct_injection_works_after_undoing_an_added_language() {
+    let fixture = Fixture::new().await;
+    fixture.inject(OutputMode::Add).await;
+    let backup = fixture.backups().list_backups().unwrap().remove(0).id;
+    fixture.backups().restore(&backup).unwrap();
+    fixture.assert_opens("after undoing the language");
+    fixture.direct();
+    let script = fs::read_to_string(fixture.game.join("game/script.rpy")).unwrap();
+    assert!(script.contains("Es de mañana."), "{script}");
+    let recording = fixture.db.get_injection(Some("es")).unwrap().unwrap();
+    assert_eq!(recording.files.len(), 1, "{:?}", recording.files);
+}
+
+/// The archive of the patch goes before the one of the game.
+#[tokio::test]
+async fn a_patch_with_an_archive_of_its_own_asks_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let archive = |text: &str| {
+        let script = format!("*start\r\n{text}[p]\r\n").into_bytes();
+        write_xp3(&[("scenario/first.ks".into(), script)]).unwrap()
+    };
+    let mut registry = FormatRegistry::new();
+    registry.register(Box::new(KirikiriPlugin::new()));
+    let registry = Arc::new(registry);
+    let backups = BackupManager::new(folder.path().join("backups"));
+    let project = |name: &str| {
+        let game = folder.path().join(name);
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("data.xp3"), archive("It is morning.")).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        open_project(&db, &registry, &game, None).unwrap();
+        let mut rows = db.get_entries(&Default::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        rows[0].translation = Some("Amanece.[p]".into());
+        rows[0].status = StringStatus::Approved;
+        db.save_entries(&rows).unwrap();
+        (game, db)
+    };
+    let (author, author_db) = project("author");
+    let languages = ["es".into()];
+    inject_direct(
+        &registry, &author_db, &backups, &author, "kirikiri", &languages,
+    )
+    .unwrap();
+    assert!(author.join("patch.xp3").is_file());
+    let patch = folder.path().join("es.zip");
+    let options = PackOptions {
+        game_path: author,
+        lang: Some("es".into()),
+        output: patch.clone(),
+        pristine: None,
+        engine: Some("kirikiri".into()),
+        project: author_db.path(),
+        require_pristine: false,
+        game: None,
+    };
+    pack_with_pristine_backup(&author_db, options, &backups, None, true).unwrap();
+
+    let (game, _db) = project("game");
+    let options = ApplyOptions {
+        confirm_legacy: true,
+        ..Default::default()
+    };
+    apply(&game, &patch, options, |_| {}).unwrap();
+    let preflight = preflight_project_open(&registry, &game, None).unwrap();
+    let ProjectOpenPreflight::NeedsAttention { reason } = preflight else {
+        panic!("the patch is not seen: {preflight:?}");
+    };
+    assert!(reason.contains("patch.xp3"), "{reason}");
 }
