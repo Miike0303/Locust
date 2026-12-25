@@ -138,7 +138,8 @@ fn push_u64(out: &mut Vec<u8>, v: u64) {
 // ─── Reader ────────────────────────────────────────────────────────────────
 
 /// Resolve index offset: v1 uses the u64 after magic; v2 uses QWORD@0x20 when
-/// the first field is `0x17`.
+/// the first field is `0x17`. A small v1 archive can also have its index there: then
+/// that place has an index flag, 0 or 1, where v2 has `0x80`.
 pub fn resolve_index_offset(data: &[u8], label: &str) -> Result<u64, Xp3Error> {
     if data.len() < XP3_MAGIC.len() + 8 {
         return Err(err(label, "file too small for XP3 header"));
@@ -147,7 +148,8 @@ pub fn resolve_index_offset(data: &[u8], label: &str) -> Result<u64, Xp3Error> {
         return Err(err(label, "missing XP3 magic"));
     }
     let first = read_u64(data, XP3_MAGIC.len())?;
-    if first == V2_INDEX_MARKER {
+    let index_flag = data.get(V2_INDEX_MARKER as usize);
+    if first == V2_INDEX_MARKER && !matches!(index_flag, Some(0 | 1)) {
         if data.len() < V2_REAL_INDEX_OFFSET_POS + 8 {
             return Err(err(
                 label,
@@ -791,6 +793,38 @@ mod tests {
         assert_eq!(b.entries.len(), 1);
         assert_eq!(a.read_entry(&a.entries[0]).unwrap(), b"hello raw");
         assert_eq!(b.read_entry(&b.entries[0]).unwrap(), b"hello raw");
+    }
+
+    #[test]
+    fn an_index_at_the_place_of_the_v2_marker_is_read() {
+        let text = b"Uno\n";
+        let files = vec![("first.ks".to_string(), text.to_vec())];
+        let v1 = [write_xp3(&files), write_xp3_raw_index(&files)].map(|bytes| bytes.unwrap());
+        for bytes in v1 {
+            assert_eq!(read_u64(&bytes, XP3_MAGIC.len()).unwrap(), V2_INDEX_MARKER);
+            let archive = Xp3Archive::from_bytes(PathBuf::from("v1.xp3"), bytes).unwrap();
+            assert_eq!(archive.read_entry(&archive.entries[0]).unwrap(), text);
+        }
+
+        // A real version 2 header: marker, minor version, flag, size, index offset.
+        let index = build_index_body(&[PlannedFile {
+            name: "first.ks".into(),
+            offset: 0x28,
+            size: text.len() as u64,
+            adler: adler32(text),
+        }]);
+        let mut v2 = XP3_MAGIC.to_vec();
+        push_u64(&mut v2, V2_INDEX_MARKER);
+        push_u32(&mut v2, 1);
+        v2.push(0x80);
+        push_u64(&mut v2, 0);
+        push_u64(&mut v2, 0x28 + text.len() as u64);
+        v2.extend(text);
+        v2.push(0);
+        push_u64(&mut v2, index.len() as u64);
+        v2.extend(index);
+        let archive = Xp3Archive::from_bytes(PathBuf::from("v2.xp3"), v2).unwrap();
+        assert_eq!(archive.read_entry(&archive.entries[0]).unwrap(), text);
     }
 
     #[test]
