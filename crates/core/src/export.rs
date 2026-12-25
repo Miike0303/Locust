@@ -566,7 +566,7 @@ pub fn export_xliff(entries: &[StringEntry], source_lang: &str, target_lang: &st
 }
 
 /// Import the plain-text XLIFF 1.2 emitted by Locust, with optional XML
-/// namespace prefixes and CDATA. Unsupported inline codes fail explicitly:
+/// namespace prefixes, CDATA and marked sentences. Unsupported inline codes fail explicitly:
 /// silently flattening them would drop protected game controls.
 pub fn import_xliff(content: &str) -> Result<Vec<XliffUnit>> {
     Ok(import_xliff_catalog(content)?.0)
@@ -629,7 +629,16 @@ fn import_xliff_catalog(content: &str) -> Result<(Vec<XliffUnit>, CatalogLanguag
             Event::Start(element) => {
                 let name = element.local_name();
                 let parent = stack.last().copied();
-                if matches!(parent, Some(Element::Source | Element::Target)) {
+                let inside_text =
+                    parent.filter(|kind| matches!(kind, Element::Source | Element::Target));
+                // Tools that split a text into sentences mark each one.
+                if inside_text.is_some()
+                    && !(is_xliff
+                        && name.as_ref() == b"mrk"
+                        && element.attributes().flatten().any(|attribute| {
+                            attribute.key.as_ref() == b"mtype" && attribute.value.as_ref() == b"seg"
+                        }))
+                {
                     return Err(invalid("inline XLIFF elements are unsupported; export source and target as plain text with escaped game controls"));
                 }
                 // Check all attributes, including metadata, rather than silently
@@ -656,7 +665,9 @@ fn import_xliff_catalog(content: &str) -> Result<(Vec<XliffUnit>, CatalogLanguag
                         _ => {}
                     }
                 }
-                let kind = if parent.is_none() {
+                let kind = if let Some(text) = inside_text {
+                    text
+                } else if parent.is_none() {
                     if root_seen || name.as_ref() != b"xliff" || !is_xliff {
                         return Err(invalid("expected one XLIFF 1.2 document"));
                     }
@@ -2587,11 +2598,35 @@ msgstr "Hola"
             wrap("<trans-unit id=\"a\"><source>S</source><target>A</target><target>B</target></trans-unit>"),
             wrap("<trans-unit id=\"a\"><source>S</source><target>&unknown;</target></trans-unit>"),
             wrap("<trans-unit id=\"a\"><source>S</source><target>Text <ph id=\"control\"/> lost</target></trans-unit>"),
+            wrap("<trans-unit id=\"a\"><source>S</source><target><mrk mtype=\"protected\">T</mrk></target></trans-unit>"),
+            wrap("<trans-unit id=\"a\"><source>S</source><target><mrk mtype=\"seg\">T <ph id=\"1\"/></mrk></target></trans-unit>"),
             wrap("<trans-unit id=\"a\"><source>S</source></trans-unit><trans-unit id=\"a\"><source>S</source></trans-unit>"),
             "<xliff><trans-unit id=\"a\"><source>S</source></trans-unit></xliff>".into(),
         ] {
             assert!(import_xliff(&input).is_err(), "accepted lossy or invalid input: {input}");
         }
+    }
+
+    #[test]
+    fn xliff_sentence_marks_keep_the_whole_text() {
+        let units = import_xliff(
+            r#"<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2"><file><body>
+<trans-unit id="a"><source>Hello. Bye.</source>
+<seg-source><mrk mtype="seg" mid="0">Hello.</mrk> <mrk mtype="seg" mid="1">Bye.</mrk></seg-source>
+<target state="translated"><mrk mtype="seg" mid="0">Hola &amp; <![CDATA[<b>]]>.</mrk> <mrk mtype="seg" mid="1">Adiós.</mrk></target></trans-unit>
+<trans-unit id="b"><source><mrk mtype="seg">One</mrk></source><target><mrk mtype="seg"/></target></trans-unit>
+</body></file></xliff>"#,
+        )
+        .unwrap();
+        let read = |unit: &XliffUnit| (unit.source.clone(), unit.target.clone());
+        assert_eq!(
+            units.iter().map(read).collect::<Vec<_>>(),
+            [
+                ("Hello. Bye.".into(), "Hola & <b>. Adiós.".into()),
+                ("One".into(), String::new()),
+            ]
+        );
+        assert_eq!(units[0].target_state.as_deref(), Some("translated"));
     }
 
     #[test]
