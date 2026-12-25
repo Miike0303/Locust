@@ -377,8 +377,18 @@ export class ApiError extends Error {
 		this.key = SINGLE_LINE_EXACT[originalBody]
 			?? SPANISH_ONLY_EXACT[originalBody]
 			?? EXACT[parseApiError(raw.trim()).body]
-			?? (BINARY_SLOT_CAPACITY.test(originalBody) ? "api.error.binarySlotCapacity" : undefined);
+			?? (BINARY_SLOT_CAPACITY.test(originalBody) ? "api.error.binarySlotCapacity" : undefined)
+			?? (DISK_SPACE.test(originalBody) ? "api.error.diskSpace" : undefined);
 	}
+}
+
+const COPY_REFUSALS: readonly (MessageKey | undefined)[] = [
+	"api.error.binarySlotCapacity", "api.error.copyInsideGame", "api.error.diskSpace", "api.error.replaceOutputContainment",
+];
+
+/** The backend refused a translated copy before it wrote anything. */
+export function isCopyRefusal(error: unknown): boolean {
+	return error instanceof ApiError && COPY_REFUSALS.includes(error.key);
 }
 
 /** HTTP 200 health responses carry diagnostics rather than translated UI text. */

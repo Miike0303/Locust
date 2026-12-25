@@ -4,6 +4,7 @@ import {
   openProjectDb, patchPack, patchStatus, patchVerify, runPivot, startTranslation, validate, validationKindLabel,
   type ProjectInfo, type ProgressEventCompleted,
 } from "../lib/api";
+import { isCopyRefusal } from "../lib/apiError";
 import {
   canResumeFastWorkflow, createFastWorkflowReceipt, readFastWorkflowReceipt,
   hasUncertainWorkflowWrite, runFastWorkflow, writeFastWorkflowReceipt,
@@ -353,17 +354,27 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
       assertNotCancelled(context);
       assertScope(receipt);
       context.checkpoint({ writeStarted: true });
+      const isCopy = options.injectMode === "replace";
       const report = await inject({
         project_path: receipt.project.path, format_id: receipt.project.format_id,
         mode: options.injectMode === "direct" ? undefined : options.injectMode,
         direct: options.injectMode === "direct", languages: [options.targetLang],
         output_dir: options.injectMode === "direct" ? undefined : options.outputDir.trim() || undefined,
-        ...(options.injectMode === "replace" ? { require_binary_slot_fit: true } : {}),
+        ...(isCopy ? { require_binary_slot_fit: true } : {}),
+      }).catch((error: unknown) => {
+        if (isCopy && isCopyRefusal(error)) context.checkpoint({ writeStarted: false });
+        throw error;
       });
       const backupId = report.pristine_backup_id ?? report.backup_id;
       const reportedRoot = report.injected_roots?.[options.targetLang];
       // Preserve the response before optional postflight reads can fail.
       context.checkpoint({ backupId, injectedRoot: reportedRoot });
+      const refused = report.languages_failed?.[0];
+      if (isCopy && refused && !report.languages_processed.length) {
+        // The original is untouched and an incomplete copy was removed.
+        context.checkpoint({ writeStarted: false });
+        throw new Error(refused[1]);
+      }
       if (classifyInjectReport(report) !== "success") throw failure("injectionFailed");
       const root = await recordingRoot(receipt);
       if (reportedRoot && !samePath(reportedRoot, root)) throw failure("reconcileBlocked");
