@@ -542,13 +542,17 @@ pub(crate) fn created_outputs_since(
     Ok(outputs)
 }
 
-/// The contents that injections wrote into each game file, and those that undoing
-/// one put back. Any other content comes from outside of Locust.
-pub(crate) fn known_contents(
-    lock: &GameLock,
-) -> Result<BTreeMap<PathBuf, BTreeSet<(String, u64)>>> {
-    let mut known: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-    for generation in committed_generations(lock.root())? {
+/// Hash and size of the contents of each file.
+type Contents = BTreeMap<PathBuf, BTreeSet<(String, u64)>>;
+
+/// The contents that Locust wrote into each game file, and those that undoing an
+/// injection put back. Any other content comes from outside of Locust.
+pub(crate) fn known_contents(root: &Path) -> Result<Contents> {
+    let mut known = Contents::new();
+    let mut operations = committed_generations(root)?;
+    // Other writes of Locust, such as the registration of a language.
+    operations.extend(generations_in(root, false, Phase::FilesCompleted)?);
+    for generation in operations {
         for change in generation.plan.files {
             let key = output_key(&safe_game_rel(&change.path)?);
             let original = change
@@ -738,6 +742,10 @@ pub(crate) fn refuse_unrecorded_direct_outputs(
 /// Called under the source GameLock, before creating a backup or destination.
 pub(crate) fn refuse_direct_copy_source(selection: &Path) -> Result<()> {
     if let Some(path) = unrecorded_direct_output(selection, None)? {
+        // The backup is of the version before: restoring it would undo an update.
+        if let Some(changed) = updated_injected_file(&root_for(selection)?)? {
+            return Err(crate::extraction::injected_file_changed(&changed));
+        }
         return Err(error(format!(
             "Replace copy refused: source file {path:?} is still owned by a Direct or \
              unknown-mode injection. Restore the original backup first (locust backups, \
@@ -991,6 +999,79 @@ pub(crate) fn injected_file_in_place(
     Ok(None)
 }
 
+/// A file with a Direct translation that now has contents from outside of Locust.
+fn updated_injected_file(root: &Path) -> Result<Option<String>> {
+    let active = load(root)?;
+    let generations = committed_generations(root)?;
+    let known = known_contents(root)?;
+    for (key, (index, change)) in committed_owners(&generations)? {
+        let identity = committed_identity(&generations[index], active.as_ref())?;
+        if identity.and_then(|id| id.mode) == Some(InjectionMode::Add) {
+            continue;
+        }
+        let ours = inspect_target(root, &change.path)?
+            .is_some_and(|live| known[&key].contains(&(live.sha256, live.size)));
+        if !ours {
+            return Ok(Some(change.path.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// The contents that hold translated text in place of the game's own, also when a
+/// language was registered over them. Undoing the last injection may leave one.
+fn translated_contents(
+    generations: &[CommittedGeneration],
+    identities: &[Option<Active>],
+    registrations: &[CommittedGeneration],
+) -> Result<Contents> {
+    let mut writes = Vec::new();
+    for (generation, identity) in generations.iter().zip(identities) {
+        let added = identity.as_ref().and_then(|id| id.mode) == Some(InjectionMode::Add);
+        writes.push((&generation.plan, !added));
+    }
+    writes.extend(
+        registrations
+            .iter()
+            .map(|operation| (&operation.plan, false)),
+    );
+    writes.sort_by_key(|(plan, _)| plan.prepared_at);
+    let (mut translated, mut originals) = (Contents::new(), Contents::new());
+    for (plan, translates) in writes {
+        for change in &plan.files {
+            let key = output_key(&safe_game_rel(&change.path)?);
+            let translated = translated.entry(key.clone()).or_default();
+            let originals = originals.entry(key).or_default();
+            let mut over_translation = false;
+            if let Some(original) = &change.original {
+                let content = (original.sha256.clone(), original.size);
+                over_translation = translated.contains(&content);
+                if !over_translation {
+                    originals.insert(content);
+                }
+            }
+            let result = (change.result.sha256.clone(), change.result.size);
+            if (translates || over_translation) && !originals.contains(&result) {
+                translated.insert(result);
+            }
+        }
+    }
+    Ok(translated)
+}
+
+/// The operations that registered a language in the menu of the game.
+fn language_registrations(
+    root: &Path,
+    active: Option<&Operation>,
+) -> Result<Vec<CommittedGeneration>> {
+    let mut registrations = generations_in(root, false, Phase::FilesCompleted)?;
+    registrations.retain(|operation| {
+        committed_identity(operation, active)
+            .is_ok_and(|identity| identity.is_some_and(|id| id.format == "register-language"))
+    });
+    Ok(registrations)
+}
+
 /// Prove the entire recording union against current committed ownership, not
 /// status labels. No pristine-backup bytes are needed to resume saved DB rows.
 /// Read-only and lock-free here: advisory callers may race; confirmation must
@@ -1034,6 +1115,27 @@ pub(crate) fn verify_saved_direct_recordings(
         }
         !added
     });
+    let registrations = language_registrations(&root, active.as_ref())?;
+    let translated = translated_contents(&generations, &identities, &registrations)?;
+    let has_translation = |key: &PathBuf, live: &Fingerprint| {
+        translated
+            .get(key)
+            .is_some_and(|contents| contents.contains(&(live.sha256.clone(), live.size)))
+    };
+    // A language registered in the original of a file changes its menu, not its text.
+    let mut not_translated = created_by_add;
+    for change in registrations.iter().flat_map(|done| &done.plan.files) {
+        let key = output_key(&safe_game_rel(&change.path)?);
+        let Some(live) = inspect_target(&root, &change.path)? else {
+            continue;
+        };
+        let content = |file: &Fingerprint| (file.sha256.clone(), file.size);
+        let written = content(&live) == content(&change.result)
+            || change.original.as_ref().map(content) == Some(content(&live));
+        if written && !owners.contains_key(&key) && !has_translation(&key, &live) {
+            not_translated.insert(key);
+        }
+    }
     // A translated copy has its own folder, and says nothing about this one, unless
     // its files are here, as in a copy of the folder without its history.
     let mut in_this_game = Vec::new();
@@ -1051,10 +1153,20 @@ pub(crate) fn verify_saved_direct_recordings(
             }
             continue;
         }
-        let mut recording = recording.clone();
+        // As in the next Direct injection: another folder, and injections undone.
+        if crate::extraction::folder_was_replaced(selection, &root, recording)? {
+            continue;
+        }
+        let (mut recording, _) = with_reinstated_direct_files(&root, recording.clone())?;
+        let undone = verified_reverted_direct_files(&root, &recording)?;
         let mut files = Vec::new();
         for file in recording.files {
-            if !created_by_add.contains(&output_key(&safe_game_rel(&file.rel)?)) {
+            let key = output_key(&safe_game_rel(&file.rel)?);
+            // The state before the last injection may be an earlier translation.
+            let original = undone.contains(&key)
+                && !inspect_target(&root, &file.rel)?
+                    .is_some_and(|live| has_translation(&key, &live));
+            if !original && !not_translated.contains(&key) {
                 files.push(file);
             }
         }
@@ -1224,11 +1336,7 @@ pub(crate) fn verify_recorded_add_files<'a>(
     let active = load(&root)?;
     let generations = committed_generations(&root)?;
     let owners = committed_owners(&generations)?;
-    let mut registrations = generations_in(&root, false, Phase::FilesCompleted)?;
-    registrations.retain(|operation| {
-        committed_identity(operation, active.as_ref())
-            .is_ok_and(|identity| identity.is_some_and(|id| id.format == "register-language"))
-    });
+    let registrations = language_registrations(&root, active.as_ref())?;
     let mut accepted = Vec::new();
     for (file, cause) in changed {
         let relative = safe_game_rel(&file.rel)?;

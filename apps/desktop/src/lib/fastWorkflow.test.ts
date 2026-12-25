@@ -1127,10 +1127,16 @@ function replaceReceipt() {
 const copyExists = 'injection error: output copy already exists: "C:/translated-copy/fixture-es"; choose a new output folder to preserve existing files';
 const noSpace = "patch error: not enough free disk space for the translated copy: 100 bytes needed plus a 10 byte reserve, but only 5 bytes are free on the target volume";
 const insideGame = "500: injection error: the output folder is inside the game; choose a folder outside it";
+const injectedGame = 'injection error: Replace copy refused: source file "game/script.rpy" is still owned by a Direct or unknown-mode injection. Restore the original backup first (locust backups, then locust restore-backup <id>), or use a fresh pristine game copy. To revise in place, use Direct with the project DB that recorded the injection. No new backup or output has been created.';
+const updatedGame = 'injection error: source_changed: previously injected file "game/script.rpy" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again';
+const unfinishedCopy = 'injection error: output copy is unfinished: "C:/game"; Locust was stopped while it made this copy; if you played it, keep its saved games, then rename or delete the folder and inject again';
 for (const [label, respond, reason] of [
   ["reported", () => ({ mode: "replace", languages_processed: [], languages_failed: [["es", copyExists]], backup_id: "", reports: {} }), () => copyExists],
   ["full disk", () => { throw new ApiError(noSpace); }, () => localizeApiError(noSpace)],
   ["inside the game", () => { throw new ApiError(insideGame); }, () => localizeApiError(insideGame)],
+  ["game with a Direct injection", () => { throw new ApiError(injectedGame); }, () => localizeApiError(injectedGame)],
+  ["updated game", () => { throw new ApiError(updatedGame); }, () => localizeApiError(updatedGame)],
+  ["unfinished copy", () => { throw new ApiError(unfinishedCopy); }, () => localizeApiError(unfinishedCopy)],
 ] as const) {
   test(`a refused copy (${label}) says why and lets the user change the options`, async () => {
     resetTransport();

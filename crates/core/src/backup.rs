@@ -1460,7 +1460,7 @@ impl BackupManager {
         preview.replaced.sort();
         preview.recreated.sort();
         preview.identical.sort();
-        let known = crate::injection_transaction::known_contents(&game_lock)?;
+        let known = crate::injection_transaction::known_contents(game_lock.root())?;
         preview.changed_outside = changed_outside(&target, kind, &preview.replaced, &known);
         let removals = if kind == SourceKind::Directory {
             let outputs = crate::injection_transaction::created_outputs_since(

@@ -1699,6 +1699,7 @@ export const en = {
   "api.error.copyUnfinished": "The translated copy \"{path}\" is incomplete because Locust was stopped while creating it. If you played it, keep its saved games first. Then rename or delete that folder and inject again.",
   "api.error.copyExists": "The translated copy \"{path}\" already exists. It may contain your saved games, so Locust does not replace it. Rename or delete it, or choose another output folder.",
   "api.error.injectedFileChanged": "The file {file} changed after the last injection, so nothing was written. If you updated the game, move its whole folder away, put the new version in its place, open it again and inject. Otherwise restore the backup of that injection first.",
+  "api.error.copyOfInjected": "The files of the game already have a Direct injection (for example, {file}), and a copy would start from the translated text. To correct the translation, use Direct. To create a copy, first restore the backup of that injection or open a clean copy of the game.",
   "api.error.copyInsideGame": "The output folder is inside the game. Choose a folder outside it, for example the one that contains the game.",
   "api.error.patchFilesChanged": "{count} file(s) changed after the patch was installed, as after an update of the game: {files}. Nothing was changed. Force puts back the files from before the patch. If the game was updated, let its store check the files afterwards, or install the new version again.",
   "api.error.diskSpace": "There is not enough free disk space: {needed} GB are needed and {free} GB are free.",
