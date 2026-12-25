@@ -250,3 +250,27 @@ fn a_run_into_another_language_is_refused_before_it_mixes_both() {
     ]));
     assert!(stderr(&labelled).contains("translated into es-MX, not fr"));
 }
+
+#[cfg(windows)]
+#[test]
+fn a_game_file_open_in_another_program_is_named() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = Fixture::new("game/script.rpy", SCRIPT);
+    fs::write(fixture.path("games/Hero/game/save.dat"), "save").unwrap();
+    succeeds(fixture.cli(&["extract", "games/Hero", "-o", "hero.db"]));
+    succeeds(fixture.translate("hero.db", "es"));
+    let open = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(fixture.path("games/Hero/game/save.dat"))
+        .unwrap();
+    for output in [&["--direct"][..], &["-o", "copies"]] {
+        let command = ["inject", "games/Hero", "-P", "hero.db", "-l", "es"];
+        let refused = fixture.cli(&[&command[..], output].concat());
+        let message = stderr(&refused);
+        assert!(!refused.status.success());
+        assert!(message.contains("save.dat"), "{message}");
+        assert!(message.contains("Close the programs"), "{message}");
+    }
+    drop(open);
+}

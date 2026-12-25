@@ -502,3 +502,17 @@ fn cli_delete_unverified_requires_confirmation_and_never_overrides_live_referenc
     run(true).assert().success();
     assert!(!backup.path.exists());
 }
+
+#[test]
+fn deleting_a_backup_that_does_not_exist_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    assert_cmd::Command::cargo_bin("locust")
+        .unwrap()
+        .env("LOCUST_DATA_DIR", temp.path().join("profile"))
+        .env("LOCUST_BACKUP_ROOT", temp.path().join("backups"))
+        .args(["delete-backup", "nope"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicates::str::contains("no backup with ID 'nope'"));
+}

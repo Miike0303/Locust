@@ -790,7 +790,13 @@ fn scan_inner(
     }
     let entries = bounded_file_work(&files, file_worker_count(files.len(), bytes), |rel| {
         let path = checked_absolute(&root.join(rel))?;
-        let (sha256, size) = sha256_file(&path)?;
+        let (sha256, size) = sha256_file(&path).map_err(|error| match error {
+            // The system names no file. Usually another program has it open.
+            LocustError::IoError(error) => {
+                failure(format!("cannot read \"{}\": {error}", rel.display()))
+            }
+            error => error,
+        })?;
         Ok((rel.clone(), InventoryEntry::File { size, sha256 }))
     })?;
     for (rel, entry) in entries {
@@ -1812,6 +1818,10 @@ impl BackupManager {
             ));
         }
         Ok(())
+    }
+
+    pub fn has_backup(&self, backup_id: &str) -> Result<bool> {
+        Ok(self.resolve_backup_dir(backup_id)?.try_exists()?)
     }
 
     pub fn delete_backup(&self, backup_id: &str) -> Result<()> {

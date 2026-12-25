@@ -609,7 +609,7 @@ fn prepare_direct_backup(
     let entry = backup_manager.create_backup(selection).map_err(|e| {
         without_backup(
             e,
-            "direct inject is refused without a backup. Free disk space or fix the backup directory, then re-run.",
+            "direct inject is refused without a backup. Close the programs that use the game, free disk space or fix the backup directory, then re-run.",
         )
     })?;
     Ok(DirectBackupRun {
@@ -762,7 +762,7 @@ pub(crate) fn verify_recorded_injection_member(
 
 pub(crate) fn injected_file_changed(rel: &str) -> LocustError {
     LocustError::InjectionError(format!(
-        "source_changed: previously injected file \"{rel}\" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again"
+        "source_changed: previously injected file \"{rel}\" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place, open or extract it again and inject"
     ))
 }
 
@@ -1250,7 +1250,8 @@ impl MultiLangInjector {
             without_backup(
                 e,
                 "injection is refused without a backup for recovery. \
-                 Free up disk space or fix the backup directory, then re-run.",
+                 Close the programs that use the game, free up disk space or fix the backup \
+                 directory, then re-run.",
             )
         })?;
         let provenance = RecordedBackup {

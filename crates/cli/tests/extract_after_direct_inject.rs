@@ -73,6 +73,7 @@ fn extract_refuses_a_game_with_a_direct_injection_and_keeps_the_project() {
 
     let output = fixture.extract().output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("put the new version in its place and extract that"));
     assert!(!output.status.success(), "{stderr}");
     assert!(
         stderr.contains("Direct injection") && stderr.contains("--force"),

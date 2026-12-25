@@ -41,8 +41,11 @@ pub(crate) fn cmd_backups() -> anyhow::Result<()> {
 }
 
 pub(crate) fn cmd_delete_backup(id: &str, confirm_unverified: bool) -> anyhow::Result<()> {
-    BackupManager::new(locust_backup_root())
-        .delete_backup_with_confirmation(id, confirm_unverified)?;
+    let manager = BackupManager::new(locust_backup_root());
+    if !manager.has_backup(id)? {
+        anyhow::bail!("no backup with ID '{id}'; `locust backups` lists them");
+    }
+    manager.delete_backup_with_confirmation(id, confirm_unverified)?;
     println!("Deleted backup {id}.");
     Ok(())
 }
@@ -134,10 +137,17 @@ pub(crate) fn cmd_pivot(
     table.add_row(vec!["Pivoted project", &result.database_path]);
     table.add_row(vec!["Source entries used", &result.entries.to_string()]);
     println!("{table}");
+    // The texts of the new project are in the language of the last run.
+    let runs = src_db.get_translation_runs()?;
+    let source_lang = runs
+        .iter()
+        .rfind(|run| run.strings_translated > 0)
+        .map_or("en", |run| &run.target_lang);
     println!(
         "\nNow translate the new project into any language, e.g.:\n  \
-         locust translate \"{}\" -p grok-sub -s en -t fr",
-        output.display()
+         locust translate \"{}\" -p grok-sub -s {source_lang} -t {}",
+        output.display(),
+        if source_lang == "fr" { "de" } else { "fr" },
     );
     Ok(())
 }
