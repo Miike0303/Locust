@@ -1,4 +1,5 @@
 mod batching;
+mod cost_limit;
 mod dialogue_window;
 mod manager;
 mod protection;
@@ -6,9 +7,8 @@ mod provider;
 mod rate_limit;
 mod retry;
 
-pub use manager::{
-    load_pending_entries, run_fallback_chain, unique_provider_chain, TranslationManager,
-};
+pub use cost_limit::run_fallback_chain;
+pub use manager::{load_pending_entries, unique_provider_chain, TranslationManager};
 pub use protection::collapse_runaway_letters;
 pub use provider::{
     LangPair, ProviderInfo, ProviderRegistry, TranslationOptions, TranslationOptionsRequest,

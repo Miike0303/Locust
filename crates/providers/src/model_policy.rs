@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use locust_core::error::Result;
+use locust_core::error::{LocustError, Result};
 use locust_core::model_policy::{lookup_model_policy, ModelOverrides, ModelPolicy};
 use locust_core::models::{TranslationRequest, TranslationResult};
 use locust_core::translation::{LangPair, TranslationProvider};
@@ -35,6 +35,16 @@ impl ConfiguredProvider {
             self.policy.input_usd_per_million?,
             self.policy.output_usd_per_million?,
         ))
+    }
+
+    /// Do not infer usage from text or total_tokens. Preserve the adapter's
+    /// attribution (batch usage is carried only on its first result).
+    fn set_price(&self, usage: &mut TranslationResult) {
+        if let Some((input, output)) = self.prices() {
+            let tokens = usage.input_tokens.zip(usage.output_tokens);
+            usage.cost_usd =
+                tokens.map(|(i, o)| (f64::from(i) * input + f64::from(o) * output) / 1_000_000.0);
+        }
     }
 }
 
@@ -70,25 +80,31 @@ impl TranslationProvider for ConfiguredProvider {
             .translate(requests)
             .await
             .map_err(|mut error| {
-                if let (Some((input, output)), Some(usage)) = (self.prices(), error.usage_mut()) {
-                    usage.cost_usd = usage
-                        .input_tokens
-                        .zip(usage.output_tokens)
-                        .map(|(i, o)| (f64::from(i) * input + f64::from(o) * output) / 1_000_000.0);
+                if let Some(usage) = error.usage_mut() {
+                    self.set_price(usage);
                 }
                 error
             })?;
-        if let Some((input, output)) = self.prices() {
-            // Do not infer usage from text or total_tokens. Preserve the adapter's
-            // attribution (batch usage is carried only on its first result).
-            for result in &mut results {
-                result.cost_usd = result
-                    .input_tokens
-                    .zip(result.output_tokens)
-                    .map(|(i, o)| (f64::from(i) * input + f64::from(o) * output) / 1_000_000.0);
+        results.iter_mut().for_each(|result| self.set_price(result));
+        Ok(results)
+    }
+    async fn translate_partial(
+        &self,
+        requests: &[TranslationRequest],
+        successes: &mut Vec<TranslationResult>,
+    ) -> Option<Vec<(String, LocustError)>> {
+        let earlier = successes.len();
+        let outcome = self.provider.translate_partial(requests, successes).await;
+        for result in &mut successes[earlier..] {
+            self.set_price(result);
+        }
+        let mut failures = outcome?;
+        for (_, error) in &mut failures {
+            if let Some(usage) = error.usage_mut() {
+                self.set_price(usage);
             }
         }
-        Ok(results)
+        Some(failures)
     }
     async fn estimate_cost(&self, char_count: usize, target_lang: &str) -> Option<f64> {
         match self.prices() {
@@ -103,6 +119,21 @@ impl TranslationProvider for ConfiguredProvider {
     async fn health_check(&self) -> Result<()> {
         self.provider.health_check().await
     }
+}
+
+/// A provider with a policy that only has prices.
+#[cfg(test)]
+pub(crate) fn with_prices(
+    provider: Arc<dyn TranslationProvider>,
+    input: f64,
+    output: f64,
+) -> Arc<dyn TranslationProvider> {
+    let policy = ModelPolicy {
+        input_usd_per_million: Some(input),
+        output_usd_per_million: Some(output),
+        ..Default::default()
+    };
+    Arc::new(ConfiguredProvider { provider, policy })
 }
 
 #[cfg(test)]

@@ -220,6 +220,15 @@ impl TranslationProvider for ClaudeProvider {
             .collect())
     }
 
+    /// One line that spoils the answer does not discard the others.
+    async fn translate_partial(
+        &self,
+        requests: &[TranslationRequest],
+        successes: &mut Vec<TranslationResult>,
+    ) -> Option<Vec<(String, LocustError)>> {
+        crate::halves::in_halves(self, requests, successes).await
+    }
+
     async fn estimate_cost(&self, char_count: usize, _target_lang: &str) -> Option<f64> {
         token_prices::claude(&self.model).map(|price| price.estimate(char_count))
     }
