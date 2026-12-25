@@ -8,6 +8,8 @@
  */
 
 export const REVIEW_PAGE_SIZE = 50;
+/** The context needs every row of the file, so it asks for many at once. */
+export const REVIEW_CONTEXT_PAGE_SIZE = 5000;
 export const REVIEW_PREFETCH_REMAINING = 8;
 
 export type ReviewBucket = "translated" | "reviewed";

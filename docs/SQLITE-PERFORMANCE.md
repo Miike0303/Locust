@@ -1,5 +1,29 @@
 # SQLite editor string-page performance (NEXT-06)
 
+## Update of 2026-12-23
+
+The selective pages (file, tag, search) no longer keep the predecessor SQL. They
+count and sort only the ids of the matches and then read the rows of the page by
+id, in one statement. A status with at most 20,000 matches uses the same form;
+the other status-only and unfiltered pages still walk the id index. The tests
+`selective_pages_equal_the_frozen_window_query` and
+`search_reads_whole_rows_only_for_its_page` replace the two tests of SQL identity
+that the text below names.
+
+Measured on a real project of 271,148 rows, with 86,057 in one file (SQLite
+3.50.4, warm file):
+
+| Query | Before (ms) | After (ms) |
+|---|---:|---:|
+| File, 50 rows, offset 0 | 885 | 285 |
+| File, 50 rows, offset 43,028 | 5,301 | 644 |
+| Search with many matches, offset 43,028 | 21,724 | 605 |
+| Search without matches | 246 | 254 |
+| Status without matches | 2,142 | 0 |
+| Rows by file and status | 1,248 | 339 |
+
+The rest of this document records the decision of NEXT-06.
+
 ## Decision
 
 Restore the guarded count/page optimization. Only unfiltered and status-only

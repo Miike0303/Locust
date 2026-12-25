@@ -26,6 +26,7 @@ import {
   nextFetchPlan,
   pageMatchesPlan,
   prevCurrent,
+  REVIEW_CONTEXT_PAGE_SIZE,
   REVIEW_PAGE_SIZE,
   reviewProgress,
   shouldLoadMore,
@@ -274,11 +275,11 @@ export default function Review() {
     const pages = contextPages.current;
     const load = async () => {
       const rows: StringEntry[] = [];
-      for (let offset = 0; active && gen === loadGenRef.current; offset += REVIEW_PAGE_SIZE) {
+      for (let offset = 0; active && gen === loadGenRef.current; offset += REVIEW_CONTEXT_PAGE_SIZE) {
         const key = JSON.stringify([current.file_path, offset]);
         let page = pages.get(key);
         if (!page) {
-          page = getStrings({ file_path: current.file_path, offset, limit: REVIEW_PAGE_SIZE });
+          page = getStrings({ file_path: current.file_path, offset, limit: REVIEW_CONTEXT_PAGE_SIZE });
           pages.set(key, page);
           void page.catch(() => { pages.delete(key); });
         }
