@@ -8,6 +8,7 @@ use locust_core::extraction::{Extraction, FormatPlugin, InjectionReport};
 use locust_core::models::{OutputMode, StringEntry};
 
 use crate::discovery::find_capital_data_dir;
+use crate::rpgmaker_mv::{display_width, rewrap_row, MIN_WIDTH};
 
 // ─── Ruby Marshal parser/writer ────────────────────────────────────────────
 
@@ -1391,7 +1392,7 @@ impl RpgMakerVxaPlugin {
                 let text = if e.id.ends_with("#msg") {
                     t.to_string()
                 } else {
-                    crate::rpgmaker_mv::rewrap_to_source_width(&e.source, t)
+                    rewrap_row(e, t)
                 };
                 Some((e.id.as_str(), text))
             })
@@ -1686,10 +1687,8 @@ impl RpgMakerVxaPlugin {
             source_lines.push(cmd_first_str(next).unwrap_or_default());
             end += 1;
         }
-        let measure = crate::rpgmaker_mv::line_measure(translation);
-        let max_width = source_lines.iter().map(|t| measure(t)).max().unwrap_or(0);
-
-        let width = max_width.max(40);
+        let widths = source_lines.iter().map(|text| display_width(text));
+        let width = widths.fold(MIN_WIDTH, usize::max);
         let mut lines = if line_code == 405 {
             crate::rpgmaker_mv::scrolling_lines(&source_lines, translation, width)
         } else {
@@ -3335,15 +3334,10 @@ mod tests {
 
         let out = plugin.extract(&dir).unwrap();
         let written = &out.iter().find(|e| e.id == ID).unwrap().source;
-        let width = wrapped
-            .lines()
-            .map(crate::rpgmaker_mv::visible_len)
-            .max()
-            .unwrap();
-        assert!(written.contains('\n'), "should be re-wrapped: {written:?}");
+        assert_eq!(written.lines().count(), 2, "{written:?}");
         for line in written.lines() {
             assert!(
-                crate::rpgmaker_mv::visible_len(line) <= width,
+                crate::rpgmaker_mv::visible_len(line) <= 40,
                 "line over budget: {line:?}"
             );
         }

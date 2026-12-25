@@ -159,12 +159,9 @@ fn repeated_direct(www: bool, encoded: bool) {
             .unwrap_or_else(|| panic!("pass 2 missing {}", row.id));
         if row.source.contains('\n') {
             let width = row.source.lines().map(str::len).max().unwrap();
-            // Event messages have an established 40-column minimum.
-            let width = if row.id.ends_with("#msg") {
-                width.max(40)
-            } else {
-                width
-            };
+            // Event messages and descriptions have a 40-column minimum.
+            let wide = row.id.ends_with("#msg") || row.tags.iter().any(|tag| tag == "description");
+            let width = if wide { width.max(40) } else { width };
             assert!(text.source.contains('\n'));
             assert!(text.source.lines().all(|line| line.len() <= width));
         }
