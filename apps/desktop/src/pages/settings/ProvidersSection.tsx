@@ -40,6 +40,8 @@ export default function ProvidersSection() {
   const saveSettings = useSettingsSave();
   const [testing, setTesting] = useState<Record<string, boolean>>({});
   const [results, setResults] = useState<Record<string, { ok: boolean; message: string }>>({});
+  // Leaving a field with a click on "Test connection" saves it first.
+  const [saving] = useState<{ last: Promise<unknown> | null; changes: Record<string, number> }>(() => ({ last: null, changes: {} }));
 
   const queries = [configQuery, providersQuery];
   const failed = queries.find(query => query.isError);
@@ -52,17 +54,28 @@ export default function ProvidersSection() {
   const handleTest = async (id: string) => {
     if (testing[id]) return;
     setTesting((p) => ({ ...p, [id]: true }));
+    let tested = saving.changes[id];
+    let result: { ok: boolean; message: string };
     try {
-      const r = await checkProviderHealth(id);
-      setResults((p) => ({ ...p, [id]: r }));
+      if (saving.last) await saving.last;
+      tested = saving.changes[id];
+      result = await checkProviderHealth(id);
     } catch (e: any) {
-      setResults((p) => ({ ...p, [id]: { ok: false, message: e.message } }));
+      result = { ok: false, message: e.message };
     }
+    // Not if the settings changed meanwhile: these are not the ones that were tested.
+    if (saving.changes[id] === tested) setResults((p) => ({ ...p, [id]: result }));
     setTesting((p) => ({ ...p, [id]: false }));
   };
 
   const saveKey = async (providerId: string, key: string, value: string) => {
-    return saveSettings({ providers: { [providerId]: { [key]: value } } });
+    setResults(({ [providerId]: _old, ...others }) => others);
+    saving.changes[providerId] = (saving.changes[providerId] ?? 0) + 1;
+    const save = saveSettings({ providers: { [providerId]: { [key]: value } } });
+    saving.last = save;
+    const saved = await save;
+    if (saving.last === save) saving.last = null;
+    return saved;
   };
 
   // A saved key comes back redacted, so its field starts empty. Leaving the

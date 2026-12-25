@@ -14,6 +14,8 @@ pub struct DeepLProvider {
 
 impl DeepLProvider {
     pub fn new(api_key: String, free_tier: bool) -> Self {
+        // The keys of the free plan have this end.
+        let free_tier = free_tier || api_key.trim_end().ends_with(":fx");
         let base_url = if free_tier {
             "https://api-free.deepl.com".to_string()
         } else {
@@ -778,6 +780,16 @@ mod tests {
         let provider = DeepLProvider::new("key".to_string(), false);
         let cost = provider.estimate_cost(1000, "es").await;
         assert_eq!(cost, Some(0.02));
+    }
+
+    /// The keys of the free plan end with `:fx` and only work at its address.
+    #[test]
+    fn a_free_key_uses_the_free_address() {
+        for (key, free) in [("key:fx", true), (" key:fx\n", true), ("key", false)] {
+            let provider = DeepLProvider::new(key.to_string(), false);
+            assert_eq!(provider.is_free(), free, "{key}");
+            assert_eq!(provider.base_url.contains("api-free"), free, "{key}");
+        }
     }
 
     #[tokio::test]
