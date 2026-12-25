@@ -11,7 +11,7 @@ use crate::models::{
     INJECTION_SOURCE_METADATA_KEY, STALE_TRANSLATION_METADATA_KEY,
 };
 
-use super::html_ids::{saved_html_ids, SavedRow};
+use super::html_ids::{saved_html_ids, SavedRow, MARKER};
 use super::memory::correct_memory;
 use super::moved_rows::{moved_rows, MovedRows};
 use super::{
@@ -261,7 +261,8 @@ impl Database {
 
     /// Whether a merge of `entries` can remove a row that has a translation. The
     /// same id can name another text after an update. Only a `complete` extraction
-    /// tells that a row is gone.
+    /// tells that a row is gone. An HTML row can have a saved id that is not the one
+    /// of now, so nothing tells yet whether another text takes its place.
     pub(crate) fn may_remove_translations(
         &self,
         entries: &[StringEntry],
@@ -274,6 +275,9 @@ impl Database {
                 (entry.id.as_str(), (entry.source.as_str(), identity))
             })
             .collect();
+        let html = entries
+            .iter()
+            .any(|entry| entry.metadata.contains_key("html_start"));
         let conn = lock_connection(&self.conn);
         let mut stmt =
             conn.prepare("SELECT id, metadata, source FROM strings WHERE translation <> ''")?;
@@ -281,7 +285,7 @@ impl Database {
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let Some((source, identity)) = incoming.get(id.as_str()) else {
-                if complete {
+                if complete || (html && id.contains(MARKER)) {
                     return Ok(true);
                 }
                 continue;
@@ -1266,7 +1270,7 @@ impl Database {
         }
         // Rows at the place of a moved one, with another text.
         let mut changed_after_move = HashSet::new();
-        let html_ids = saved_html_ids(
+        let (html_ids, html_pages) = saved_html_ids(
             entries,
             existing.iter().map(|(id, row)| SavedRow {
                 id,
@@ -1478,13 +1482,11 @@ impl Database {
             ..MergeStats::default()
         };
 
-        // Unity and HTML rows were matched above, and a pivot only gets here when
-        // every row is still in its place.
-        let already_matched = entries.iter().any(|entry| {
-            ["unity_identity", "html_start"]
-                .iter()
-                .any(|key| entry.metadata.contains_key(*key))
-        });
+        // Unity rows were matched above, and a pivot only gets here when every row
+        // is still in its place.
+        let already_matched = entries
+            .iter()
+            .any(|entry| entry.metadata.contains_key("unity_identity"));
         let moved = if database_is_pivoted || already_matched {
             MovedRows::default()
         } else {
@@ -1495,6 +1497,7 @@ impl Database {
                 incoming
                     .iter()
                     .map(|(id, entry)| (id.as_str(), entry.source.as_str())),
+                &html_pages,
                 !preserve_missing,
             )
         };

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::models::StringEntry;
 
-const MARKER: &str = "#html:";
+pub(super) const MARKER: &str = "#html:";
 
 pub(super) struct SavedRow<'a> {
     pub id: &'a str,
@@ -16,11 +16,12 @@ pub(super) struct SavedRow<'a> {
 /// Saved ids of HTML rows whose id still starts with the page's full path, or
 /// with the path as it was typed, by the id the plugin gives them now (the path
 /// inside the game folder). Merging under the saved id keeps the row, its
-/// translation and its history, also when the game was moved since.
+/// translation and its history, also when the game was moved since. The second map
+/// has the page of now for each page name in the saved ids.
 pub(super) fn saved_html_ids<'a>(
     entries: &[StringEntry],
     saved: impl Iterator<Item = SavedRow<'a>>,
-) -> HashMap<String, String> {
+) -> (HashMap<String, String>, HashMap<String, String>) {
     let incoming: HashMap<&str, &StringEntry> = entries
         .iter()
         .filter(|entry| entry.metadata.contains_key("html_start"))
@@ -35,7 +36,7 @@ pub(super) fn saved_html_ids<'a>(
         })
         .collect();
     if pages.is_empty() {
-        return HashMap::new();
+        return Default::default();
     }
     // The game's folder, ending in `/`.
     let here = pages
@@ -68,7 +69,8 @@ pub(super) fn saved_html_ids<'a>(
         .into_iter()
         .max_by_key(|(folder, count)| (*count, Reverse(folder.len()), Reverse(folder.clone())))
         .map(|(folder, _)| folder);
-    saved
+    let mut page_names = HashMap::new();
+    let ids = saved
         .iter()
         .filter_map(|row| {
             let (path, start) = row.id.rsplit_once(MARKER)?;
@@ -80,6 +82,14 @@ pub(super) fn saved_html_ids<'a>(
                     .to_string(),
             };
             let now = format!("{page}{MARKER}{start}");
+            // An id with the path inside the game already has the name of its page.
+            let file = with_slashes(row.file_path);
+            let relative = file
+                .strip_suffix(with_slashes(path).as_str())
+                .is_some_and(|folder| folder.ends_with('/'));
+            if known.is_some() || !relative {
+                page_names.entry(path.to_string()).or_insert(page);
+            }
             let entry = incoming.get(now.as_str())?;
             // A folder that was only worked out could belong to another game, or
             // the page could be another one: the text has to be the same.
@@ -88,7 +98,8 @@ pub(super) fn saved_html_ids<'a>(
             let free = !saved_ids.contains(now.as_str()) && !incoming.contains_key(row.id);
             (same_row && free).then(|| (now, row.id.to_string()))
         })
-        .collect()
+        .collect();
+    (ids, page_names)
 }
 
 /// The folders, ending in `/`, inside which `path` is one of the game's pages.

@@ -3,6 +3,8 @@ use std::ops::Range;
 
 use rusqlite::{params, Connection};
 
+use super::html_ids::MARKER as HTML;
+
 /// Id and text of a row.
 type Row<'a> = (&'a str, &'a str);
 
@@ -17,25 +19,37 @@ pub(super) struct MovedRows {
 
 /// Many formats name a row by its place in the file (`script.rpy#12`), so one new
 /// line changes the ids of all the lines after it. Finds the saved rows again by
-/// their text and order; `file#place` is the only thing known about the ids. Without
-/// a `complete` extraction, the rows of a part that has none now were not read.
+/// their text and order; `file#place` is the only thing known about the ids. `pages`
+/// has the name that a saved page of an HTML game has now. Without a `complete`
+/// extraction, the rows of a part that has none now were not read.
 pub(super) fn moved_rows<'a>(
     saved: impl Iterator<Item = Row<'a>>,
     now: impl Iterator<Item = Row<'a>>,
+    pages: &'a HashMap<String, String>,
     complete: bool,
 ) -> MovedRows {
-    let mut files: HashMap<&str, (Vec<Row>, Vec<Row>)> = HashMap::new();
+    let mut files: HashMap<File, (Vec<Row>, Vec<Row>)> = HashMap::new();
     for row in saved {
-        if let Some((file, _)) = row.0.split_once('#') {
+        if let Some(file) = File::of(row.0, pages) {
             files.entry(file).or_default().0.push(row);
         }
     }
+    let mut new_files: HashMap<File, Vec<Row>> = HashMap::new();
     for row in now {
-        if let Some((file, _)) = row.0.split_once('#') {
-            if let Some((_, rows)) = files.get_mut(file) {
-                rows.push(row);
+        if let Some(file) = File::of(row.0, pages) {
+            match files.get_mut(&file) {
+                Some((_, rows)) => rows.push(row),
+                None => new_files.entry(file).or_default().push(row),
             }
         }
+    }
+    // The page of a game often has the version in its name.
+    new_files.retain(|file, _| matches!(file, File::Page(_)));
+    let mut gone = files
+        .iter_mut()
+        .filter(|(file, (_, now))| matches!(file, File::Page(_)) && now.is_empty());
+    if let (Some((_, (_, rows))), None, 1) = (gone.next(), gone.next(), new_files.len()) {
+        rows.extend(new_files.into_values().flatten());
     }
     let mut moved = MovedRows::default();
     for (mut saved, now) in files.into_values() {
@@ -55,8 +69,8 @@ impl MovedRows {
         if now.is_empty() || rows.all(|(id, text)| places.get(id) == Some(text)) {
             return;
         }
-        saved.sort_by_cached_key(|row| (place(row.0), row.0));
-        now.sort_by_cached_key(|row| (place(row.0), row.0));
+        saved.sort_by_cached_key(|row| (place(place_name(row.0)), row.0));
+        now.sort_by_cached_key(|row| (place(place_name(row.0)), row.0));
 
         // The same text of the same kind, as a number.
         let mut keys: HashMap<(String, &str), usize> = HashMap::new();
@@ -233,10 +247,17 @@ impl Pairs {
     }
 
     fn join_same_ids(&mut self, from: &[usize], to: &[usize], saved: &[Row], now: &[Row]) {
-        let places: HashMap<&str, usize> = to.iter().map(|&row| (now[row].0, row)).collect();
-        for &row in from {
-            if let Some(&to) = places.get(saved[row].0) {
-                self.join(row, to);
+        // Two passages can have the same name: the whole id goes first.
+        let whole: fn(&str) -> &str = |id| id;
+        for name in [whole, stable_id] {
+            let places: HashMap<&str, usize> =
+                to.iter().map(|&row| (name(now[row].0), row)).collect();
+            for &row in from {
+                let to = places.get(name(saved[row].0)).copied();
+                let free = |to: &usize| self.of_now[*to].is_none();
+                if let (None, Some(to)) = (self.of_saved[row], to.filter(free)) {
+                    self.join(row, to);
+                }
             }
         }
     }
@@ -351,6 +372,47 @@ fn single_values(
     run
 }
 
+/// What holds the rows that are compared with each other.
+#[derive(PartialEq, Eq, Hash)]
+enum File<'a> {
+    Named(&'a str),
+    Page(&'a str),
+    /// SugarCube numbers the passages again in each version; the name stays.
+    Passage(&'a str),
+}
+
+impl<'a> File<'a> {
+    fn of(id: &'a str, pages: &'a HashMap<String, String>) -> Option<Self> {
+        if let Some((page, _)) = id.rsplit_once(HTML) {
+            return Some(Self::Page(pages.get(page).map_or(page, String::as_str)));
+        }
+        let (file, place) = id.split_once('#')?;
+        Some(match place.split_once('#') {
+            Some((name, _)) if is_passage(file) => Self::Passage(name),
+            _ => Self::Named(file),
+        })
+    }
+}
+
+fn is_passage(file: &str) -> bool {
+    file.strip_prefix("passage_")
+        .is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// An id without the number of its passage.
+fn stable_id(id: &str) -> &str {
+    match id.split_once('#') {
+        Some((file, place)) if is_passage(file) => place,
+        _ => id,
+    }
+}
+
+/// The part of an id after its file.
+fn place_name(id: &str) -> &str {
+    let place = id.rsplit_once(HTML).or_else(|| id.split_once('#'));
+    place.map_or(id, |(_, place)| place)
+}
+
 /// The file that an id names, or the last one inside an archive.
 fn part(id: &str) -> &str {
     let mut end = 0;
@@ -368,7 +430,7 @@ fn part(id: &str) -> &str {
 
 /// An id without its numbers: two rows of the same kind differ only in their place.
 fn kind(id: &str) -> String {
-    let place = id.split_once('#').map_or(id, |(_, place)| place);
+    let place = place_name(id);
     place.chars().filter(|c| !c.is_ascii_digit()).collect()
 }
 

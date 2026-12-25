@@ -1682,6 +1682,63 @@ async fn an_incomplete_update_does_not_move_the_lines_of_a_part_that_was_not_rea
 }
 
 #[tokio::test]
+async fn an_update_keeps_the_lines_of_a_passage_that_has_another_number() {
+    let db = Database::open_in_memory().unwrap();
+    let saved = [
+        ("passage_1#Start#0", "Hello."),
+        ("passage_2#Shop#0", "Welcome."),
+        ("passage_2#Shop#1", "Buy"),
+        ("passage_3#Map#1#0", "North"),
+    ];
+    db.merge_entries(&stable_rows(&saved)).unwrap();
+    for (id, text) in saved {
+        let text = format!("es:{text}");
+        assert!(db.save_translation(id, &text, "mock").await.unwrap());
+    }
+    // Twine numbers the passages again after a new one.
+    let now = [
+        ("passage_1#Start#0", "Hello."),
+        ("passage_2#Garden#0", "Buy"),
+        ("passage_3#Shop#0", "Welcome."),
+        ("passage_3#Shop#1", "New"),
+        ("passage_3#Shop#2", "Buy"),
+        ("passage_4#Map#1#0", "To the north"),
+    ];
+    let stats = db.merge_entries(&stable_rows(&now)).unwrap();
+    assert_eq!((stats.added, stats.removed), (2, 0));
+    assert_eq!(translation(&db, "passage_1#Start#0").unwrap(), "es:Hello.");
+    assert_eq!(translation(&db, "passage_2#Garden#0"), None);
+    assert_eq!(translation(&db, "passage_3#Shop#0").unwrap(), "es:Welcome.");
+    assert_eq!(translation(&db, "passage_3#Shop#1"), None);
+    assert_eq!(translation(&db, "passage_3#Shop#2").unwrap(), "es:Buy");
+    // An edited text keeps the old translation for review.
+    let edited = db.get_entry("passage_4#Map#1#0").unwrap().unwrap();
+    assert_eq!(edited.translation.as_deref(), Some("es:North"));
+    assert_eq!(edited.status, StringStatus::Pending);
+}
+
+/// Two passages can have the same name. Then only the number tells them apart.
+#[tokio::test]
+async fn an_update_does_not_mix_passages_with_the_same_name() {
+    let db = Database::open_in_memory().unwrap();
+    let saved = [("passage_3#Shop#0", "One"), ("passage_7#Shop#0", "Two")];
+    db.merge_entries(&stable_rows(&saved)).unwrap();
+    for (id, text) in saved {
+        let text = format!("es:{text}");
+        assert!(db.save_translation(id, &text, "mock").await.unwrap());
+    }
+    let now = [("passage_3#Shop#0", "Three"), ("passage_7#Shop#0", "Four")];
+    let stats = db.merge_entries(&stable_rows(&now)).unwrap();
+    assert_eq!((stats.added, stats.removed), (0, 0));
+    assert_eq!(translation(&db, "passage_3#Shop#0").unwrap(), "es:One");
+    assert_eq!(translation(&db, "passage_7#Shop#0").unwrap(), "es:Two");
+    // With other numbers, one of them is found and nothing fails.
+    let now = [("passage_4#Shop#0", "Five"), ("passage_8#Shop#0", "Six")];
+    let stats = db.merge_entries(&stable_rows(&now)).unwrap();
+    assert_eq!((stats.added, stats.removed), (1, 1));
+}
+
+#[tokio::test]
 async fn an_update_moves_rows_only_inside_their_file_and_kind() {
     let db = Database::open_in_memory().unwrap();
     let event = |command: usize, kind: &str, text: &str| {
