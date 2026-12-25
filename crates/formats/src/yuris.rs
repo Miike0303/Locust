@@ -52,6 +52,9 @@ const HEADER_SIZE: usize = 0x20;
 const INST_SIZE: usize = 4;
 const ATTR_DESC_SIZE: usize = 12;
 const PUSH_STRING: u8 = 0x4D;
+/// Physical check of the injection. It says nothing to a translator or a provider,
+/// so it stays out of the row's context.
+const LAYOUT_METADATA_KEY: &str = "yuris_layout";
 
 const ATTR_RAW: i16 = 0;
 const ATTR_EXPRESSION: i16 = 3;
@@ -1403,7 +1406,7 @@ fn entries_from_ystb_bytes(
 /// tail. Payloads, offsets and section sizes are excluded, so a script that
 /// Locust already injected (Direct mode) still accepts its own physical rows,
 /// while an added, removed or retyped attribute invalidates every old row.
-fn layout_context(ystb: &DecryptedYstb) -> String {
+fn layout_fingerprint(ystb: &DecryptedYstb) -> String {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
     if ystb.caption {
@@ -1426,6 +1429,15 @@ fn layout_context(ystb: &DecryptedYstb) -> String {
     format!("yuris-layout-sha1={:x}", h.finalize())
 }
 
+/// The layout that a row was read from. Projects saved by earlier versions keep it in
+/// the context until the game is opened again.
+fn row_layout(entry: &StringEntry) -> Option<&str> {
+    match entry.metadata.get(LAYOUT_METADATA_KEY) {
+        Some(layout) => layout.as_str(),
+        None => entry.context.as_deref(),
+    }
+}
+
 /// The version of a script that has text in a layout that Locust does not know.
 fn unknown_version(bytes: &[u8]) -> Option<u32> {
     let version = read_u32(bytes, 4).filter(|_| bytes.starts_with(YSTB_MAGIC))?;
@@ -1442,7 +1454,7 @@ fn entries_with_commands(
         return Ok(Vec::new());
     };
     let mut all = Vec::with_capacity(ystb.strings.len());
-    let context = layout_context(&ystb);
+    let layout = layout_fingerprint(&ystb);
     for s in ystb.strings.iter().filter(|s| s.role.offers(&s.text)) {
         let id = if ystb.caption {
             format!("{rel}#caption")
@@ -1462,7 +1474,9 @@ fn entries_with_commands(
             );
         }
         entry.tags = vec!["dialogue".into()];
-        entry.context = Some(context.clone());
+        entry
+            .metadata
+            .insert(LAYOUT_METADATA_KEY.into(), layout.clone().into());
         all.push(entry);
     }
     Ok(all)
@@ -1515,7 +1529,7 @@ fn translations_with_skip_reasons(
 ) {
     let mut translations = HashMap::new();
     let mut reasons = std::collections::BTreeMap::<String, usize>::new();
-    let context = layout_context(ystb);
+    let layout = layout_fingerprint(ystb);
     for e in file_entries {
         let Some(t) = e.translation.as_deref() else {
             *reasons.entry("untranslated".into()).or_default() += 1;
@@ -1533,7 +1547,7 @@ fn translations_with_skip_reasons(
             }) {
                 // The current text is not compared with `e.source`: after a Direct
                 // injection it is the previous translation by design.
-                if e.context.as_deref() != Some(context.as_str()) {
+                if row_layout(e) != Some(layout.as_str()) {
                     warnings.push(format!("skip {}: physical layout changed", e.id));
                     *reasons.entry("source_changed".into()).or_default() += 1;
                     continue;
@@ -2132,7 +2146,7 @@ mod tests {
                 _ => Some("Translated".into()),
             };
             if reason == "source_changed" {
-                row.context = None;
+                row.metadata.remove("yuris_layout");
             }
             if reason == "invalid_locator" {
                 row.id = "story.ybn#arg0".into();
@@ -2142,6 +2156,41 @@ mod tests {
             report.classify_remaining_skips();
             assert_eq!(report.skip_reasons, [(reason.into(), 1)].into(), "{reason}");
             assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn rows_have_no_technical_context_and_rows_of_older_projects_still_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("story.ybn");
+        let script = |more: bool| {
+            let mut commands = vec![(108, vec![(0, ATTR_RAW, b"Hello world".to_vec())])];
+            if more {
+                commands.push((108, vec![(0, ATTR_RAW, b"Another line".to_vec())]));
+            }
+            real_layout(&commands, 0)
+        };
+        fs::write(&path, script(false)).unwrap();
+        let plugin = YurisPlugin::new();
+        let mut row = plugin.extract(dir.path()).unwrap().remove(0);
+        assert_eq!(row.context, None);
+        row.translation = Some("Translated".into());
+        let mut old = row.clone();
+        let layout = old.metadata.remove("yuris_layout").unwrap();
+        old.context = Some(layout.as_str().unwrap().into());
+        assert!(layout.as_str().unwrap().starts_with("yuris-layout-sha1="));
+        for row in [row, old] {
+            fs::write(&path, script(false)).unwrap();
+            let report = plugin
+                .inject(dir.path(), std::slice::from_ref(&row))
+                .unwrap();
+            assert_eq!(report.strings_written, 1);
+            assert_eq!(plugin.extract(dir.path()).unwrap()[0].source, "Translated");
+            // A script with another layout is still refused.
+            fs::write(&path, script(true)).unwrap();
+            let report = plugin.inject(dir.path(), &[row]).unwrap();
+            assert_eq!(report.strings_written, 0);
+            assert_eq!(fs::read(&path).unwrap(), script(true));
         }
     }
 
@@ -2274,7 +2323,7 @@ mod tests {
                     let after = load_ystb(&bytes, "partial").unwrap().unwrap();
                     assert_eq!(after.key, before.key);
                     assert_eq!(after.attrs[0].offset, 0);
-                    assert_eq!(layout_context(&before), layout_context(&after));
+                    assert_eq!(layout_fingerprint(&before), layout_fingerprint(&after));
                     let (_, _, old_values, _) = section_offsets(&before.hdr);
                     let (_, _, new_values, _) = section_offsets(&after.hdr);
                     for (index, (old, new)) in before.attrs.iter().zip(&after.attrs).enumerate() {
@@ -2550,7 +2599,7 @@ mod tests {
             assert_eq!(translations.len(), 1);
             let output = inject_into_ystb(&before, &translations).unwrap();
             let after = load_ystb(&output, "story").unwrap().unwrap();
-            assert_eq!(layout_context(&before), layout_context(&after));
+            assert_eq!(layout_fingerprint(&before), layout_fingerprint(&after));
             let (_, _, old_values, old_lines) = section_offsets(&before.hdr);
             let (_, _, new_values, new_lines) = section_offsets(&after.hdr);
             assert_eq!(&before.data[old_lines..], &after.data[new_lines..]);
