@@ -1699,9 +1699,16 @@ fn inventory(root: &Path, selection: &Path, skip_recovery: bool) -> Result<Inven
 }
 
 fn copy_verified(source: &Path, dest: &Path, expected: &Fingerprint) -> Result<()> {
+    copy_checked(source, dest, expected, true)
+}
+
+/// `durable` when the copy must survive a power cut.
+fn copy_checked(source: &Path, dest: &Path, expected: &Fingerprint, durable: bool) -> Result<()> {
     let mut output = File::create_new(dest)?;
     std::io::copy(&mut File::open(source)?, &mut output)?;
-    output.sync_all()?;
+    if durable {
+        output.sync_all()?;
+    }
     drop(output);
     fs::set_permissions(dest, fs::metadata(source)?.permissions())?;
     if fingerprint(dest)? != *expected {
@@ -1711,6 +1718,21 @@ fn copy_verified(source: &Path, dest: &Path, expected: &Fingerprint) -> Result<(
         )));
     }
     Ok(())
+}
+
+/// Take a changed file out of the working copy. A second copy would need the size
+/// of the archive once more.
+fn take_result(source: &Path, dest: &Path, expected: &Fingerprint) -> Result<()> {
+    let moved = fs::OpenOptions::new()
+        .write(true)
+        .open(source)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| fs::rename(source, dest));
+    match moved {
+        Ok(()) => Ok(()),
+        // Read-only, or in use.
+        Err(_) => copy_verified(source, dest, expected),
+    }
 }
 
 // Only files named in a durable inventory, with exactly matching bytes, are
@@ -1735,7 +1757,7 @@ fn cleanup_inventory(root: &Path, inventory: &Inventory) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_work(operation: &Operation) -> Result<()> {
+fn cleanup_known_work(operation: &Operation) -> Result<()> {
     let path = operation.directory.join("work-inventory.json");
     if !path.try_exists()? {
         return Ok(());
@@ -1745,18 +1767,50 @@ fn cleanup_work(operation: &Operation) -> Result<()> {
     if operation.directory.join("work").is_dir() {
         cleanup_inventory(&operation.directory.join("work"), &inventory)?;
     }
-    if operation.directory.join("plan.json").try_exists()? {
-        let plan = operation.plan()?;
-        ensure_no_links(&operation.directory, Path::new("results"))?;
-        for (index, change) in plan.files.iter().enumerate() {
-            let relative = Path::new("results").join(index.to_string());
-            ensure_no_links(&operation.directory, &relative)?;
-            let path = operation.directory.join(relative);
-            if path.is_file() && fingerprint(&path)? == change.result {
-                fs::remove_file(path)?;
-            }
+    Ok(())
+}
+
+/// Remove the private copies of an operation that is not pending: the working copy
+/// of the game, also when it is incomplete, and the outputs that were not installed.
+/// The originals are only useless when nothing was installed.
+fn remove_private_copies(directory: &Path, phase: &Phase) -> Result<()> {
+    if phase.pending().is_some() {
+        return Err(error("the injection is unfinished"));
+    }
+    let originals = (*phase == Phase::Aborted).then_some("originals");
+    for name in ["work", "results"].into_iter().chain(originals) {
+        ensure_no_links(directory, Path::new(name))?;
+        let path = directory.join(name);
+        if path.try_exists()? {
+            // Links inside are removed, not followed.
+            fs::remove_dir_all(path)?;
         }
-        let _ = fs::remove_dir(operation.directory.join("results"));
+    }
+    Ok(())
+}
+
+fn cleanup_work(operation: &Operation) -> Result<()> {
+    remove_private_copies(&operation.directory, &operation.phase)
+}
+
+/// Copies that could not be removed at the time, for example because a program was
+/// still reading them. No operation is pending when this is called.
+fn remove_earlier_copies(root: &Path) -> Result<()> {
+    let relative = Path::new(STORE_DIR).join("operations");
+    if !validate_store(root)? || !root.join(&relative).try_exists()? {
+        return Ok(());
+    }
+    ensure_no_links(root, &relative)?;
+    for entry in fs::read_dir(root.join(relative))? {
+        let entry = entry?;
+        let removed = history_phase(root, &entry).and_then(|phase| match phase {
+            Some(phase) => remove_private_copies(&entry.path(), &phase),
+            None => Ok(()),
+        });
+        if let Err(e) = removed {
+            let operation = entry.path();
+            tracing::warn!("copies of an earlier injection stay in {operation:?}: {e}");
+        }
     }
     Ok(())
 }
@@ -1893,6 +1947,9 @@ fn run_with_mode_hook<B, T>(
             "an installed patch operation is unfinished; recover that patch before injecting",
         ));
     }
+    if let Err(e) = remove_earlier_copies(root) {
+        tracing::warn!("copies of earlier injections stay: {e}");
+    }
     ensure_space_for_work(root, size_of(root, &selected))?;
     let mut backup = backup()?;
     let before = inventory(root, &selected, true)?;
@@ -1912,14 +1969,23 @@ fn run_with_mode_hook<B, T>(
     let mut operation = initialize_operation(root, active, hook)?;
     publish(root, &store.join("active.json"), &operation.active)?;
     hook(Step::Preparing)?;
-    let prepared = prepare(&operation, &selected, &before, |work, selected| {
-        inject(work, selected, &backup)
-    });
+    let mut untracked = false;
+    let prepared = prepare(
+        &operation,
+        &selected,
+        &before,
+        &mut untracked,
+        |work, selected| inject(work, selected, &backup),
+    );
     let (mut report, plan) = match prepared {
         Ok(value) => value,
         Err(e) => {
             operation.set_phase(Phase::Aborted)?;
-            let _ = cleanup_work(&operation);
+            let _ = if untracked {
+                cleanup_known_work(&operation)
+            } else {
+                cleanup_work(&operation)
+            };
             return Err(e);
         }
     };
@@ -2365,6 +2431,7 @@ fn prepare(
     operation: &Operation,
     selected: &Path,
     before: &Inventory,
+    untracked: &mut bool,
     inject: impl FnOnce(&Path, &Path) -> Result<InjectionReport>,
 ) -> Result<(InjectionReport, Plan)> {
     let work = operation.directory.join("work");
@@ -2392,7 +2459,8 @@ fn prepare(
     let workers = file_worker_count(copies.len(), bytes);
     bounded_file_work(&copies, workers, |(rel, value)| {
         ensure_no_links(&operation.root, rel)?;
-        copy_verified(&operation.root.join(rel), &work.join(rel), value)
+        // Lost with the power, this copy is made again.
+        copy_checked(&operation.root.join(rel), &work.join(rel), value, false)
     })?;
     let selected_copy = if selected.is_file() {
         work.join(selected.file_name().unwrap())
@@ -2405,6 +2473,7 @@ fn prepare(
     let after = inventory(&work, &work, false)?;
     for path in after.files.keys() {
         if new_scratch(path, before) && !tracked.owns_file(&work.join(path)) {
+            *untracked = true;
             return Err(error(format!("untracked staging data left by plugin: {path}; private copy retained for diagnosis")));
         }
     }
@@ -2470,7 +2539,7 @@ fn prepare(
                 value,
             )?;
         }
-        copy_verified(
+        take_result(
             &work.join(safe_game_rel(path)?),
             &operation.directory.join("results").join(index.to_string()),
             result,

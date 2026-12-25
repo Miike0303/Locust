@@ -1239,6 +1239,154 @@ fn store_publication_failure_does_not_create_an_unrecoverable_namespace() {
     run(&root, "fixture", None, || Ok(()), plugin, |_| Ok(())).unwrap();
 }
 
+fn private_copies(directory: &Path) -> Vec<&'static str> {
+    let names = ["work", "results", "originals"].into_iter();
+    names.filter(|name| directory.join(name).exists()).collect()
+}
+
+fn newest_operation(root: &Path) -> PathBuf {
+    load(&root.canonicalize().unwrap())
+        .unwrap()
+        .unwrap()
+        .directory
+}
+
+#[test]
+fn a_failed_injection_leaves_no_copies_of_the_game() {
+    let outer = fixture();
+    let root = outer.path().join("game");
+    let before = snapshot(&root);
+    let result = run(
+        &root,
+        "fixture",
+        None,
+        || Ok(()),
+        |work, selected| {
+            plugin(work, selected)?;
+            Err(error("the archive cannot be read"))
+        },
+        |_| Ok(()),
+    );
+    assert!(result.unwrap_err().to_string().contains("cannot be read"));
+    assert_eq!(snapshot(&root), before);
+    assert!(private_copies(&newest_operation(&root)).is_empty());
+
+    // The game changed after the files were prepared.
+    let changed = root.join("data/header.bin");
+    let result = run_with_hook(
+        &root,
+        "fixture",
+        None,
+        || Ok(()),
+        plugin,
+        |_| Ok(()),
+        &mut |step| {
+            if step == Step::OutputsPrepared {
+                fs::write(&changed, b"another version")?;
+            }
+            Ok(())
+        },
+    );
+    assert!(result.unwrap_err().to_string().contains("game changed"));
+    assert!(private_copies(&newest_operation(&root)).is_empty());
+}
+
+#[test]
+fn an_interrupted_copy_of_the_game_is_removed_without_following_links() {
+    let outer = fixture();
+    let root = outer.path().join("game");
+    interrupted(&root, Step::Preparing);
+    let directory = newest_operation(&root);
+    fs::create_dir_all(directory.join("work/data")).unwrap();
+    fs::write(directory.join("work/data/half.bin"), b"half of a file").unwrap();
+    let locked = directory.join("work/data/locked.bin");
+    fs::write(&locked, b"locked").unwrap();
+    let mut permissions = fs::metadata(&locked).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&locked, permissions).unwrap();
+    let foreign = outer.path().join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("kept.txt"), b"kept").unwrap();
+    // Needs a permission on Windows.
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_dir(&foreign, directory.join("work/link"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&foreign, directory.join("work/link")).unwrap();
+
+    let report = recover(&root, Default::default()).unwrap();
+    assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+    assert!(private_copies(&directory).is_empty());
+    assert_eq!(fs::read(foreign.join("kept.txt")).unwrap(), b"kept");
+}
+
+#[test]
+fn an_injection_removes_the_copies_that_earlier_ones_left() {
+    let outer = fixture();
+    let root = outer.path().join("game");
+    let inject = |text: &'static [u8]| {
+        run(
+            &root,
+            "fixture",
+            None,
+            || Ok(()),
+            |work, _| {
+                fs::write(work.join("data/a.bin"), text)?;
+                Ok(InjectionReport {
+                    skip_reasons: BTreeMap::new(),
+                    files_modified: 1,
+                    strings_written: 1,
+                    strings_skipped: 0,
+                    warnings: vec![],
+                    files_written: vec![],
+                })
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        newest_operation(&root)
+    };
+    let completed = inject(b"first");
+    fs::create_dir(completed.join("work")).unwrap();
+    fs::write(completed.join("work/a.bin"), b"left by an older version").unwrap();
+    // Another entry that cannot be cleaned does not matter.
+    let damaged = completed.with_file_name(uuid::Uuid::nil().to_string());
+    fs::create_dir(&damaged).unwrap();
+    fs::write(damaged.join("phase.json"), b"?").unwrap();
+    inject(b"second");
+    // The originals of a completed injection can still be needed.
+    assert_eq!(private_copies(&completed), ["originals"]);
+}
+
+#[test]
+fn a_changed_file_is_moved_out_of_the_working_copy() {
+    let outer = fixture();
+    let root = outer.path().join("game");
+    run_with_hook(
+        &root,
+        "fixture",
+        None,
+        || Ok(()),
+        plugin,
+        |_| Ok(()),
+        &mut |step| {
+            if step == Step::OutputsPrepared {
+                let directory = newest_operation(&root);
+                assert!(!directory.join("work/data/a.bin").exists());
+                assert_eq!(
+                    fs::read(directory.join("results/0")).unwrap(),
+                    b"translated payload"
+                );
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(root.join("data/a.bin")).unwrap(),
+        b"translated payload"
+    );
+}
+
 #[test]
 fn unknown_new_staging_data_is_diagnosed_and_preserved_before_game_mutation() {
     let outer = fixture();
