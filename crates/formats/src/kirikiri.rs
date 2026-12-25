@@ -894,10 +894,28 @@ fn kag_slots(text: &str) -> Vec<KagSlot> {
     out
 }
 
+/// Whether the script shows nothing, and starts no other part, from the line of a name
+/// to the text at `end`. Lines such as `……` are not offered, but they are spoken.
+fn only_commands(text: &str, name: usize, end: usize) -> bool {
+    let line = text[..name].rfind(['\r', '\n']).map_or(0, |at| at + 1);
+    let between = text.get(line..end).unwrap_or_default();
+    between.split(['\r', '\n']).all(|line| {
+        let line = line.trim().trim_end_matches('\\').trim_end();
+        line.is_empty() || line.starts_with([';', '@']) || is_pure_tag_line(line)
+    })
+}
+
 fn extract_lines_from_text(text: &str, rel: &str, file_path: PathBuf) -> Vec<StringEntry> {
+    // A name belongs to the text right after it. What follows can be narration, and
+    // no mark in the script says so.
+    let mut speaker: Option<(usize, String)> = None;
     kag_slots(text)
         .into_iter()
         .map(|slot| {
+            let name = matches!(slot.kind, KagSlotKind::Name(_))
+                .then(|| (slot.start, slot.source.clone()));
+            let said_by = std::mem::replace(&mut speaker, name);
+            let start = slot.start;
             let mut entry = StringEntry::new(
                 format!("{rel}#{}", slot.locator),
                 slot.source,
@@ -909,6 +927,11 @@ fn extract_lines_from_text(text: &str, rel: &str, file_path: PathBuf) -> Vec<Str
                 KagSlotKind::Choice(_) => "choice",
             }
             .into()];
+            if let Some((_, name)) = said_by.filter(|(name, _)| {
+                matches!(slot.kind, KagSlotKind::Dialogue) && only_commands(text, *name, start)
+            }) {
+                entry.metadata.insert("speaker".into(), name.trim().into());
+            }
             entry
         })
         .collect()
@@ -2937,6 +2960,45 @@ This is narration.\r\n\
         }
         let arbitrary = "[macro name=private][jump storage=id text=private][name text=\"%n\"][NAME_W n=&f.name][name text=one text=two]\n";
         assert!(extract_lines_from_text(arbitrary, "story.ks", "story.ks".into()).is_empty());
+    }
+
+    #[test]
+    fn a_name_speaks_the_line_right_after_it() {
+        let text = concat!(
+            "[name text=\"Mitsuki\"]\u{300c}Hello.\u{300d}\n",
+            "She closed the door.\n",
+            "[NAME_W n=\" Asagi \"]\n",
+            "\u{300c}Wait!\u{300d}\n",
+            "[name text=\"Mitsuki\"]\n",
+            "[seladd text=\"Stay\" target=\"*a\"]\n",
+            "Rain.\n",
+            "[name text=\"Mitsuki\"]\n",
+            "\u{2026}\u{2026}\n",
+            "She left.\n",
+            "[name text=\"Mitsuki\"]\n",
+            "*next\n",
+            "Morning.\n",
+            "[name text=\"Mitsuki\"]\n",
+            "; voice\n",
+            "@wait time=100\n",
+            "[cm]\n",
+            "Good morning.\n",
+        );
+        let rows = extract_lines_from_text(text, "story.ks", "story.ks".into());
+        let said: Vec<_> = rows
+            .iter()
+            .filter_map(|row| {
+                let speaker = locust_core::speakers::resolve_speaker(row, "")?;
+                Some((speaker.name, row.source.as_str()))
+            })
+            .collect();
+        assert_eq!(rows.len(), 14, "{rows:?}");
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert_eq!(said[0].0, "Mitsuki");
+        assert!(said[0].1.contains("Hello."));
+        assert_eq!(said[1].0, "Asagi");
+        assert!(said[1].1.contains("Wait!"));
+        assert_eq!(said[2], ("Mitsuki".to_string(), "Good morning."));
     }
 
     #[test]
