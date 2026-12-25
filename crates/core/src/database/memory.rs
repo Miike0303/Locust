@@ -817,6 +817,54 @@ mod tests {
         }
     }
 
+    /// The next run would otherwise give the row the same text again.
+    #[tokio::test]
+    async fn a_row_sent_back_to_pending_is_forgotten() {
+        use crate::models::StringStatus;
+        let entry = crate::models::StringEntry::new("row", "Attack", "a.json".into());
+        let hash = entry.source_hash();
+        for (status, text, seen, remembered) in [
+            (StringStatus::Pending, "Ataque", None, false),
+            (StringStatus::Pending, "Ataque", Some("Ataque"), false),
+            // Refused: the row changed since it was loaded.
+            (StringStatus::Pending, "Ataque", Some("Golpe"), true),
+            // The memory holds another text, for example of another row.
+            (StringStatus::Pending, "Golpe", None, true),
+            (StringStatus::Approved, "Ataque", None, true),
+            (StringStatus::Reviewed, "Ataque", None, true),
+        ] {
+            let db = Database::open_in_memory().unwrap();
+            db.save_entries(std::slice::from_ref(&entry)).unwrap();
+            db.save_translation("row", text, "google").await.unwrap();
+            for pair in ["en-es", "en-gl"] {
+                db.save_memory(&hash, "Attack", "Ataque", pair)
+                    .await
+                    .unwrap();
+            }
+            db.record_translation_run(&crate::database::TranslationRun {
+                source_lang: "en".into(),
+                target_lang: "es".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let expected = seen.map(|seen: &str| Some(seen.to_string()));
+            db.update_entry_status_guarded("row", status.clone(), expected)
+                .await
+                .unwrap();
+            let memory = |pair| db.lookup_memory(&hash, pair).unwrap();
+            assert_eq!(
+                memory("en-es").as_deref(),
+                remembered.then_some("Ataque"),
+                "{status} {text} {seen:?}"
+            );
+            assert_eq!(memory("en-gl").as_deref(), Some("Ataque"));
+            // The row keeps its text until it is translated again.
+            let row = db.get_entry("row").unwrap().unwrap();
+            assert_eq!(row.translation.as_deref(), Some(text));
+        }
+    }
+
     /// A save that is refused changes nothing.
     #[tokio::test]
     async fn a_refused_correction_does_not_reach_the_memory() {
