@@ -9,7 +9,9 @@ use locust_core::{
     injection_transaction::write_files_and_record_under_lock,
     models::OutputMode,
     patch::GameLock,
-    project::{open_project, preflight_project_open, ProjectOpenPreflight},
+    project::{
+        open_project, preflight_project_open, update_project, GameUpdate, ProjectOpenPreflight,
+    },
 };
 use locust_formats::renpy::RenPyPlugin;
 
@@ -292,6 +294,31 @@ async fn a_new_version_in_place_of_the_folder_opens_without_a_warning() {
     let script = "label start:\n    \"It is morning.\"\n    \"It is noon.\"\n";
     fs::write(fixture.game.join("game/script.rpy"), script).unwrap();
     fixture.assert_opens("after the new version");
+}
+
+/// The folder has another name and the new version is over the old one. The
+/// added language is still there and can be packed.
+#[tokio::test]
+async fn an_update_of_a_renamed_folder_keeps_its_added_language() {
+    let fixture = Fixture::new().await;
+    fixture.inject(OutputMode::Add).await;
+    let before = fixture.db.get_injection(Some("es")).unwrap().unwrap();
+    let new_game = fixture.temp.path().join("novel 2");
+    fs::rename(&fixture.game, &new_game).unwrap();
+    let script = "label start:\n    \"It is morning.\"\n    \"It is noon.\"\n";
+    fs::write(new_game.join("game/script.rpy"), script).unwrap();
+
+    let updated = Database::open_in_memory().unwrap();
+    let update = GameUpdate {
+        database_path: &fixture.db.path(),
+        old_game: &fixture.game,
+        new_game: &new_game,
+        format_id: "renpy",
+    };
+    update_project(&updated, &fixture.registry, &update).unwrap();
+    let after = updated.get_injection(Some("es")).unwrap().unwrap();
+    assert_eq!(after.root, new_game);
+    assert_eq!(after.files.len(), before.files.len());
 }
 
 #[tokio::test]

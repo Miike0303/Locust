@@ -171,6 +171,22 @@ impl Database {
         self.relocate(from, to, false)
     }
 
+    /// For the project of another version of the game, where none was made yet.
+    /// `moved` is the folder that has this version now, by the name it had before.
+    pub(crate) fn forget_injections(&self, moved: Option<&Path>) -> Result<()> {
+        let conn = lock_connection(&self.conn);
+        let roots = conn
+            .prepare("SELECT DISTINCT root FROM injected_files")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        for root in roots {
+            if !moved.is_some_and(|moved| paths_identical(Path::new(&root), moved)) {
+                conn.execute("DELETE FROM injected_files WHERE root = ?1", params![root])?;
+            }
+        }
+        Ok(())
+    }
+
     fn relocate(&self, from: &Path, to: &Path, recordings: bool) -> Result<()> {
         let conn = lock_connection(&self.conn);
         let tx = write_transaction(&conn)?;
