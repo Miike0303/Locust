@@ -829,6 +829,9 @@ for (const locale of ["en", "es"] as const) {
 				"There is not enough free disk space: 14.0 GB are needed and 2.5 GB are free."];
 		check("injection error: the output folder is inside the game; choose a folder outside it", inside);
 		check("patch error: not enough free disk space for the translated copy: 13958643712 bytes needed plus a 1073741824 byte reserve, but only 2684354560 bytes are free on the target volume", space);
+		check('patch error: not enough free disk space for the backup of the game in "C:\\Users\\Ana\\backups": 13958643712 bytes needed plus a 1073741824 byte reserve, but only 2684354560 bytes are free on the target volume', locale === "es"
+			? "No hay suficiente espacio libre en el disco de C:\\Users\\Ana\\backups: se necesitan 14.0 GB y hay 2.5 GB libres."
+			: "There is not enough free disk space for C:\\Users\\Ana\\backups: 14.0 GB are needed and 2.5 GB are free.");
 	});
 	test(`a copy of a game with a Direct injection is explained in ${locale}`, () => {
 		setLocale(locale);

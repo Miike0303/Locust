@@ -607,15 +607,24 @@ fn prepare_direct_backup(
     // Other projects and no-op recordings can still require older originals.
     // Automatic global pruning cannot establish that they are unreferenced.
     let entry = backup_manager.create_backup(selection).map_err(|e| {
-        LocustError::BackupError(format!(
-            "{e} — direct inject is refused without a backup. Free disk space or fix the backup directory, then re-run."
-        ))
+        without_backup(
+            e,
+            "direct inject is refused without a backup. Free disk space or fix the backup directory, then re-run.",
+        )
     })?;
     Ok(DirectBackupRun {
         report_backup: Some((entry.id.clone(), std::path::absolute(&entry.path)?)),
         entry,
         prior: merge,
     })
+}
+
+/// A full disk is named with its sizes, and needs no other advice.
+fn without_backup(error: LocustError, advice: &str) -> LocustError {
+    match error {
+        LocustError::PatchError(_) => error,
+        error => LocustError::BackupError(format!("{error} — {advice}")),
+    }
 }
 
 /// Whether the folder is another one than the folder that `recording` describes:
@@ -1218,10 +1227,11 @@ impl MultiLangInjector {
             return Err(copy_unfinished(source_root));
         }
         let backup = self.backup_manager.create_backup(&selected).map_err(|e| {
-            LocustError::BackupError(format!(
-                "{e} — injection is refused without a backup for recovery. \
-                 Free up disk space or fix the backup directory, then re-run."
-            ))
+            without_backup(
+                e,
+                "injection is refused without a backup for recovery. \
+                 Free up disk space or fix the backup directory, then re-run.",
+            )
         })?;
         let provenance = RecordedBackup {
             id: backup.id.clone(),
@@ -1361,9 +1371,7 @@ impl MultiLangInjector {
                         lang,
                     )?;
                     let backup = self.backup_manager.create_backup(&selected).map_err(|e| {
-                        LocustError::BackupError(format!(
-                            "{e} — injection is refused without a backup for recovery"
-                        ))
+                        without_backup(e, "injection is refused without a backup for recovery")
                     })?;
                     created_backup = Some(backup.id.clone());
                     Ok((backup, prior))
@@ -3480,6 +3488,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.languages_processed, ["es"]);
+    }
+
+    #[test]
+    fn an_injection_without_space_for_its_working_copy_makes_no_backup() {
+        use crate::patch::diskspace::ForcedSpace;
+        let (_guards, injector, game_dir, _output_dir) = setup_contained_injector();
+        let inject = || {
+            inject_direct(
+                &injector.registry,
+                &injector.db,
+                &injector.backup_manager,
+                &game_dir,
+                "contained",
+                &["es".into()],
+            )
+        };
+        let forced = ForcedSpace::set(1, 1 << 40);
+        let error = inject().unwrap_err().to_string();
+        assert!(
+            error.starts_with("patch error: not enough free disk space for a working copy"),
+            "{error}"
+        );
+        assert!(injector.backup_manager.list_backups().unwrap().is_empty());
+        assert!(!game_dir
+            .join(crate::injection_transaction::STORE_DIR)
+            .exists());
+        drop(forced);
+        inject().unwrap();
     }
 
     #[tokio::test]

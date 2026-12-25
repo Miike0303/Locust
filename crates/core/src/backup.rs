@@ -1052,6 +1052,11 @@ impl BackupManager {
                 }
             }
         }
+        let place = format!(
+            "the backup of the game in \"{}\"",
+            self.backup_root.display()
+        );
+        crate::patch::diskspace::ensure_room(&payload, copy_bytes, &place)?;
         let workers = file_worker_count(copies.len(), copy_bytes);
         bounded_file_work(&copies, workers, |(src, dest)| {
             checked_absolute(src)?;
@@ -3334,6 +3339,31 @@ mod tests {
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub").join("nested.txt"), "nested content").unwrap();
         dir_guard
+    }
+
+    #[test]
+    fn a_backup_without_enough_free_space_is_refused_before_the_copy() {
+        use crate::patch::diskspace::ForcedSpace;
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("data.bin"), vec![7; 4096]).unwrap();
+        let manager = BackupManager::new(temp.path().join("backups"));
+        {
+            let _forced = ForcedSpace::set(8191, 1 << 40);
+            let error = manager.create_backup(&game).unwrap_err().to_string();
+            assert!(error.contains("not enough free disk space"), "{error}");
+            assert!(error.contains("backups"), "{error}");
+        }
+        assert_eq!(fs::read_dir(manager.root()).unwrap().count(), 0);
+        {
+            let _forced = ForcedSpace::set(8192, 1 << 40);
+            manager.create_backup(&game).unwrap();
+        }
+        // The files of the first backup are shared.
+        let _forced = ForcedSpace::set(0, 1 << 40);
+        manager.create_backup(&game).unwrap();
+        assert_eq!(manager.list_backups().unwrap().len(), 2);
     }
 
     #[test]

@@ -288,7 +288,7 @@ function mapRecoveryDetails(body: string): string | null {
 
 const COPY_EXISTS = /^injection error: output copy already exists: "([^"\r\n]+)"; choose a new output folder to preserve existing files$/;
 const COPY_UNFINISHED = /^injection error: output copy is unfinished: "([^"\r\n]+)"; Locust was stopped while it made this copy; if you played it, keep its saved games, then rename or delete the folder and inject again$/;
-const DISK_SPACE = /^patch error: not enough free disk space for [^\r\n]+: ([0-9]+) bytes needed plus a ([0-9]+) byte reserve, but only ([0-9]+) bytes are free on the target volume$/;
+const DISK_SPACE = /^patch error: not enough free disk space for [^"\r\n]+(?:"([^"\r\n]+)")?: ([0-9]+) bytes needed plus a ([0-9]+) byte reserve, but only ([0-9]+) bytes are free on the target volume$/;
 
 const INJECTED_FILE_CHANGED = /^injection error: source_changed: previously injected file "([^"\r\n]+)" no longer matches its recorded hash\/size; refusing to install new output until that file is restored\. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again$/;
 
@@ -307,7 +307,8 @@ function mapCopyRefusal(body: string): string | null {
 	const space = DISK_SPACE.exec(body);
 	if (space) {
 		const gigabytes = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
-		return t("api.error.diskSpace", { needed: gigabytes(Number(space[1]) + Number(space[2])), free: gigabytes(Number(space[3])) });
+		const sizes = { needed: gigabytes(Number(space[2]) + Number(space[3])), free: gigabytes(Number(space[4])) };
+		return space[1] ? t("api.error.diskSpaceIn", { ...sizes, path: space[1] }) : t("api.error.diskSpace", sizes);
 	}
 	return null;
 }

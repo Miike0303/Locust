@@ -1694,6 +1694,7 @@ export const es: Record<keyof typeof en, string> = {
   "api.error.copyOfInjected": "Los archivos del juego ya tienen una inyección directa (por ejemplo, {file}), y una copia partiría del texto traducido. Para corregir la traducción, use Directo. Para crear una copia, restaure antes la copia de seguridad de esa inyección o abra una copia limpia del juego.",
   "api.error.copyInsideGame": "La carpeta de salida está dentro del juego. Elija una carpeta fuera de él, por ejemplo la que contiene el juego.",
   "api.error.patchFilesChanged": "{count} archivo(s) cambiaron después de instalar el parche, como ocurre al actualizar el juego: {files}. No se modificó nada. Forzar devuelve los archivos anteriores al parche. Si el juego se actualizó, pida después a su tienda que verifique los archivos o instale de nuevo la versión nueva.",
+  "api.error.diskSpaceIn": "No hay suficiente espacio libre en el disco de {path}: se necesitan {needed} GB y hay {free} GB libres.",
   "api.error.diskSpace": "No hay suficiente espacio libre en el disco: se necesitan {needed} GB y hay {free} GB libres.",
   "api.error.gamePathMustExist": "La ruta del juego debe ser una carpeta o un archivo de juego existente.",
   "api.error.poMalformedString": "Texto entre comillas no válido en el archivo PO, línea {line}. Compruebe las comillas de apertura y cierre.",

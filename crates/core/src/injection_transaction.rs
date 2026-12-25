@@ -1617,6 +1617,34 @@ pub fn status(game_path: &Path) -> Result<InjectionStatus> {
     })
 }
 
+/// The folders where Locust keeps its own copies of game files.
+fn is_recovery_data(root: &Path, entry: &walkdir::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy();
+    entry.path().parent() == Some(root)
+        && (name.eq_ignore_ascii_case(".locust") || name.eq_ignore_ascii_case(STORE_DIR))
+}
+
+/// Bytes of the files that [`inventory`] will read, without reading them.
+fn size_of(root: &Path, selection: &Path) -> u64 {
+    walkdir::WalkDir::new(selection)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !is_recovery_data(root, entry))
+        .filter_map(|entry| entry.ok()?.metadata().ok())
+        .filter(fs::Metadata::is_file)
+        .map(|file| file.len())
+        .sum()
+}
+
+/// The plugin works on a private copy next to the game, on the same disk.
+fn ensure_space_for_work(root: &Path, bytes: u64) -> Result<()> {
+    let place = format!(
+        "a working copy of the game in \"{}\"",
+        display_path(root).display()
+    );
+    crate::patch::diskspace::ensure_room(root, bytes, &place)
+}
+
 fn inventory(root: &Path, selection: &Path, skip_recovery: bool) -> Result<Inventory> {
     let mut result = Inventory::default();
     let mut files = Vec::new();
@@ -1624,17 +1652,7 @@ fn inventory(root: &Path, selection: &Path, skip_recovery: bool) -> Result<Inven
     for item in walkdir::WalkDir::new(selection)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
-            !(skip_recovery
-                && e.path().parent() == Some(root)
-                && (e
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(".locust")
-                    || e.file_name()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(STORE_DIR)))
-        })
+        .filter_entry(|e| !(skip_recovery && is_recovery_data(root, e)))
     {
         let item = item.map_err(|e| error(e.to_string()))?;
         let relative = item
@@ -1875,8 +1893,12 @@ fn run_with_mode_hook<B, T>(
             "an installed patch operation is unfinished; recover that patch before injecting",
         ));
     }
+    ensure_space_for_work(root, size_of(root, &selected))?;
     let mut backup = backup()?;
     let before = inventory(root, &selected, true)?;
+    // The backup can be on the same disk.
+    let bytes = before.files.values().map(|file| file.size).sum();
+    ensure_space_for_work(root, bytes)?;
     let (store, recorded_root) = initialize_store(root, hook)?;
     let id = uuid::Uuid::new_v4().to_string();
     let active = Active {
