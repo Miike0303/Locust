@@ -15,9 +15,10 @@ use super::{
 impl RecordedBackup {
     /// Legacy restore/pack provenance uses the effective fallback store.
     pub fn resolved_storage_root(&self) -> PathBuf {
-        self.storage_root
-            .clone()
-            .unwrap_or_else(crate::backup::effective_backup_root)
+        match &self.storage_root {
+            Some(root) => crate::backup::recorded_backup_root(root),
+            None => crate::backup::effective_backup_root(),
+        }
     }
 }
 

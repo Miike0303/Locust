@@ -532,10 +532,7 @@ fn create_app_state_in(data_dir: &Path) -> Result<Arc<AppState>, StartupError> {
             })?,
         );
     let glossary = Arc::new(Glossary::new(db.clone()));
-    let backup_root = std::env::var_os("LOCUST_BACKUP_ROOT")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("backups"));
+    let backup_root = locust_core::backup::configured_backup_root(data_dir.to_path_buf());
     std::fs::create_dir_all(&backup_root).ok();
 
     // Startup never prunes: project DB recordings may reference any backup; users delete in Settings → Data.

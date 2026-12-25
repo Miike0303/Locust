@@ -24,10 +24,46 @@ pub(crate) fn reference_profile_dir() -> PathBuf {
 
 /// Effective fallback store shared by restore, packing and legacy provenance.
 pub fn effective_backup_root() -> PathBuf {
-    std::env::var_os("LOCUST_BACKUP_ROOT")
+    configured_backup_root(reference_profile_dir())
+}
+
+/// The backup folder that the user chose, or the one in `profile`. The user may
+/// keep it behind a link, for example on another disk, so links in the choice
+/// itself are resolved here, once. Links inside the folder and in the paths of a
+/// manifest stay refused.
+pub fn configured_backup_root(profile: PathBuf) -> PathBuf {
+    let chosen = std::env::var_os("LOCUST_BACKUP_ROOT")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| reference_profile_dir().join("backups"))
+        .unwrap_or_else(|| profile.join("backups"));
+    without_links(chosen)
+}
+
+/// Where a recorded backup folder is now. The user can have moved the folder to
+/// another disk since, with a link in its place: the records still name the link.
+/// Any other folder stays as it was recorded.
+pub(crate) fn recorded_backup_root(recorded: &Path) -> PathBuf {
+    let real = without_links(recorded.to_path_buf());
+    if real != recorded && crate::database::paths_identical(&real, &effective_backup_root()) {
+        return real;
+    }
+    recorded.to_path_buf()
+}
+
+fn without_links(root: PathBuf) -> PathBuf {
+    let is_link = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| reject_link(path, &metadata).is_err())
+    };
+    if !root.ancestors().any(is_link) {
+        return root;
+    }
+    let resolved = root.ancestors().find_map(|existing| {
+        let real = existing.canonicalize().ok()?;
+        let real = real.join(root.strip_prefix(existing).ok()?);
+        let real: PathBuf = real.components().collect();
+        Some(crate::injection_transaction::display_path(&real))
+    });
+    resolved.unwrap_or(root)
 }
 
 pub struct BackupManager {
@@ -4699,6 +4735,67 @@ mod tests {
         fs::write(game.join("part 1: start.txt"), b"text").unwrap();
         let error = manager.create_backup(&game).unwrap_err().to_string();
         assert!(error.contains("part 1: start.txt"), "{error}");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_backup_folder_behind_a_link_can_be_used() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::injection_transaction::display_path(&temp.path().canonicalize().unwrap());
+        let (game, disk) = (temp.join("game"), temp.join("disk"));
+        fs::create_dir(&game).unwrap();
+        fs::create_dir(&disk).unwrap();
+        fs::write(game.join("a"), b"original").unwrap();
+        link_dir(&disk, &temp.join("link"));
+
+        assert_eq!(without_links(temp.join("link")), disk);
+        assert_eq!(without_links(game.clone()), game);
+        let root = without_links(temp.join("link").join("new").join("backups"));
+        assert_eq!(root, disk.join("new").join("backups"));
+        let manager = BackupManager::new(root);
+        let backup = manager.create_backup(&game).unwrap();
+        fs::write(game.join("a"), b"changed").unwrap();
+        manager.restore(&backup.id).unwrap();
+        assert_eq!(fs::read(game.join("a")).unwrap(), b"original");
+
+        // A link whose target is gone is still refused.
+        fs::remove_dir_all(&disk).unwrap();
+        let broken = BackupManager::new(without_links(temp.join("link").join("backups")));
+        assert!(broken.create_backup(&game).is_err());
+    }
+
+    /// The project was used before the backups were moved, and then moved itself.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_backup_recorded_before_its_folder_became_a_link_stays_referenced() {
+        let _profile = ReferenceProfile::isolated();
+        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::injection_transaction::display_path(&temp.path().canonicalize().unwrap());
+        let game = temp.join("game-a");
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join("story.txt"), b"original").unwrap();
+        let chosen = reference_profile_dir().join("backups");
+        let entry = BackupManager::new(chosen.clone())
+            .create_backup(&game)
+            .unwrap();
+        let project = temp.join("game-a.locust.db");
+        pre_index_project(&project, &entry, Some(&chosen), false);
+        drop(crate::database::Database::open(&project).unwrap());
+
+        let disk = temp.join("disk");
+        fs::rename(&chosen, &disk).unwrap();
+        link_dir(&disk, &chosen);
+        let moved = temp.join("moved.locust.db");
+        fs::rename(&project, &moved).unwrap();
+        drop(crate::database::Database::open(&moved).unwrap());
+
+        let manager = BackupManager::new(effective_backup_root());
+        assert_eq!(manager.root(), disk);
+        let index = BackupReferenceIndex::open(manager.root()).unwrap();
+        assert_eq!(index.referencing_projects(&entry.id).unwrap().0, 1);
+        drop(index);
+        assert!(manager.delete_backup(&entry.id).is_err());
+        assert!(disk.join(&entry.id).is_dir());
     }
 
     #[cfg(any(unix, windows))]
