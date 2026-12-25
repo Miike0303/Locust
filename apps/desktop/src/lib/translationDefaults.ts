@@ -3,6 +3,8 @@
  *
  * Priority per field: last-used values (localStorage) > Settings config
  * defaults (default_provider, default_source_lang, …) > sane fallbacks.
+ * For an open project its own languages come first, and the source language
+ * of another game is never proposed.
  *
  * The resolve/coerce functions are pure so they run under node for
  * `npm run test:unit`; localStorage access is isolated in the
@@ -69,12 +71,23 @@ function migrateLegacyTuning(prefs: LastUsedTranslationPrefs): LastUsedTranslati
   };
 }
 
+export interface ProjectLanguages {
+  source: string;
+  target: string;
+}
+
+/** Factory values of AppConfig (core/config.rs), saved in every config file: not a choice of the user. */
+const FACTORY_SOURCE = "ja";
+const FACTORY_TARGET = "en";
+
 /** What the open project says about its languages. */
 export interface ProjectLanguageContext {
   /** From {@link detectSourceLanguage}; null when the sample is inconclusive. */
   detectedSource?: string | null;
   /** Current UI locale, used as the target when the configured one equals the source. */
   uiLocale?: string;
+  /** From {@link readProjectLanguages}: the languages of its last translation. */
+  own?: ProjectLanguages | null;
 }
 
 const MIN_LETTERS = 20;
@@ -131,17 +144,22 @@ export function resolveTranslationDefaults(
         ? String(config.default_cost_limit)
         : "";
 
-  // The open project's own text outranks a global default or another project's last run.
-  const detected = nonEmpty(project?.detectedSource);
+  // What the open project was translated with, then its own text, outrank a global default.
+  const own = project?.own;
+  const detected = own ? null : nonEmpty(project?.detectedSource);
+  let configSource = nonEmpty(config?.default_source_lang);
+  let configTarget = nonEmpty(config?.default_target_lang);
+  if (project && configSource === FACTORY_SOURCE) configSource = null;
+  if (configTarget === FACTORY_TARGET) configTarget = nonEmpty(project?.uiLocale) ?? configTarget;
   const sourceLang =
-    detected ?? nonEmpty(lastUsed?.source) ?? nonEmpty(config?.default_source_lang) ?? "auto";
+    own?.source ?? detected ?? (project ? null : nonEmpty(lastUsed?.source)) ?? configSource ?? "auto";
   const preferredTarget =
-    nonEmpty(lastUsed?.target) ?? nonEmpty(config?.default_target_lang) ?? "es";
+    own?.target ?? nonEmpty(lastUsed?.target) ?? configTarget ?? "es";
 
   return {
     providerId: nonEmpty(lastUsed?.provider) ?? nonEmpty(config?.default_provider) ?? "",
     sourceLang,
-    targetLang: detected
+    targetLang: project && !own && sourceLang !== "auto"
       ? targetDifferentFrom(sourceLang, preferredTarget, project?.uiLocale)
       : preferredTarget,
     batchSize: validBatch(tuning.batchSize)
@@ -289,4 +307,38 @@ export function saveLastUsedTranslationPrefs(prefs: LastUsedTranslationPrefs): v
   } catch {
     /* best effort */
   }
+}
+
+/** `[project key, languages]`, newest first. */
+const PROJECT_LANGUAGES_KEY = "locust.translation.projects";
+const MAX_PROJECTS = 200;
+
+function readAllProjectLanguages(): [string, ProjectLanguages][] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(PROJECT_LANGUAGES_KEY) || "[]");
+    return Array.isArray(saved)
+      ? saved.filter((item) => Array.isArray(item) && nonEmpty(item[0]) && nonEmpty(item[1]?.source) && nonEmpty(item[1]?.target))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The languages of the last translation of a project, by its `draftProjectKey`. */
+export function readProjectLanguages(projectKey: string): ProjectLanguages | null {
+  return readAllProjectLanguages().find(([key]) => key === projectKey)?.[1] ?? null;
+}
+
+export function saveProjectLanguages(projectKey: string, { source, target }: ProjectLanguages): void {
+  const others = readAllProjectLanguages().filter(([key]) => key !== projectKey);
+  try {
+    localStorage.setItem(PROJECT_LANGUAGES_KEY, JSON.stringify([[projectKey, { source, target }], ...others].slice(0, MAX_PROJECTS)));
+  } catch {
+    /* best effort */
+  }
+}
+
+/** The target of a project, or of the last translation of any game. */
+export function readTranslationTarget(projectKey: string): string | undefined {
+  return readProjectLanguages(projectKey)?.target ?? readLastUsedTranslationPrefs().target;
 }

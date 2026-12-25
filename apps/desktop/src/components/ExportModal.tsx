@@ -16,7 +16,7 @@ import {
 	type StringStatus,
 } from "../lib/api";
 import { LANGUAGES } from "../lib/languages";
-import { readLastUsedTranslationPrefs } from "../lib/translationDefaults";
+import { readTranslationTarget } from "../lib/translationDefaults";
 import { useProjectStore } from "../stores/projectStore";
 import { addLog } from "../stores/logStore";
 import { addToast } from "../stores/toastStore";
@@ -41,9 +41,9 @@ function relativeFilePath(file: string, projectPath: string): string {
 	return path.startsWith(root) ? path.slice(root.length) : path;
 }
 
-/** The last translation target, as the other dialogs use, or Spanish. */
-function defaultExportLanguage(): string {
-	const target = readLastUsedTranslationPrefs().target;
+/** The translation target of the project or the last game, as the other dialogs use, or Spanish. */
+function defaultExportLanguage(projectKey: string): string {
+	const target = readTranslationTarget(projectKey);
 	return LANGUAGES.find((l) => l.code === target)?.code ?? "es";
 }
 
@@ -62,7 +62,7 @@ export default function ExportModal({
 	const { project } = useProjectStore();
 	const [mode, setMode] = useState<Mode>("export");
 	const [format, setFormat] = useState<ImportFormat>("po");
-	const [lang, setLang] = useState(defaultExportLanguage);
+	const [lang, setLang] = useState(() => defaultExportLanguage(""));
 	const [sourceLang, setSourceLang] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [file, setFile] = useState("");
@@ -111,8 +111,8 @@ export default function ExportModal({
 	});
 	// The dialog stays mounted, so each visit takes the language of the last translation.
 	useEffect(() => {
-		if (open) setLang(defaultExportLanguage());
-	}, [open]);
+		if (open) setLang(defaultExportLanguage(projectKey));
+	}, [open, projectKey]);
 	useEffect(() => {
 		setFile("");
 		setStatuses(STATUSES);

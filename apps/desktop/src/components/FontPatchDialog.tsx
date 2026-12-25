@@ -4,7 +4,8 @@ import { createFontPatch, getTranslationRuns, type FontPatchRequest } from "../l
 import { useT } from "../lib/i18n";
 import { ApiError } from "../lib/apiError";
 import { useProjectStore } from "../stores/projectStore";
-import { readLastUsedTranslationPrefs } from "../lib/translationDefaults";
+import { draftProjectKey } from "../lib/projectScope";
+import { readTranslationTarget } from "../lib/translationDefaults";
 import { MODAL_BACKDROP_CLASS, MODAL_HEADER_CLASS, MODAL_BODY_CLASS, MODAL_FOOTER_CLASS, modalPanelClass, useModalA11y } from "../lib/modalA11y";
 
 type Props = { open: boolean; defaultGamePath: string; onClose: () => void; onUsePatch: (path: string, gamePath: string) => void };
@@ -24,7 +25,7 @@ export default function FontPatchDialog({ open, defaultGamePath, onClose, onUseP
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    setDraft({ ...empty(), game_path: defaultGamePath, language: readLastUsedTranslationPrefs().target ?? "",
+    setDraft({ ...empty(), game_path: defaultGamePath, language: readTranslationTarget(project ? draftProjectKey(project) : "") ?? "",
       expected_database: project?.database_path ?? ":memory:" });
     setError(""); setOutput("");
     void getTranslationRuns().then(runs => {

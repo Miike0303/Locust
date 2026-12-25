@@ -3,6 +3,7 @@ import { startTranslation, cancelTranslation, validate, type TranslationStartPar
 import { completeOpenProject, completeOpenProjectDb, projectFromOpenResponse } from "../lib/openProjectFlow";
 import { invalidateProjectData, queryClient } from "../lib/queryClient";
 import { draftProjectKey } from "../lib/projectScope";
+import { saveProjectLanguages } from "../lib/translationDefaults";
 import { waitForJob, subscribeToJob, type JobWait } from "../lib/ws";
 import { useProjectStore } from "./projectStore";
 import { useEditorStore } from "./editorStore";
@@ -260,6 +261,7 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
 
         const job = await startTranslation(translationParams);
         jobProjectKey = draftProjectKey(projectFromOpenResponse(result));
+        saveProjectLanguages(jobProjectKey, { source: translationParams.options.source_lang, target: translationParams.options.target_lang });
         set({ activeJobId: job.job_id, activeJob: { jobId: job.job_id, itemId: item.id, projectKey: jobProjectKey } });
         let failedBatches = 0;
         let lastBatchReason = "";

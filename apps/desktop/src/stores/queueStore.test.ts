@@ -442,9 +442,13 @@ test("queue startup restores durable work while all runtime state stays idle", (
 test("queue persists every durable change including run history, but skips runtime-only updates", async () => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const writes: any[] = [];
+  let languages: any;
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
     getItem() { return null; }, removeItem() {},
-    setItem(key: string, value: string) { assert.equal(key, "locust.queue.v1"); writes.push(JSON.parse(value)); },
+    setItem(key: string, value: string) {
+      if (key === "locust.translation.projects") { languages = JSON.parse(value); return; }
+      assert.equal(key, "locust.queue.v1"); writes.push(JSON.parse(value));
+    },
   } });
   try {
     const snapshot = () => writes[writes.length - 1];
@@ -459,6 +463,8 @@ test("queue persists every durable change including run history, but skips runti
     h.preflight = { kind: "extract" };
     await queue.getState().startQueue();
     assert.equal(snapshot().history.length, 1);
+    assert.deepEqual(languages, [[draftProjectKey(project.getState().project!),
+      { source: params.options.source_lang, target: params.options.target_lang }]], "the game keeps the languages of the queue");
     assert.equal(snapshot().history[0].status, "done");
     queue.getState().clearCompleted(); assert.deepEqual(snapshot().items, []);
     queue.getState().clearHistory(); assert.deepEqual(snapshot().history, []);

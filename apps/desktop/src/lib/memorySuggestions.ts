@@ -2,7 +2,7 @@ import type { MemorySuggestion } from "./api";
 import type { TranslateFn } from "./i18n";
 import {
   detectSourceLanguage, resolveTranslationDefaults,
-  type LastUsedTranslationPrefs, type TranslationDefaultsConfig,
+  type LastUsedTranslationPrefs, type ProjectLanguages, type TranslationDefaultsConfig,
 } from "./translationDefaults";
 
 export function memoryScorePercent(score: number): string {
@@ -14,9 +14,9 @@ export function memoryOriginLabel(origin: MemorySuggestion["origin"], t: Transla
 }
 
 /** Match the translation form's defaults, including the engine's `auto-target` memory keys. */
-export function memoryLanguagePair(config: TranslationDefaultsConfig | undefined, prefs: LastUsedTranslationPrefs, samples: readonly string[], locale: string): string | null {
+export function memoryLanguagePair(config: TranslationDefaultsConfig | undefined, prefs: LastUsedTranslationPrefs, samples: readonly string[], locale: string, own?: ProjectLanguages | null): string | null {
   const { sourceLang, targetLang } = resolveTranslationDefaults(config, prefs, {
-    detectedSource: detectSourceLanguage(samples), uiLocale: locale,
+    detectedSource: detectSourceLanguage(samples), uiLocale: locale, own,
   });
   return sourceLang && targetLang && targetLang !== "auto" && sourceLang !== targetLang
     ? `${sourceLang}-${targetLang}` : null;

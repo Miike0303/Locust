@@ -253,7 +253,9 @@ for (const costLimit of ["-1", "NaN", "Infinity", "2oops", "1,5"]) {
 }
 
 // --- project-aware languages (cycle 116 QA: an English game opened as ja -> en) ---
-import { detectSourceLanguage } from "./translationDefaults.ts";
+import {
+  detectSourceLanguage, readProjectLanguages, readTranslationTarget, saveProjectLanguages,
+} from "./translationDefaults.ts";
 const english = ["New Game", "Load Game", "Options", "You really haven't aged a day.", "Where are we going tonight?"];
 const japanese = ["こんにちは、世界。", "今日はいい天気ですね。", "ニューゲーム"];
 assert.equal(detectSourceLanguage(english.concat(english, english)), "en");
@@ -276,9 +278,19 @@ assert.equal(resolveTranslationDefaults(factory, undefined, { detectedSource: "e
 assert.equal(resolveTranslationDefaults({ default_target_lang: "es" }, undefined, { detectedSource: "es", uiLocale: "es" }).targetLang, "en");
 // A target the user chose that differs from the source is kept.
 assert.equal(resolveTranslationDefaults(factory, { target: "fr" }, { detectedSource: "en", uiLocale: "es" }).targetLang, "fr");
-// Without detection nothing changes.
-assert.deepEqual(resolveTranslationDefaults(factory, undefined, { detectedSource: null, uiLocale: "es" }),
-  resolveTranslationDefaults(factory, undefined));
+// The factory target is not a choice of the user: a Spanish interface starts with Spanish.
+assert.equal(resolveTranslationDefaults(factory, undefined, { detectedSource: "ja", uiLocale: "es" }).targetLang, "es");
+assert.equal(resolveTranslationDefaults(factory, undefined, { detectedSource: "ja", uiLocale: "en" }).targetLang, "en");
+assert.equal(resolveTranslationDefaults({ default_target_lang: "fr" }, undefined, { detectedSource: "ja", uiLocale: "es" }).targetLang, "fr");
+// An unknown source is left to the provider; the last game and the factory value say nothing about this one.
+assert.equal(resolveTranslationDefaults(factory, { source: "ko" }, { detectedSource: null, uiLocale: "es" }).sourceLang, "auto");
+assert.equal(resolveTranslationDefaults({ default_source_lang: "fr" }, undefined, { detectedSource: null }).sourceLang, "fr");
+// Never a translation into the same language.
+assert.equal(resolveTranslationDefaults({ default_source_lang: "es", default_target_lang: "en" }, undefined, { detectedSource: null, uiLocale: "es" }).targetLang, "en");
+// What this project was translated with before outranks everything else.
+const own = resolveTranslationDefaults(factory, { source: "en", target: "fr", provider: "google" },
+  { detectedSource: "ja", uiLocale: "es", own: { source: "zh-CN", target: "pt-BR" } });
+assert.deepEqual([own.sourceLang, own.targetLang, own.providerId], ["zh-CN", "pt-BR", "google"]);
 
 // Automatic tuning is resolved in core, including after changing providers.
 for (const providerId of ["google", "antigravity", "grok", "grok-sub", "ollama"]) {
@@ -338,6 +350,23 @@ try {
   const explicitParams = buildTranslationStartParams({ ...explicit, fallbackIds: [], gameContext: "" });
   assert.equal(explicitParams.options.batch_size, 40);
   assert.equal(explicitParams.options.max_concurrent, 3);
+  // Languages per project; the target of the last run is only a proposal for a new one.
+  assert.equal(readProjectLanguages("a"), null);
+  saveProjectLanguages("a", { source: "ja", target: "es" });
+  saveProjectLanguages("b", { source: "en", target: "de" });
+  saveProjectLanguages("a", { source: "ja", target: "fr" });
+  assert.deepEqual(readProjectLanguages("a"), { source: "ja", target: "fr" });
+  assert.deepEqual(readProjectLanguages("b"), { source: "en", target: "de" });
+  saveLastUsedTranslationPrefs({ target: "ko" });
+  assert.equal(readTranslationTarget("a"), "fr");
+  assert.equal(readTranslationTarget("c"), "ko");
+  for (let i = 0; i < 250; i++) saveProjectLanguages(`game ${i}`, { source: "ja", target: "es" });
+  assert.equal(readProjectLanguages("a"), null, "only recent projects are kept");
+  assert.ok(readProjectLanguages("game 249"));
+  storedPrefs.set("locust.translation.projects", '{"broken":');
+  assert.equal(readProjectLanguages("a"), null);
+  saveProjectLanguages("a", { source: "ja", target: "es" });
+  assert.deepEqual(readProjectLanguages("a"), { source: "ja", target: "es" });
   for (const batchSize of [39, 41, 200]) {
     storedPrefs.set(TRANSLATION_PREFS_KEY, JSON.stringify({ batchSize, maxConcurrent: 2 }));
     saveLastUsedTranslationPrefs({ target: "es" });

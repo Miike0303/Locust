@@ -21,7 +21,8 @@ test("memory pair follows translation defaults, supports auto source keys and re
   assert.equal(memoryLanguagePair(undefined, {}, [], "en"), "auto-es");
   assert.equal(memoryLanguagePair(undefined, { source: "en", target: "auto" }, [], "en"), null);
   assert.equal(memoryLanguagePair({ default_source_lang: "en", default_target_lang: "es" }, {}, [], "en"), "en-es");
-  assert.equal(memoryLanguagePair({ default_source_lang: "en", default_target_lang: "es" }, { source: "ja", target: "fr" }, [], "en"), "ja-fr");
-  assert.equal(memoryLanguagePair(undefined, { source: "en", target: "en" }, [], "en"), null);
+  assert.equal(memoryLanguagePair({ default_source_lang: "en", default_target_lang: "es" }, { source: "ja", target: "fr" }, [], "en"), "en-fr");
+  assert.equal(memoryLanguagePair(undefined, { target: "fr" }, [], "en", { source: "ko", target: "de" }), "ko-de");
+  assert.equal(memoryLanguagePair(undefined, {}, [], "en", { source: "en", target: "en" }), null);
   assert.equal(memoryLanguagePair(undefined, { source: "ja", target: "en" }, ["This English source contains enough letters to detect."], "en"), "en-es");
 });

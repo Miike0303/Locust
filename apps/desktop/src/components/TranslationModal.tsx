@@ -24,7 +24,9 @@ import {
 	resolveTranslationDefaults,
 	coerceProviderId,
 	readLastUsedTranslationPrefs,
+	readProjectLanguages,
 	saveLastUsedTranslationPrefs,
+	saveProjectLanguages,
 	readTranslationFallbacks,
 	saveTranslationFallbacks,
 	buildTranslationStartParams,
@@ -152,6 +154,7 @@ export default function TranslationModal({
 			{
 				detectedSource: detectSourceLanguage(sampleSources ?? []),
 				uiLocale: locale,
+				own: readProjectLanguages(projectKey),
 			},
 		);
 		setProviderId(coerceProviderId(d.providerId, providers, config));
@@ -161,7 +164,7 @@ export default function TranslationModal({
 		setMaxConcurrent(d.maxConcurrent);
 		setCostLimit(d.costLimit);
 		setFallbackIds(readTranslationFallbacks());
-	}, [open, config, configFetched, configError, providers, sampleSources, locale]);
+	}, [open, config, configFetched, configError, providers, sampleSources, locale, projectKey]);
 
 	const {
 		fallbackIds, setFallbackIds, fallbackPick, setFallbackPick,
@@ -220,6 +223,8 @@ export default function TranslationModal({
 			costLimit,
 		});
 		saveTranslationFallbacks(fallbackIds);
+		const used = retryParams?.options ?? { source_lang: sourceLang, target_lang: targetLang };
+		saveProjectLanguages(projectKey, { source: used.source_lang, target: used.target_lang });
 		const chainLabel = [providerId, ...fallbackIds].join(" → ");
 		addLog(
 			"info",

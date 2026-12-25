@@ -8,7 +8,8 @@ import { addGlossaryEntry, deleteGlossaryEntry, getConfig, getGlossary } from ".
 import { ApiError } from "../../lib/apiError";
 import { useT } from "../../lib/i18n";
 import { settingsQueryState } from "../../lib/settingsQueryState";
-import { readLastUsedTranslationPrefs, resolveTranslationDefaults } from "../../lib/translationDefaults";
+import { draftProjectKey } from "../../lib/projectScope";
+import { readLastUsedTranslationPrefs, readProjectLanguages, resolveTranslationDefaults } from "../../lib/translationDefaults";
 import { useProjectStore } from "../../stores/projectStore";
 import { addToast } from "../../stores/toastStore";
 
@@ -20,7 +21,8 @@ export default function GlossarySection() {
   const { data: config } = useQuery({ queryKey: ["config"], queryFn: getConfig });
   const qc = useQueryClient();
   // The languages the next translation will use, so its terms are the ones shown.
-  const languages = resolveTranslationDefaults(config, readLastUsedTranslationPrefs());
+  const own = project && readProjectLanguages(draftProjectKey(project));
+  const languages = resolveTranslationDefaults(config, readLastUsedTranslationPrefs(), own ? { own } : undefined);
   const configPair = config ? `${languages.sourceLang}-${languages.targetLang}` : "ja-en";
   const [langPairOverride, setLangPairOverride] = useState<string | null>(null);
   const activePair = (langPairOverride ?? configPair).trim() || "ja-en";
