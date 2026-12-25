@@ -1237,7 +1237,7 @@ test("batch 3 leaves unstable sentences and unowned diagnostics unchanged", () =
 		"backup private-id is needed to pack the injection recorded for es; inject again or open another project before deleting it",
 		"patch error: replacement lacks 3 required character(s): ['a', 'b', 'c']",
 		"parse error in C:\\private: invalid language code: private",
-		"database error: database is locked",
+		"database error: disk I/O error",
 		String.raw`IO error: cannot open C:\private: Access is denied. (os error 5)`,
 	];
 	for (const locale of ["es", "en"] as const) {
@@ -1447,6 +1447,24 @@ test("owned refusal near misses keep the unknown-error fallback", () => {
 			assert.equal(new ApiError(body).key, undefined, body);
 			assert.equal(localizeApiError(body), body);
 		}
+	}
+	setLocale("en");
+});
+
+test("a project file that cannot be used says why, in both languages", () => {
+	const path = String.raw`C:\games\Game.locust.db`;
+	const cannotRead = (reason: string) => `400: IO error: cannot read the project "${path}": ${reason}`;
+	for (const locale of ["en", "es"] as const) {
+		setLocale(locale);
+		for (const [body, expected] of [
+			["500: database error: database is locked", t("api.error.databaseLocked")],
+			["500: database error: database or disk is full", t("api.error.databaseFull")],
+			["500: database error: attempt to write a readonly database", t("api.error.databaseReadOnly")],
+			["500: database error: database disk image is malformed", t("api.error.databaseDamaged")],
+			[cannotRead("database is locked"), t("api.error.databaseLocked")],
+			[cannotRead("database disk image is malformed"), t("api.error.databaseDamaged")],
+			[cannotRead("unable to open database file"), t("api.error.projectUnreadable", { path, reason: "unable to open database file" })],
+		]) assert.equal(localizeApiError(body), expected);
 	}
 	setLocale("en");
 });

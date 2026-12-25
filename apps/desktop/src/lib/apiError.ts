@@ -257,6 +257,14 @@ const OTHER_PATCH = /^patch verification failed: \(patch_id\): expected ([^\r\n]
 // 13 and 32 mean something else on the other system, so their English text decides.
 const SYSTEM_REFUSAL = /^IO error: (?:[^\r\n"\\/:]+ \(os error (?:5|(32|33))\)|Permission denied \(os error 13\))$/;
 
+const CANNOT_READ_PROJECT = /^IO error: cannot read the project "([^"\r\n]+)": ([^\r\n]+)$/;
+/** What SQLite says about the project file. */
+const DATABASE_REASONS: Record<string, MessageKey> = {
+	"database is locked": "api.error.databaseLocked",
+	"database or disk is full": "api.error.databaseFull",
+	"attempt to write a readonly database": "api.error.databaseReadOnly",
+	"database disk image is malformed": "api.error.databaseDamaged",
+};
 const UPDATE_HAS_PROJECT = /^IO error: the new version already has a Locust project: "([^"\r\n]+)"\. Close Locust, move that file to another folder and update again$/;
 const UPDATE_OTHER_GAME = /^IO error: this is not a version of the same game: ([0-9]+) of the ([1-9][0-9]*) translated texts are in it\. Nothing was changed$/;
 const UPDATE_INJECTED = /^IO error: a file of this folder still has the translation that Locust wrote: "([^"\r\n]+)"\. Choose a clean copy of the new version\. Nothing was changed$/;
@@ -277,6 +285,11 @@ function mapRecoveryDetails(body: string): string | null {
 
 	const destination = /^the export destination is [^\r\n]+; choose a different file$/.exec(body);
 	if (destination?.[0] === body) return t("api.error.exportDestinationProtected");
+
+	const unreadable = CANNOT_READ_PROJECT.exec(body);
+	const reason = DATABASE_REASONS[unreadable ? unreadable[2] : body.replace(/^database error: /, "")];
+	if (reason) return t(reason);
+	if (unreadable) return t("api.error.projectUnreadable", { path: unreadable[1], reason: unreadable[2] });
 
 	const hasProject = UPDATE_HAS_PROJECT.exec(body);
 	if (hasProject?.[0] === body) return t("api.error.updateHasProject", { path: hasProject[1] });
