@@ -149,6 +149,39 @@ pub(crate) async fn project_resume(
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
 }
 
+#[derive(Deserialize)]
+pub(crate) struct UpdateProjectRequest {
+    database_path: String,
+    game_path: String,
+    new_game_path: String,
+    format_id: String,
+}
+
+/// Take a saved project to a new version of its game.
+pub(crate) async fn project_update(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateProjectRequest>,
+) -> Result<Json<ProjectOpenResponse>, ApiError> {
+    let guard = try_project_operation(&state).map_err(|m| err(StatusCode::CONFLICT, m))?;
+    run_owned_project_operation(guard, async move {
+        let open_state = state.clone();
+        let outcome = blocking(move || {
+            let update = project::GameUpdate {
+                database_path: Path::new(&req.database_path),
+                old_game: Path::new(&req.game_path),
+                new_game: Path::new(&req.new_game_path),
+                format_id: &req.format_id,
+            };
+            project::update_project(&open_state.db, &open_state.format_registry, &update)
+        })
+        .await?
+        .map_err(map_open_err)?;
+        finish_project_open(&state, outcome).await
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+}
+
 pub(crate) async fn project_open(
     State(state): State<Arc<AppState>>,
     Json(req): Json<OpenProjectRequest>,
@@ -433,6 +466,51 @@ mod tests {
         assert_eq!(reset.source, "Hello, traveler");
         assert_eq!(reset.translation.as_deref(), Some("Hola"));
         assert_eq!(reset.status, StringStatus::Pending);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn update_takes_the_translation_to_the_folder_of_the_new_version() {
+        let fixture = tempfile::tempdir().unwrap();
+        let (old, new) = (fixture.path().join("game 1"), fixture.path().join("game 2"));
+        for (game, text) in [(&old, "Hello"), (&new, "Hello")] {
+            std::fs::create_dir(game).unwrap();
+            write_html_game(game, text);
+        }
+        let state = create_test_state();
+        let (url, server) = test_server::start_test_server(create_router(state.clone())).await;
+        let post = |route: &str, body: serde_json::Value| {
+            client().post(format!("{url}{route}")).json(&body).send()
+        };
+        let opened = post(
+            "/api/project/open",
+            serde_json::json!({ "path": old, "format_id": "html-game" }),
+        );
+        let opened: serde_json::Value = opened.await.unwrap().json().await.unwrap();
+        let rows = state.db.get_entries(&EntryFilter::default()).unwrap();
+        let hero = rows.into_iter().find(|e| e.source == "Hello").unwrap();
+        state
+            .db
+            .save_translation(&hero.id, "Hola", "mock")
+            .await
+            .unwrap();
+
+        let updated = post(
+            "/api/project/update",
+            serde_json::json!({
+                "database_path": opened["database_path"], "game_path": old,
+                "new_game_path": new, "format_id": "html-game",
+            }),
+        );
+        let updated = updated.await.unwrap();
+        assert_eq!(updated.status(), 200);
+        let updated: serde_json::Value = updated.json().await.unwrap();
+        assert_ne!(updated["database_path"], opened["database_path"]);
+        assert_eq!(updated["project_name"], "game 2");
+        let kept = state.db.get_entry(&hero.id).unwrap().unwrap();
+        assert_eq!(kept.translation.as_deref(), Some("Hola"));
+        let current = state.current_project.read().await.clone().unwrap();
+        assert_eq!(current.name, "game 2");
         server.shutdown().await;
     }
 

@@ -6,7 +6,8 @@ use locust_core::{
     models::{StringEntry, StringStatus},
     patch::GameLock,
     project::{
-        open_project, open_verified_saved_project, preflight_project_open, ProjectOpenPreflight,
+        open_project, open_verified_saved_project, preflight_project_open, update_project,
+        GameUpdate, ProjectOpenOutcome, ProjectOpenPreflight,
     },
 };
 use serde_json::{json, Value};
@@ -111,6 +112,30 @@ impl Fixture {
     fn preflight(&self) -> ProjectOpenPreflight {
         preflight_project_open(&self.registry, &self.game, None).unwrap()
     }
+    fn update(&self, new_game: &Path) -> Result<ProjectOpenOutcome> {
+        let update = GameUpdate {
+            database_path: &self.database,
+            old_game: &self.game,
+            new_game,
+            format_id: "resume-test",
+        };
+        update_project(&Database::open_in_memory()?, &self.registry, &update)
+    }
+    /// Refused, and the row still has the text of the game.
+    fn assert_not_updated(&self, new_game: &Path) {
+        let error = self.update(new_game).unwrap_err().to_string();
+        assert!(
+            error.contains("still has the translation that Locust wrote: \"story.txt\""),
+            "{error}"
+        );
+        let row = Database::open(&self.database)
+            .unwrap()
+            .get_entry("hero")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.source, "勇者");
+        assert_eq!(row.status, StringStatus::Approved);
+    }
     fn operation(&self) -> PathBuf {
         let store = self.game.join(".locust-injections");
         let active: Value =
@@ -125,6 +150,39 @@ impl Fixture {
             .execute_batch(sql)
             .unwrap();
     }
+}
+
+#[test]
+fn a_new_version_is_not_read_from_files_that_are_still_translated() {
+    let fixture = Fixture::new();
+    fixture.assert_not_updated(&fixture.game);
+
+    // The update of the game replaced the file.
+    fs::write(fixture.game.join("story.txt"), "勇者").unwrap();
+    let outcome = fixture.update(&fixture.game).unwrap();
+    assert_eq!(outcome.stale_source_reset, 0);
+    assert_eq!(outcome.database_path, fixture.database);
+}
+
+#[test]
+fn a_new_version_is_not_read_from_a_copy_of_the_translated_game() {
+    let fixture = Fixture::new();
+    let copy = fixture.temp.path().join("game 2");
+    fs::create_dir(&copy).unwrap();
+    fs::copy(fixture.game.join("story.txt"), copy.join("story.txt")).unwrap();
+    fixture.assert_not_updated(&copy);
+    let mut left: Vec<_> = fs::read_dir(fixture.temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains("game 2") || name.contains("locust-update"))
+        .collect();
+    left.sort();
+    assert_eq!(left, ["game 2"]);
+
+    fs::write(copy.join("story.txt"), "勇者").unwrap();
+    let outcome = fixture.update(&copy).unwrap();
+    assert_eq!(outcome.stale_source_reset, 0);
+    assert_ne!(outcome.database_path, fixture.database);
 }
 
 fn change_json(path: &Path, change: impl FnOnce(&mut Value)) {

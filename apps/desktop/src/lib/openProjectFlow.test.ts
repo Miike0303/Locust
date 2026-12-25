@@ -9,6 +9,7 @@ import type { ProjectOpenResponse } from "./api.ts";
 import {
   completeOpenProject,
   completeOpenProjectDb,
+  completeUpdateProject,
   getProjectOpenChoice,
   requestProjectOpenChoice,
   resolveProjectOpenChoice,
@@ -166,6 +167,7 @@ registerHooks({
         export async function getCurrentProject(){h.calls.push(['current']);if(h.current instanceof Error)throw h.current;return h.current;}
         export async function resumeProject(...args){h.calls.push(['resume',...args]);if(h.error)throw h.error;return outcome;}
         export async function openProjectDb(...args){h.calls.push(['open-db',...args]);return outcome;}
+        export async function updateProject(...args){h.calls.push(['update',...args]);if(h.openError)throw h.openError;return outcome;}
       ` };
     }
     return nextLoad(url, context);
@@ -361,6 +363,15 @@ test("choice broker preserves the pending owner and ignores stale callbacks", as
   }
 });
 
+
+test("an update names the project, the old and the new folder, and opens the result", async () => {
+  reset();
+  const result = await completeUpdateProject("/old.locust.db", "/old", "/new", "renpy", deps("cancel"));
+  nodeAssert.equal(result.database_path, "/games/title.locust.db");
+  nodeAssert.deepEqual(h.calls[0], ["update", "/old.locust.db", "/old", "/new", "renpy"]);
+  nodeAssert.ok(h.calls.some(call => call[0] === "setProject"));
+  nodeAssert.ok(h.calls.some(call => call[0] === "invalidateQueries"));
+});
 
 test("native Godot manual selection, cancellation and saved DB preserve the exact PCK file", async () => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "window");

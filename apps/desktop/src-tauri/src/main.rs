@@ -189,6 +189,7 @@ fn main() {
             commands::text_fit,
             commands::preflight_project_open,
             commands::resume_project,
+            commands::update_project,
             commands::open_project,
             commands::open_project_db,
             commands::get_formats,

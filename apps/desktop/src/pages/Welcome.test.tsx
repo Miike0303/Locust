@@ -15,7 +15,7 @@ import { setLocale, t, type TranslateKey } from "../lib/i18n/index.ts";
 import type { AppConfig, PluginInfo, ProviderInfo } from "../lib/api.ts";
 
 // Capture rendered native controls, then exercise their real Welcome handlers.
-const actions = { buttons: [] as any[], opens: [] as any[], databases: [] as any[] };
+const actions = { buttons: [] as any[], opens: [] as any[], databases: [] as any[], updates: [] as any[], picked: "/games/New" as string | null };
 (globalThis as any).__welcomeActions = actions;
 const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
   if (context.parentURL?.endsWith("/pages/Welcome.tsx")) {
@@ -27,6 +27,8 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
       : specifier === "../lib/openProjectFlow"
         ? `export * from ${JSON.stringify(actual)};
           export const completeOpenProject=async(...args)=>{globalThis.__welcomeActions.opens.push(args);return null;};
+          export const pickGameSource=async()=>globalThis.__welcomeActions.picked;
+          export const completeUpdateProject=async(...args)=>{globalThis.__welcomeActions.updates.push(args);return {project_name:'New',format_name:'X',total_strings:1};};
           export const completeOpenProjectDb=async(...args)=>{globalThis.__welcomeActions.databases.push(args);return {project_name:'Saved Project',total_strings:1};};` : null;
     if (source) return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(source)}` };
   }
@@ -307,6 +309,19 @@ test("recent row activation reuses saved-folder and database open flows", async 
   await rows[1].onClick();
   assert.equal(actions.databases.length, 1);
   assert.deepEqual(actions.databases[0].slice(0, 3), ["/projects/Saved.locust.db", "/games/Saved", "unknown-format"]);
+});
+
+test("a recent row with a saved project can take a new version of the game", async () => {
+  renderWelcome("recent");
+  actions.updates = [];
+  const rows = actions.buttons.filter(p => p["aria-label"] === t("welcome.updateGame"));
+  assert.equal(rows.length, 1, "only the row that names its project");
+  actions.picked = null;
+  await rows[0].onClick();
+  assert.equal(actions.updates.length, 0, "a cancelled folder choice changes nothing");
+  actions.picked = "/games/New";
+  await rows[0].onClick();
+  assert.deepEqual(actions.updates[0].slice(0, 4), ["/projects/Saved.locust.db", "/games/Saved", "/games/New", "unknown-format"]);
 });
 
 test("a recent row is queued with its own saved project", () => {

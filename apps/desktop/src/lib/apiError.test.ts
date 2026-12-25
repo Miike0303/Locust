@@ -1371,6 +1371,22 @@ test("a Direct injection into changed files says what to do in EN and ES", () =>
 	assert.notEqual(localizeApiError(`${body}\nmore`), localizeApiError(body));
 });
 
+test("an update that is refused says why in EN and ES", () => {
+	const own = 'IO error: the new version already has a Locust project: "C:/games/New.locust.db". Close Locust, move that file to another folder and update again';
+	const other = "IO error: this is not a version of the same game: 3 of the 1200 translated texts are in it. Nothing was changed";
+	const injected = 'IO error: a file of this folder still has the translation that Locust wrote: "game/script.rpy". Choose a clean copy of the new version. Nothing was changed';
+	setLocale("en");
+	assert.equal(localizeApiError(injected), "The file game/script.rpy of this folder still has the translation that Locust wrote. Put a clean copy of the new version in another folder and choose that one. Nothing was changed.");
+	assert.equal(localizeApiError(`400: ${own}`), "The new version already has a Locust project: C:/games/New.locust.db. Close Locust, move that file to another folder and try again.");
+	assert.equal(localizeApiError(other), "The folder does not seem to have a version of the same game: only 3 of the 1200 translated texts are in it. Nothing was changed.");
+	setLocale("es");
+	assert.equal(localizeApiError(`400: ${injected}`), "El archivo game/script.rpy de esta carpeta aún tiene la traducción que escribió Locust. Ponga una copia limpia de la versión nueva en otra carpeta y elija esa. No se modificó nada.");
+	assert.equal(localizeApiError(own), "La versión nueva ya tiene un proyecto de Locust: C:/games/New.locust.db. Cierre Locust, mueva ese archivo a otra carpeta e inténtelo de nuevo.");
+	assert.equal(localizeApiError(`400: ${other}`), "La carpeta no parece tener una versión del mismo juego: solo contiene 3 de los 1200 textos traducidos. No se modificó nada.");
+	setLocale("en");
+	assert.notEqual(localizeApiError(`${other}\nmore`), localizeApiError(other));
+});
+
 test("owned refusal near misses keep the unknown-error fallback", () => {
 	for (const locale of ["en", "es"] as const) {
 		setLocale(locale);
