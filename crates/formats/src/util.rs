@@ -1,4 +1,30 @@
 use locust_core::error::LocustError;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::Mutex;
+
+/// Counts the bytes that are read from an archive.
+#[cfg(test)]
+pub(crate) struct CountingReader {
+    pub(crate) bytes: std::io::Cursor<Vec<u8>>,
+    pub(crate) read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+impl std::io::Read for CountingReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let size = std::io::Read::read(&mut self.bytes, buffer)?;
+        self.read
+            .fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        Ok(size)
+    }
+}
+
+#[cfg(test)]
+impl std::io::Seek for CountingReader {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        std::io::Seek::seek(&mut self.bytes, position)
+    }
+}
 
 pub(crate) fn parse_err(file: &str, message: impl Into<String>) -> LocustError {
     LocustError::ParseError {
@@ -11,6 +37,48 @@ pub(crate) fn parse_err(file: &str, message: impl Into<String>) -> LocustError {
 pub(crate) const MAX_ENTRY_DECODED: u64 = 512 * 1024 * 1024;
 /// Maximum declared decoded entry total for NW archives (1 GiB).
 pub(crate) const MAX_ARCHIVE_DECODED: u64 = 1024 * 1024 * 1024;
+
+trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// An archive that is read in parts, because it can have gigabytes of images and
+/// voices next to its scripts.
+pub(crate) struct PartReader {
+    reader: Mutex<Box<dyn ReadSeek>>,
+    size: u64,
+}
+
+impl PartReader {
+    pub(crate) fn new(mut reader: impl Read + Seek + Send + 'static) -> std::io::Result<Self> {
+        let size = reader.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            reader: Mutex::new(Box::new(reader)),
+            size,
+        })
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// `None` when the archive ends before.
+    pub(crate) fn read(&self, offset: u64, size: u64) -> std::io::Result<Option<Vec<u8>>> {
+        if offset.checked_add(size).is_none_or(|end| end > self.size) {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; usize::try_from(size).map_err(std::io::Error::other)?];
+        let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+}
+
+impl std::fmt::Debug for PartReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.size)
+    }
+}
 
 /// A checked aggregate budget. Failed charges leave the remaining budget intact.
 pub(crate) struct DecodeBudget {
@@ -38,7 +106,6 @@ pub(crate) fn read_bounded(
     expected: Option<u64>,
     limit: u64,
 ) -> Result<Vec<u8>, LocustError> {
-    use std::io::Read;
     if expected.is_some_and(|size| size > limit) {
         return Err(parse_err("archive", "declared decoded size exceeds limit"));
     }

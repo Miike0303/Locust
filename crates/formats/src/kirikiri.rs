@@ -2225,6 +2225,8 @@ impl FormatPlugin for KirikiriPlugin {
             }
         }
 
+        // Close the archives: one of them can be the patch that is written now.
+        drop(archive_cache);
         if !patch_files.is_empty() {
             let target = patch_target.as_ref().unwrap().as_ref().unwrap();
             let mut merged = BTreeMap::new();
