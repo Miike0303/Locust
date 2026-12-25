@@ -84,7 +84,11 @@ function InlineEdit({
 				onBlur={() => handleBlur()}
 				onClick={e => e.stopPropagation()}
 				onKeyDown={(e) => {
-					if (e.key === "Enter" && e.ctrlKey) { e.preventDefault(); void handleBlur(); }
+					if (e.key === "Enter" && e.ctrlKey) {
+						e.preventDefault();
+						void handleBlur();
+						e.currentTarget.closest("tr")?.focus();
+					}
 					if (e.key === "Escape") {
 						e.preventDefault(); e.stopPropagation();
 						cancelled.current = true;

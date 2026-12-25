@@ -732,6 +732,33 @@ test("review single-key actions ignore Ctrl, Meta and Alt combinations; Ctrl+Ent
   assert.equal(textarea().props.value, "Translation B");
 });
 
+test("a held key acts once, Caps Lock changes nothing and Ctrl+Enter approves from the text", async () => {
+  const key = (value: string, extra: object = {}) =>
+    h.keydown?.({ key: value, target: null, preventDefault() {}, ...extra });
+  for (const value of ["a", "A", "s", "p"]) key(value, { repeat: true });
+  key("Enter", { ctrlKey: true, repeat: true });
+  await settle();
+  assert.equal(h.writes.length, 0);
+  assert.equal(textarea().props.value, "Translation A");
+  key("A", { shiftKey: true });
+  await settle();
+  assert.equal(h.writes.length, 0);
+  key("A");
+  await settle();
+  assert.deepEqual(h.writes.map(write => write.id), ["A"]);
+  key("Enter", { target: { tagName: "TEXTAREA", id: "review-textarea" } });
+  key("Enter", { ctrlKey: true, target: { tagName: "TEXTAREA", id: "another-text" } });
+  await settle();
+  assert.equal(h.writes.length, 1);
+  const focused = h.focused;
+  key("Enter", { ctrlKey: true, target: { tagName: "TEXTAREA", id: "review-textarea" } });
+  assert.equal(textarea().props.disabled, true);
+  await settle();
+  textarea();
+  assert.equal(h.focused, focused + 1, "what the user types next goes to the text");
+  assert.deepEqual(h.writes.map(write => write.id), ["A", "B"]);
+});
+
 test("pending context shows loading and ignores a late response after moving to another file", async () => {
   let finish!: () => void;
   h.contextWaits["dialogue.json"] = new Promise<void>(resolve => { finish = resolve; });

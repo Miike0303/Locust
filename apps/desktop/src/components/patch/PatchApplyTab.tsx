@@ -76,9 +76,10 @@ export default function PatchApplyTab({
 	return (
 		<>
 			<div>
-				<label className="text-body font-medium">{t("patch.zipLocal")}</label>
+				<label htmlFor="patch-zip" className="text-body font-medium">{t("patch.zipLocal")}</label>
 				<div className="flex gap-2 mt-1">
 					<input
+						id="patch-zip"
 						value={zipPath}
 						onChange={(e) => {
 							setZipPath(e.target.value);
@@ -98,8 +99,9 @@ export default function PatchApplyTab({
 			</div>
 
 			<div>
-				<label className="text-body font-medium">{t("patch.orUrl")}</label>
+				<label htmlFor="patch-url" className="text-body font-medium">{t("patch.orUrl")}</label>
 				<input
+					id="patch-url"
 					value={zipUrl}
 					onChange={(e) => {
 						setZipUrl(e.target.value);

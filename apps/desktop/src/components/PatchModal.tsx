@@ -874,11 +874,12 @@ export default function PatchModal({
 				</header>
 				<div className={`${MODAL_BODY_CLASS} px-6 pb-6 space-y-4`}>
 					<div>
-						<label className="text-body font-medium">
+						<label htmlFor="patch-game" className="text-body font-medium">
 							{tab === "pack" ? t("patch.recordedFolder") : t("patch.gameFolder")}
 						</label>
 						<div className="flex gap-2 mt-1">
 							<input
+								id="patch-game"
 								value={gamePath}
 								onChange={(e) => setGamePath(e.target.value)}
 								placeholder={

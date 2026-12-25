@@ -383,6 +383,7 @@ test("plain/Meta Enter stay in the textarea; Ctrl+Enter saves once with the exis
   assert.deepEqual(view.press("Enter", { metaKey: true }), { prevented: false, propagationStopped: false });
   const input = view.input();
   assert.equal(view.press("Enter", { ctrlKey: true }).prevented, true);
+  assert.equal(view.counts().focused, 1, "the arrows go on from the row");
   await input.props.onBlur();
   await settleWrites();
   assert.deepEqual(h.writes, [{ id: entries[1].id, patch: { translation: "Saved text", expected_translation: "Translation" } }]);

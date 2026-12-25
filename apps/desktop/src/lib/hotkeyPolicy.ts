@@ -55,6 +55,7 @@ export interface ReviewKeyEventLike {
   ctrlKey?: boolean;
   metaKey?: boolean;
   altKey?: boolean;
+  shiftKey?: boolean;
 }
 
 /** Ctrl+Enter approves; single keys act only without Ctrl, Meta or Alt (so Ctrl+S or Alt+P do nothing). */
@@ -63,7 +64,9 @@ export function reviewKeyAction(e: ReviewKeyEventLike): ReviewKeyAction | null {
   const otherModifier = e.metaKey === true || e.altKey === true;
   if (e.key === "Enter") return ctrl && !otherModifier ? "approve" : null;
   if (ctrl || otherModifier) return null;
-  const match = (Object.keys(REVIEW_KEYS) as ReviewKeyAction[]).find(action => REVIEW_KEYS[action] === e.key);
+  // Caps Lock gives "A" as well, but without Shift.
+  const key = e.shiftKey === true ? e.key : e.key.toLowerCase();
+  const match = (Object.keys(REVIEW_KEYS) as ReviewKeyAction[]).find(action => REVIEW_KEYS[action] === key);
   return match ?? null;
 }
 

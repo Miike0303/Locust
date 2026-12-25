@@ -175,6 +175,7 @@ function ProjectTranslationMemory({ projectScope }: { projectScope: string | nul
           <div className="flex-1 relative">
             <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-text-muted" />
             <input
+              aria-label={t("memory.searchPlaceholder")}
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleSearch()}
@@ -183,6 +184,7 @@ function ProjectTranslationMemory({ projectScope }: { projectScope: string | nul
             />
           </div>
           <select
+            aria-label={t("settings.glossary.langPair")}
             value={langPair ?? ""}
             onChange={(e) => { setLangPair(e.target.value || undefined); setOffset(0); }}
             className="px-3 py-2 border border-border rounded bg-surface text-body"

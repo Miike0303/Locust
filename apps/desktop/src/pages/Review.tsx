@@ -357,6 +357,13 @@ export default function Review() {
     }
   }, [byId, qc, projectKey, renderedGen, t]);
 
+  const refocusText = useRef(false);
+  useEffect(() => {
+    if (approving || !refocusText.current) return;
+    refocusText.current = false;
+    document.querySelector<HTMLTextAreaElement>("#review-textarea")?.focus();
+  }, [approving]);
+
   const handleLoadLatest = useCallback(async () => {
     if (!entry || approvingRef.current || !isProjectScopedQueryEnabled(projectKey)) return;
     const gen = loadGenRef.current;
@@ -404,12 +411,23 @@ export default function Review() {
         }
         return;
       }
+      // A held key must not approve or skip rows that nobody has read.
+      if (e.repeat) return;
+      const action = reviewKeyAction(e);
+      const target = e.target as HTMLElement | null;
+      // Ctrl+Enter writes no text, so it approves from the translation field too.
+      const approvesText = action === "approve" && e.key === "Enter" && target?.id === "review-textarea";
       if (!shouldRunActionHotkey({
         overlayOpen: !!document.querySelector("[data-hotkey-overlay]"),
-        target: e.target as HTMLElement | null,
+        target: approvesText ? null : target,
       })) return;
-      const action = reviewKeyAction(e);
-      if (action === "approve") { e.preventDefault(); void handleApprove(); }
+      if (action === "approve") {
+        e.preventDefault();
+        void handleApprove();
+        // The field is disabled while the row is saved: without the focus, the next
+        // letters that the user types would approve or skip rows.
+        refocusText.current = approvesText && approvingRef.current;
+      }
       if (action === "skip") handleSkip();
       if (action === "previous") handlePrev();
       if (action === "edit") document.querySelector<HTMLTextAreaElement>("#review-textarea")?.focus();

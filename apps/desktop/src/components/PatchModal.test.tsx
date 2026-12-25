@@ -800,6 +800,23 @@ for (const locale of ["en", "es"] as const) {
   });
 }
 
+test("the text fields of the patch dialog have names", () => {
+  reset("en");
+  try {
+    for (const initialTab of ["apply", "pack"] as const) {
+      h.values = [];
+      renderOptions = { initialTab, allowPack: true };
+      const tree = nodes(render());
+      const labels = tree.filter(node => node.type === "label").map(node => node.props.htmlFor);
+      const wrapped = new Set(tree.filter(node => node.type === "label").flatMap(nodes));
+      for (const input of tree.filter(node => node.type === "input" && node.props.type !== "checkbox")) {
+        const name = wrapped.has(input) || input.props["aria-label"] || labels.includes(input.props.id ?? "none");
+        assert.ok(name, `${initialTab}: ${input.props.placeholder}`);
+      }
+    }
+  } finally { renderOptions = {}; }
+});
+
 test("the dialog closes itself on Escape wherever it is opened, including Home", () => {
   reset("en");
   let closed = 0;

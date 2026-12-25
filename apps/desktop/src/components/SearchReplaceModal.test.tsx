@@ -105,6 +105,19 @@ async function click(key: "replace.previewBtn" | "replace.replaceAll") {
   await new Promise(resolve => setImmediate(resolve));
 }
 
+test("the dialog starts in the Find field and its controls have names", () => {
+  reset();
+  const tree = nodes(render());
+  const find = tree.find(n => n.type === "input" && n.props.value === "old");
+  assert.ok(find.props.ref, "the dialog moves the focus there");
+  for (const [value, key] of [["old", "replace.find"], ["new", "replace.replaceWith"]] as const) {
+    const input = tree.find(n => n.type === "input" && n.props.value === value);
+    const label = tree.find(n => n.type === "label" && n.props.children === t(key));
+    assert.ok(input.props.id && input.props.id === label.props.htmlFor, key);
+  }
+  assert.ok(tree.some(n => n.type === "button" && n.props["aria-label"] === t("common.close")));
+});
+
 for (const tauri of [true, false]) {
   test(`${tauri ? "Tauri" : "HTTP"}: sends each read translation as the batch baseline`, async () => {
     reset(); h.setTauri(tauri);
