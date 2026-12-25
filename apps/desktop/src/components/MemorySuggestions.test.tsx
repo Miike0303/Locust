@@ -53,6 +53,7 @@ for (const [locale, title, origin, use, current, matched, loading] of [
     setLocale(locale);
     client.setQueryData(key, { suggestions: [suggestion, { ...suggestion, translation: "Otra", origin: "global" }] });
     const html = render();
+    assert.match(html, /<h3[^>]*>[^<]+<span[^>]*> \(en-es\)<\/span><\/h3>/);
     for (const text of [title, origin, "Global", use, current, matched, "80%", "Hola", "Otra"]) assert.ok(html.includes(text), text);
     assert.match(html, /bg-danger-muted text-danger/);
     assert.match(html, /bg-success-muted text-success/);

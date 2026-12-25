@@ -191,6 +191,7 @@ export default function SearchReplaceModal({
 			addToast("error", t("replace.toast.enterFind"));
 			return;
 		}
+		const reviewsShown = preview?.reviewsLost ?? 0;
 		setLoading(true);
 		setPreview(null);
 		try {
@@ -199,6 +200,7 @@ export default function SearchReplaceModal({
 			let occurrences = 0;
 			let outdated = 0;
 			let tagsKept = 0;
+			let reviewsLost = 0;
 			const updates: { id: string; translation: string; expected_translation: string }[] = [];
 			for (const e of entries) {
 				if (!e.translation) continue;
@@ -212,6 +214,13 @@ export default function SearchReplaceModal({
 				if (next.text === e.translation) continue;
 				updates.push({ id: e.id, translation: next.text, expected_translation: e.translation });
 				occurrences += next.count;
+				if (e.status === "reviewed" || e.status === "approved") reviewsLost++;
+			}
+			// There is no undo for a group of rows, so a lost review is never a surprise.
+			if (reviewsLost > reviewsShown) {
+				addToast("warning", t("replace.toast.checkFirst"));
+				await runPreview();
+				return;
 			}
 			const reportLeft = () => {
 				if (outdated) addToast("info", t("replace.outdated", { count: outdated }));
@@ -288,6 +297,7 @@ export default function SearchReplaceModal({
 						<label htmlFor="replace-find" className="text-body font-medium">{t("replace.find")}</label>
 						<input
 							id="replace-find"
+							disabled={loading}
 							ref={findRef}
 							value={find}
 							onChange={(e) => {
@@ -302,6 +312,7 @@ export default function SearchReplaceModal({
 						<label htmlFor="replace-with" className="text-body font-medium">{t("replace.replaceWith")}</label>
 						<input
 							id="replace-with"
+							disabled={loading}
 							value={replace}
 							onChange={(e) => {
 								setReplace(e.target.value);

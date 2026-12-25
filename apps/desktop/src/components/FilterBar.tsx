@@ -67,7 +67,11 @@ export default function FilterBar({ total, showing }: FilterBarProps) {
 	useEffect(() => setTagDraft(filter.tag || ""), [filter.tag]);
 
 	const commitFilePath = () => {
-		const patch = filePathFilterPatch(filePathDraft);
+		// The table shows only the name of a file. A name that one file has is enough.
+		const typed = filePathDraft.trim();
+		const named = filePaths.includes(typed) ? []
+			: filePaths.filter((path) => filePathOptionLabel(path).toLowerCase() === typed.toLowerCase());
+		const patch = filePathFilterPatch(named.length === 1 ? named[0] : typed);
 		setFilePathDraft(patch.file_path || "");
 		// Tab passes through the field: only a new value goes back to the first page.
 		if (patch.file_path !== filter.file_path) setFilter(patch);
