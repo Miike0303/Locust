@@ -1587,6 +1587,7 @@ export const es: Record<keyof typeof en, string> = {
   "update.download": "Descargar e instalar",
   "update.downloading": "Descargando actualización...",
   "update.installing": "Instalando actualización...",
+  "update.closes": "Locust se cierra para instalar la actualización y luego vuelve a abrirse. Si no se abre, inícielo usted.",
   "update.failed": "La actualización falló",
   "update.checkFailedHint": "No se pudieron buscar actualizaciones. Revise los detalles de actividad y vuelva a intentarlo.",
   "update.installFailedHint": "No se pudo instalar la actualización. Revise los detalles de actividad y vuelva a intentarlo.",

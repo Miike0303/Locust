@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
 import { setLocale, t } from "../lib/i18n";
 
 function deferred<T>() {
@@ -320,8 +321,79 @@ test("a job that starts during the download holds the install and nothing is ins
   assert.ok(text(held).includes(t("update.jobRunning" as any)));
   h.jobs = null;
   await button(held, t("common.retry")).props.onClick();
+  assert.equal(h.downloads, 1, "the finished download is used");
   assert.equal(h.installs, 1);
   assert.equal(h.relaunches, 1);
+});
+
+test("an install that failed is tried again without another download", async () => {
+  let fail = true;
+  h.check = async () => ({
+    version: "9.0.0", body: "", download: async () => { h.downloads++; },
+    install: async () => { h.installs++; if (fail) throw new Error("installer refused"); },
+  });
+  await button(await available(), t("update.download")).props.onClick();
+  fail = false;
+  await button(render(), t("common.retry")).props.onClick();
+  assert.equal(h.downloads, 1);
+  assert.equal(h.installs, 2);
+  assert.equal(h.relaunches, 1);
+});
+
+test("the version in the panel is the one that is installed", async () => {
+  const installed: string[] = [];
+  const version = (name: string, works: boolean) => async () => ({
+    version: name, body: "", download: async () => { h.downloads++; },
+    install: async () => { if (!works) throw new Error("installer refused"); installed.push(name); },
+  });
+  h.check = version("9.0.0", false);
+  await button(await available(), t("update.download")).props.onClick();
+  h.check = version("10.0.0", true);
+  await requestUpdateCheck();
+  const tree = render();
+  assert.ok(text(tree).includes(t("update.available", { version: "10.0.0" })));
+  await button(tree, t("update.download")).props.onClick();
+  assert.deepEqual(installed, ["10.0.0"]);
+  // It was used: another round downloads again.
+  await requestUpdateCheck();
+  await button(render(), t("update.download")).props.onClick();
+  assert.equal(h.downloads, 3);
+});
+
+test("a manual check while the startup check runs shows that check", async () => {
+  const pending = deferred<any>();
+  h.check = () => pending.promise;
+  render(); await flush();
+  assert.equal(render(), null);
+  const manual = requestUpdateCheck();
+  assert.ok(text(render()).includes(t("update.checking")));
+  pending.resolve(null);
+  await manual;
+  assert.equal(h.checks, 1, "the running check is used");
+  assert.ok(text(render()).includes(t("update.upToDate")));
+});
+
+test("the startup check that a user asked about reports its failure", async () => {
+  const pending = deferred<any>();
+  h.check = () => pending.promise;
+  render(); await flush();
+  const manual = requestUpdateCheck();
+  pending.reject(new Error("offline"));
+  await manual;
+  assert.ok(text(render()).includes(t("update.checkFailedHint")));
+});
+
+test("the panel says that Locust closes to install, before the user starts it", async () => {
+  // On Windows Locust ends as soon as the installer starts: later is too late.
+  assert.match(text(await available()), /Locust closes to install/);
+});
+
+test("the panel clears the bottom bar and the messages", async () => {
+  const classes = String((await available()).props.className).split(" ");
+  assert.ok(classes.includes("bottom-12"));
+  assert.ok(classes.includes("left-4"));
+  const messages = readFileSync(new URL("./ToastContainer.tsx", import.meta.url), "utf8");
+  assert.match(messages, /"fixed bottom-12 right-4 /, "messages are on the right");
 });
 
 test("an unreachable backend does not block installing the update", async () => {
