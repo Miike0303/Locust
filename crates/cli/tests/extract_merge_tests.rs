@@ -115,6 +115,42 @@ async fn approve(db: &Database, id: &str, translation: &str) -> StringEntry {
 }
 
 #[tokio::test]
+async fn an_update_of_the_game_keeps_translations_on_their_lines() {
+    let dir = renpy_fixture();
+    let project = dir.path().join("project.db");
+    extract(dir.path(), &project);
+    let db = Database::open(&project).unwrap();
+    approve(&db, "script.rpy#2", "¡Hola, mundo!").await;
+    approve(&db, "script.rpy#3", "¡Adiós!").await;
+    drop(db);
+    fs::write(
+        dir.path().join("game/script.rpy"),
+        "label start:\n    \"It is morning.\"\n    e \"Hello, world!\"\n    e \"Goodbye!\"\n",
+    )
+    .unwrap();
+
+    let (dry, _) = extract_output(dir.path(), &project, true);
+    let output = extract(dir.path(), &project);
+    assert_same_extract_counts(&dry, &output);
+    assert_eq!(summary_count(&output, "Translations lost"), 0);
+    assert_eq!(summary_count(&output, "Added"), 1);
+    let db = Database::open(&project).unwrap();
+    for (id, text) in [
+        ("script.rpy#3", "¡Hola, mundo!"),
+        ("script.rpy#4", "¡Adiós!"),
+    ] {
+        let row = db.get_entry(id).unwrap().unwrap();
+        assert_eq!(row.translation.as_deref(), Some(text));
+        assert_eq!(row.status, StringStatus::Approved);
+    }
+    let new = db.get_entry("script.rpy#2").unwrap().unwrap();
+    assert_eq!(
+        (new.source.as_str(), new.translation),
+        ("It is morning.", None)
+    );
+}
+
+#[tokio::test]
 async fn cli_reextract_preserves_translations() {
     let dir = renpy_fixture();
     let project = dir.path().join("project.db");
