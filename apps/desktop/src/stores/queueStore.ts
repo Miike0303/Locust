@@ -1,6 +1,9 @@
 import { create } from "zustand";
-import { startTranslation, cancelTranslation, validate, type TranslationStartParams } from "../lib/api";
-import { completeOpenProject, completeOpenProjectDb, projectFromOpenResponse } from "../lib/openProjectFlow";
+import { preflightProjectOpen, startTranslation, cancelTranslation, validate, type TranslationStartParams } from "../lib/api";
+import {
+  completeOpenProject, completeOpenProjectDb, projectFromOpenResponse, requestProjectOpenChoice, type ProjectOpenChoice,
+} from "../lib/openProjectFlow";
+import { projectOpenMergeNotice } from "../lib/projectOpenMerge";
 import { invalidateProjectData, queryClient } from "../lib/queryClient";
 import { draftProjectKey } from "../lib/projectScope";
 import { languageLabel } from "../lib/languages";
@@ -193,6 +196,23 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
     const partialItemIds = new Set<string>();
     addLog("info", t("activity.queue.started", { count: pending.length }), undefined, "queue");
 
+    // A long queue runs alone, so its questions come first.
+    const choices = new Map<string, ProjectOpenChoice>();
+    for (const item of pending.length > 1 ? pending : []) {
+      if (get().cancelRequested) break;
+      if (item.databasePath && item.formatId) continue;
+      const asking = new AbortController();
+      activeOpening = asking;
+      try {
+        const preflight = await preflightProjectOpen(item.projectPath);
+        if (preflight.kind === "resume_available" || preflight.kind === "needs_attention") {
+          choices.set(item.id, await requestProjectOpenChoice({ gamePath: item.projectPath, preflight }, asking.signal));
+          if (asking.signal.aborted) patchQueueItem(item.id, { status: "cancelled", error: null });
+        }
+      } catch { /* The turn of this game reports it. */ }
+      finally { activeOpening = null; }
+    }
+
     for (let idx = 0; idx < pending.length; idx++) {
       if (get().cancelRequested) break;
 
@@ -204,6 +224,10 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
         addLog("info", t("activity.queue.itemCancelled", { name }), undefined, "queue");
         addToast("info", t("queue.toast.itemCancelled", { name }));
       };
+      if (choices.get(item.id) === "cancel") {
+        markCancelled();
+        continue;
+      }
 
       let jobProjectKey: string | null = null;
       try {
@@ -226,19 +250,31 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
         const opening = new AbortController();
         activeOpening = opening;
         const deps = { setProject: useProjectStore.getState().setProject, queryClient };
+        const chosen = choices.get(item.id);
         const result = await (item.databasePath && item.formatId
           ? completeOpenProjectDb(item.databasePath, item.projectPath, item.formatId, deps)
-          : completeOpenProject(item.projectPath, undefined, { ...deps, signal: opening.signal })
+          : completeOpenProject(item.projectPath, undefined, { ...deps, signal: opening.signal, ...(chosen ? { choose: async () => chosen } : {}) })
         ).finally(() => { activeOpening = null; });
         if (!result) {
           markCancelled();
           if (get().cancelRequested) break;
           continue;
         }
+        const notice = projectOpenMergeNotice(result, t);
+        addLog(notice.toast ? "warning" : "info", notice.logMessage, undefined, "queue");
+        if (notice.toastMessage) addToast("warning", `${result.project_name}: ${notice.toastMessage}`);
         if (result.project_copy) {
           addLog("warning", t("welcome.toast.projectCopy", { path: result.project_copy }), undefined, "queue");
         }
+        if (result.extraction_warnings?.length) {
+          const warnings = t("queue.toast.openWarnings", { name: result.project_name, count: result.extraction_warnings.length });
+          addLog("warning", warnings, result.extraction_warnings.join("\n"), "queue");
+          addToast("warning", warnings);
+        }
+        if (result.persistence_warning) addLog("warning", t("editor.recentSaveFailed"), `${result.project_name}: ${result.persistence_warning}`, "queue");
         updateItem({
+          // The program of a game was added, and its folder was opened.
+          projectPath: result.project_path,
           projectName: result.project_name,
           formatId: result.format_id,
         });
