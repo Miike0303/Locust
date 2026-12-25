@@ -218,6 +218,29 @@ test("every one of 50,000 issues is reachable through bounded pages in both dire
   assert.equal(button(tree, "common.previous").props.disabled, true);
 });
 
+for (const [locale, catalog] of [["en", en], ["es", es]] as const) {
+  test(`${locale}: ignored issues are left out of the list, the counts and the editor worklist`, () => {
+    (globalThis as any).__encodingTranslate = (key: string, vars?: any) => translate(catalog, locale, key, vars);
+    h.result = makeResult(3);
+    h.result.validation.issues[1].kind = "IdenticalToSource";
+    h.result.validation.by_kind = { EmptyTranslation: 2, IdenticalToSource: 1 };
+    h.result.validation.ignored = [1];
+    let tree = render();
+    assert.deepEqual(issueRows(tree).map(rowId), ["entry-0", "entry-2"]);
+    assert.ok(textOf(tree).includes(translate(catalog, locale, "validate.ignored", { count: 1 })));
+    assert.ok(textOf(tree).includes(`${translate(catalog, locale, "validate.kind.emptyLabel")}: 2`));
+    assert.ok(!textOf(tree).includes(`${translate(catalog, locale, "validate.kind.identicalLabel")}:`));
+    button(tree, "validate.reviewInEditor").props.onClick();
+    assert.deepEqual(h.reviewed, [["entry-0", "entry-2"]]);
+
+    h.states = []; h.result = makeResult(1); h.result.validation.ignored = [0];
+    tree = render();
+    assert.equal(issueRows(tree).length, 0);
+    assert.ok(textOf(tree).includes(translate(catalog, locale, "validate.noIssues")));
+    assert.ok(textOf(tree).includes(translate(catalog, locale, "validate.ignored", { count: 1 })));
+  });
+}
+
 test("partial last page stays reachable and clicking page 2 selects the right entry", () => {
   h.result = makeResult(53);
   button(render(), "common.next").props.onClick();

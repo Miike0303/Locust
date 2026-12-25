@@ -10,10 +10,10 @@ export type QueueValidationPatch = {
 };
 
 export function validationIssueCount(res: {
-  validation?: { issues_found?: number } | null;
+  validation?: { issues_found?: number; ignored?: number[] } | null;
 } | null | undefined): number {
   const n = res?.validation?.issues_found;
-  return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0;
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? n - (res?.validation?.ignored?.length ?? 0) : 0;
 }
 
 export function queueItemPatchAfterValidation(

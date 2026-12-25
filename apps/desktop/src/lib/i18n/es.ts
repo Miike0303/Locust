@@ -1436,6 +1436,8 @@ export const es: Record<keyof typeof en, string> = {
   "validate.textPassedFontsPending": "Los textos pasaron las comprobaciones; revise las fuentes",
   "validate.validated.one": "Se validó {count} cadena.",
   "validate.validated.other": "Se validaron {count} cadenas.",
+  "validate.ignored.one": "No se muestra {count} problema ignorado. Puede verlo en la página Control de calidad.",
+  "validate.ignored.other": "No se muestran {count} problemas ignorados. Puede verlos en la página Control de calidad.",
   "validate.issuesHeading": "Problemas",
   "validate.clickHint": "Haga clic en un problema para abrir esa cadena en el editor.",
   "validate.reviewInEditor": "Revisar en el editor",

@@ -11,12 +11,19 @@ use crate::util::{format_duration, format_observed_cost, open_existing_project};
 pub(crate) fn cmd_validate(project: PathBuf, json: bool) -> anyhow::Result<()> {
     let db = open_existing_project(&project)?;
     let entries = db.get_entries(&EntryFilter::default())?;
-    let issues = Validator::validate_all(&entries);
+    let mut issues = Validator::validate_all(&entries);
+    let ignored = db.ignored_validation_issues(&issues)?;
+    let mut positions = 0..;
+    issues.retain(|_| {
+        let position = positions.next();
+        position.is_none_or(|position| ignored.binary_search(&position).is_err())
+    });
+    let ignored = ignored.len();
 
     if json {
         println!(
             "{}",
-            serde_json::json!({ "count": issues.len(), "issues": issues })
+            serde_json::json!({ "count": issues.len(), "issues": issues, "ignored": ignored })
         );
         if issues.is_empty() {
             return Ok(());
@@ -24,6 +31,9 @@ pub(crate) fn cmd_validate(project: PathBuf, json: bool) -> anyhow::Result<()> {
         std::process::exit(1);
     }
 
+    if ignored > 0 {
+        println!("{ignored} ignored issue(s) left out. The QA page of the app shows them.");
+    }
     if issues.is_empty() {
         println!("No validation issues found.");
         return Ok(());

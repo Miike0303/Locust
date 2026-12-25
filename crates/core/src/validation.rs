@@ -788,6 +788,7 @@ impl Validator {
         let mut issues = Self::validate_all(entries);
 
         db.save_validation_issues(&issues).await?;
+        let ignored = db.ignored_validation_issues(&issues)?;
 
         // Attach source snippets for UI (not stored in the validation table).
         let source_by_id: HashMap<&str, &str> = entries
@@ -829,6 +830,7 @@ impl Validator {
             entries_with_issues: entries_with_issues.len(),
             by_kind,
             issues,
+            ignored,
         })
     }
 }
@@ -852,6 +854,9 @@ pub struct ValidationReport {
     pub by_kind: HashMap<String, usize>,
     /// Per-entry issues with optional source snippets for the desktop UI.
     pub issues: Vec<ValidationIssue>,
+    /// Positions in `issues` of the ones that the user ignored. The counts above
+    /// include them: ignoring an issue does not make the text fit in the game.
+    pub ignored: Vec<usize>,
 }
 
 #[cfg(test)]

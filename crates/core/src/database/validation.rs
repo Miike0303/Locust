@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use rusqlite::params;
+use rusqlite::{params, Connection};
 
 use crate::error::Result;
 use crate::models::{ValidationIssue, ValidationKind};
@@ -32,20 +32,34 @@ fn ignored_kind_key(kind_json: String) -> String {
     }
 }
 
+/// The issues that the user ignored, by row and [`ignored_kind_key`].
+fn ignored_issues(conn: &Connection) -> rusqlite::Result<HashSet<(String, String)>> {
+    conn.prepare("SELECT entry_id, kind FROM validation_issues WHERE resolved = 1")?
+        .query_map([], |row| Ok((row.get(0)?, ignored_kind_key(row.get(1)?))))?
+        .collect()
+}
+
 impl Database {
+    /// Positions in `issues` of the ones that the user ignored.
+    pub fn ignored_validation_issues(&self, issues: &[ValidationIssue]) -> Result<Vec<usize>> {
+        let ignored = ignored_issues(&lock_connection(&self.conn))?;
+        let mut positions = Vec::new();
+        for (position, issue) in issues.iter().enumerate() {
+            let kind = ignored_kind_key(serde_json::to_string(&issue.kind)?);
+            if ignored.contains(&(issue.entry_id.clone(), kind)) {
+                positions.push(position);
+            }
+        }
+        Ok(positions)
+    }
+
     pub async fn save_validation_issues(&self, issues: &[ValidationIssue]) -> Result<()> {
         let conn = self.conn.clone();
         let issues: Vec<ValidationIssue> = issues.to_vec();
         tokio::task::spawn_blocking(move || {
             let conn = lock_connection(&conn);
             let tx = write_transaction(&conn)?;
-            let ignored = {
-                let mut stmt =
-                    tx.prepare("SELECT entry_id, kind FROM validation_issues WHERE resolved = 1")?;
-                let rows =
-                    stmt.query_map([], |row| Ok((row.get(0)?, ignored_kind_key(row.get(1)?))))?;
-                rows.collect::<rusqlite::Result<HashSet<(String, String)>>>()?
-            };
+            let ignored = ignored_issues(&tx)?;
             tx.execute("DELETE FROM validation_issues", [])?;
             {
                 let mut insert = tx.prepare_cached(

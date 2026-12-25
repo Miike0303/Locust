@@ -392,6 +392,8 @@ export interface ValidationReport {
   /** Counts by kind name, e.g. ExceedsBinarySlot, MissingPlaceholder */
   by_kind: Record<string, number>;
   issues: ValidationIssue[];
+  /** Positions in `issues` of the ones that the user ignored; the counts include them. */
+  ignored?: number[];
 }
 
 /** Persisted QA rows; ignored maps to the existing resolved column. */

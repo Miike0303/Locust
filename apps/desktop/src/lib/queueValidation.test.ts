@@ -15,6 +15,8 @@ assert.equal(validationIssueCount({ validation: null }), 0);
 assert.equal(validationIssueCount({ validation: {} }), 0);
 assert.equal(validationIssueCount({ validation: { issues_found: 0 } }), 0);
 assert.equal(validationIssueCount({ validation: { issues_found: 4 } }), 4);
+assert.equal(validationIssueCount({ validation: { issues_found: 4, ignored: [0, 3] } }), 2);
+assert.equal(validationIssueCount({ validation: { issues_found: 1, ignored: [0] } }), 0);
 assert.equal(validationIssueCount({ validation: { issues_found: -1 } }), 0);
 
 assert.deepEqual(queueItemPatchAfterValidation({ ok: true, issuesFound: 0 }), {
