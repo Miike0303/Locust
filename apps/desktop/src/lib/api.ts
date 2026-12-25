@@ -1055,6 +1055,10 @@ export interface ActiveJobs {
 
 export const getActiveJobs = (): Promise<ActiveJobs> => request<ActiveJobs>("/jobs/active");
 
+/** The desktop shell asks in this language before it closes on running work. */
+export const setShellLanguage = (language: string): Promise<void> =>
+  IS_TAURI ? tauriInvoke("set_shell_language", { language }) : Promise.resolve();
+
 export const getBackups = (): Promise<BackupEntry[]> =>
   IS_TAURI ? tauriInvoke("get_backups") : request("/backups");
 

@@ -5,7 +5,8 @@ import NotFound from "./pages/NotFound";
 import UpdateChecker from "./components/UpdateChecker";
 import GameSourceDialog from "./components/GameSourceDialog";
 import { ResumeProjectDialogHost } from "./components/ResumeProjectDialog";
-import { getConfig, getCurrentProject } from "./lib/api";
+import { getConfig, getCurrentProject, setShellLanguage } from "./lib/api";
+import { useLocale } from "./lib/i18n";
 import { restoreBootAppearance } from "./lib/appBoot";
 import { resumeRunningTranslation } from "./lib/resumeTranslation";
 import { useProjectStore } from "./stores/projectStore";
@@ -20,6 +21,11 @@ const Speakers = lazy(() => import("./pages/Speakers"));
 const TranslationMemory = lazy(() => import("./pages/TranslationMemory"));
 
 export default function App() {
+  const { locale } = useLocale();
+  useEffect(() => {
+    setShellLanguage(locale).catch(() => { /* the question stays in English */ });
+  }, [locale]);
+
   // Boot-time restore: apply persisted appearance and reattach the project
   // still open on the server. Both fail silently when the backend is down.
   useEffect(() => {
