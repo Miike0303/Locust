@@ -448,6 +448,9 @@ impl PreparedGlossary {
 pub enum GlossarySaveError {
     #[error("glossary entry changed or was deleted since editing began; cancel and reopen the entry to review the latest version")]
     Conflict,
+    /// The entry could never apply; the text names the field.
+    #[error("{0}")]
+    Unusable(String),
     #[error(transparent)]
     Storage(#[from] crate::error::LocustError),
 }
@@ -496,6 +499,7 @@ impl Glossary {
         entry: &GlossaryEntry,
         expected: Option<&GlossaryEntry>,
     ) -> std::result::Result<(), GlossarySaveError> {
+        entry.usable().map_err(GlossarySaveError::Unusable)?;
         self.db.save_glossary_entry_guarded(entry, expected)
     }
 
