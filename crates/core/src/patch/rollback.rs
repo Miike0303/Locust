@@ -8,7 +8,7 @@ use crate::database::sha256_path;
 use crate::error::{LocustError, Result};
 
 use super::manifest::{
-    BackupBaseline, BackupManifest, JournalState, Receipt, ReceiptAdded, ReceiptReplaced,
+    BackupBaseline, BackupManifest, JournalState, ReceiptAdded, ReceiptReplaced,
 };
 use super::store::{PatchStatus, PatchStore};
 use super::zipsec::{case_fold_key, safe_stored_rel};
@@ -309,6 +309,14 @@ fn rollback_under_lock_impl(
                     "interrupted apply has no valid backup/manifest.json — refusing".into(),
                 ));
             };
+            // Somebody may let a launcher repair or update the game after the crash.
+            let overwritten = check_changed(
+                game_root,
+                &journal.plan.replaced,
+                &journal.plan.added,
+                bm,
+                &opts,
+            )?;
             // Interruption cannot prove ownership of changed bytes: the user may
             // have edited a file after the crash.
             let (delete_set, edited, unreadable) =
@@ -335,7 +343,11 @@ fn rollback_under_lock_impl(
                     restored: bm.files.len(),
                     deleted: delete_set.len(),
                     baseline: Some(bm.baseline),
-                    messages: vec!["dry-run: interrupted apply can be rolled back".into()],
+                    messages: std::iter::once(
+                        "dry-run: interrupted apply can be rolled back".to_string(),
+                    )
+                    .chain(overwritten)
+                    .collect(),
                     aborted_edited: vec![],
                     torn_deleted: edited,
                 });
@@ -363,7 +375,11 @@ fn rollback_under_lock_impl(
                 restored,
                 deleted: delete_set.len(),
                 baseline: Some(baseline),
-                messages: vec!["interrupted apply rolled back to backup baseline".into()],
+                messages: std::iter::once(
+                    "interrupted apply rolled back to backup baseline".to_string(),
+                )
+                .chain(overwritten)
+                .collect(),
                 aborted_edited: vec![],
                 torn_deleted: edited,
             })
@@ -379,23 +395,8 @@ fn rollback_under_lock_impl(
                 ));
             };
 
-            let changed = changed_since(game_root, &receipt, bm)?;
-            if !changed.is_empty() && !opts.delete_modified_added {
-                return Err(LocustError::PatchVerificationFailed(format!(
-                    "{} file(s) changed after the patch was installed, as after an update of the \
-                     game: {}. Nothing was changed. Force puts back the files from before the patch",
-                    changed.len(),
-                    shortened(&changed)
-                )));
-            }
-            let overwritten = (!changed.is_empty()).then(|| {
-                format!(
-                    "{} file(s) had changed after the patch was installed; the ones from before \
-                     it take their place: {}",
-                    changed.len(),
-                    shortened(&changed)
-                )
-            });
+            let overwritten =
+                check_changed(game_root, &receipt.replaced, &receipt.added, bm, &opts)?;
 
             let (delete_set, edited, unreadable) = classify_added(game_root, &receipt.added, bm)?;
 
@@ -463,29 +464,70 @@ fn rollback_under_lock_impl(
     }
 }
 
+/// Refuses to undo over files that changed since, unless it is forced. Then the
+/// message says which ones are lost.
+fn check_changed(
+    game_root: &Path,
+    replaced: &[ReceiptReplaced],
+    added: &[ReceiptAdded],
+    backup: &BackupManifest,
+    options: &RollbackOptions,
+) -> Result<Option<String>> {
+    let changed = changed_since(game_root, replaced, added, backup)?;
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let (count, names) = (changed.len(), shortened(&changed));
+    if !options.delete_modified_added {
+        return Err(LocustError::PatchVerificationFailed(format!(
+            "{count} file(s) changed after the patch was installed, as after an update of the \
+             game: {names}. Nothing was changed. Force puts back the files from before the patch"
+        )));
+    }
+    Ok(Some(format!(
+        "{count} file(s) had changed after the patch was installed; the ones from before \
+         it take their place: {names}"
+    )))
+}
+
 /// Files that the patch replaced and that are neither its own nor the original now.
 /// After an update of the game, the backup is of the older version. A file that
 /// is gone, or that cannot be read, is left to the restore. Ren'Py compiles its
-/// scripts again when it starts, so those say nothing.
+/// scripts again when it starts, so a compiled one next to its script says nothing.
 fn changed_since(
     game_root: &Path,
-    receipt: &Receipt,
+    replaced: &[ReceiptReplaced],
+    added: &[ReceiptAdded],
     backup: &BackupManifest,
 ) -> Result<Vec<String>> {
-    let replaced = receipt.replaced.iter();
     let installed: HashMap<_, _> = replaced
+        .iter()
         .map(|file| (case_fold_key(Path::new(&file.path)), &file.patched_sha256))
         .collect();
     let mut changed = Vec::new();
     for original in &backup.files {
         let relative = safe_stored_rel(&original.path)?;
-        let compiled = relative.extension().is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("rpyc") || extension.eq_ignore_ascii_case("rpymc")
-        });
         let Some(patched) = installed.get(&case_fold_key(&relative)) else {
             continue;
         };
         let target = game_root.join(&relative);
+        let source = match relative
+            .extension()
+            .and_then(|extension| extension.to_str())
+        {
+            Some(extension) if extension.eq_ignore_ascii_case("rpyc") => Some("rpy"),
+            Some(extension) if extension.eq_ignore_ascii_case("rpymc") => Some("rpym"),
+            _ => None,
+        };
+        // An undo that was cut may have deleted the script that the patch added.
+        let compiled = source.is_some_and(|extension| {
+            let script = relative.with_extension(extension);
+            let key = case_fold_key(&script);
+            game_root.join(&script).is_file()
+                || added
+                    .iter()
+                    .any(|file| case_fold_key(Path::new(&file.path)) == key)
+        });
         if compiled || !target.is_file() {
             continue;
         }
