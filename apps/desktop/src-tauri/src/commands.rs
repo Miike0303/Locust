@@ -489,7 +489,7 @@ async fn apply_string_patch(
     }
     db.get_entry(id)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Entry not found".to_string())
+        .ok_or_else(|| "entry not found".to_string())
 }
 
 pub type BatchPatchItem = locust_core::database::TranslationBatchItem;
@@ -1742,7 +1742,7 @@ mod tests {
             apply_string_patch(&db, "missing", serde_json::from_value(body).unwrap())
                 .await
                 .unwrap_err(),
-            "Entry not found"
+            "entry not found"
         );
     }
 

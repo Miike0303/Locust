@@ -14,7 +14,7 @@ import type { ProjectOpenPreflight, TranslationStartParams } from "../lib/api.ts
 const h = {
   calls: [] as string[], toasts: [] as unknown[][],
   logs: [] as unknown[][], jobError: null as string | null,
-  connectedIds: [] as string[], manualSockets: false, cancelledIds: [] as string[], cancelError: null as Error | null,
+  connectedIds: [] as string[], manualSockets: false, cancelledIds: [] as string[], cancelError: null as Error | null, startError: null as Error | null,
   batchErrors: [] as string[], translated: 1, remaining: undefined as number | undefined, progressTotal: 100, onJob: () => {},
   opened: {} as object, preflightOf: null as null | ((path: string) => ProjectOpenPreflight),
   stats: {} as object, runs: [] as object[],
@@ -32,7 +32,7 @@ registerHooks({
         export async function resumeProject(){h.calls.push('resume');return result;}
         export async function getStats(){return h.stats;}
         export async function getTranslationRuns(){return h.runs;}
-        export async function startTranslation(){h.calls.push('translate');return {job_id:'job'};}
+        export async function startTranslation(){h.calls.push('translate');if(h.startError)throw h.startError;return {job_id:'job'};}
         export async function cancelTranslation(id){h.calls.push('cancelTranslation');h.cancelledIds.push(id);if(h.cancelError)throw h.cancelError;}
         export async function getWsUrl(id){h.connectedIds.push(id);return 'ws://fixture/translation';}
         export async function validate(){h.calls.push('validate');return {validation:{issues_found:0}};}`,
@@ -94,7 +94,7 @@ const { restoreQueue, serializeQueue } = await import("../lib/queuePersistence.t
 const { useProjectStore: project } = await import("./projectStore.ts");
 const { useEditorStore: editor } = await import("./editorStore.ts");
 const { setLocale, t } = await import("../lib/i18n/index.ts");
-const { ApiError } = await import("../lib/apiError.ts");
+const { ApiError, localizeApiError } = await import("../lib/apiError.ts");
 const originalProject = { path: "/other", format_id: "renpy", name: "Other" };
 beforeEach(() => {
   const pending = getProjectOpenChoice();
@@ -102,7 +102,7 @@ beforeEach(() => {
   queue.setState({ items: [], history: [], isRunning: false, cancelRequested: false, globalProgress: null, translationParams: params });
   editor.setState({ isTranslating: false });
   project.getState().setProject(originalProject);
-  h.connectedIds = []; h.manualSockets = false; h.cancelledIds = []; h.cancelError = null; JobSocket.instances = [];
+  h.connectedIds = []; h.manualSockets = false; h.cancelledIds = []; h.cancelError = null; h.startError = null; JobSocket.instances = [];
   h.calls = []; h.toasts = []; h.logs = []; h.jobError = null; h.openedPaths = [];
   h.batchErrors = []; h.translated = 1; h.remaining = undefined; h.progressTotal = 100; h.onJob = () => {};
   h.onOpen = async () => {}; h.opened = {}; h.preflightOf = null;
@@ -820,6 +820,15 @@ function startSocketQueue() {
   queue.getState().addItem("/fixture/game"); queue.getState().addItem("/fixture/next");
   return queue.getState().startQueue();
 }
+
+test("a job that could not start is not reported as lost", async () => {
+  h.startError = new ApiError("404: provider not found");
+  await startSocketQueue();
+  const [item] = queue.getState().items;
+  assert.equal(item.status, "error");
+  assert.equal(item.error, localizeApiError("provider not found"));
+  assert.notEqual(item.error, "provider not found");
+});
 
 test("queue reconnect replay keeps ownership and starts the next item only after the real terminal", async ctx => {
   ctx.mock.timers.enable({ apis: ["setTimeout"] });

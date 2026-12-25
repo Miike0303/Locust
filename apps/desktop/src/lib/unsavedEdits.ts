@@ -17,7 +17,7 @@ import { addToast } from "../stores/toastStore";
  */
 type Which = "all" | "save" | "auto";
 
-// A draft keeps its message in the language of that moment.
+// A draft keeps its message in the language of that moment. The first one is of older versions.
 const ROW_GONE: readonly string[] = ["Entry not found", en["api.error.entryNotFound"], es["api.error.entryNotFound"]];
 
 /** The project no longer has the row, so there is nothing to save it to. */

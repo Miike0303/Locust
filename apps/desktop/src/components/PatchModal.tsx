@@ -22,7 +22,7 @@ import { MODAL_BACKDROP_CLASS, MODAL_HEADER_CLASS, MODAL_BODY_CLASS, MODAL_FOOTE
 import { defaultEntryPath, patchPublishFields, publishCommand } from "../lib/patchPublish";
 import { canPackFromRecordings, isPackLangSelected, preferredPackLang, type RecordedLang } from "../lib/patchRecordings";
 import {
-	isHttpPatchUrl,
+	isHttpsPatchUrl,
 	loadRememberedPatchSource,
 	patchSourceReady,
 	patchUrlLooksLikeZip,
@@ -258,7 +258,7 @@ export default function PatchModal({
 	const preview = rollbackPreview?.gamePath === gamePath.trim() && rollbackPreview.force === force
 		? rollbackPreview.report : null;
 	const urlFieldError =
-		zipUrl.trim() && !isHttpPatchUrl(zipUrl)
+		zipUrl.trim() && !isHttpsPatchUrl(zipUrl)
 			? t("patch.urlError")
 			: resolvedSource && "error" in resolvedSource
 				? t(resolvedSource.error)
@@ -267,7 +267,7 @@ export default function PatchModal({
 	const urlZipHint =
 		!urlFieldError &&
 		zipUrl.trim() &&
-		isHttpPatchUrl(zipUrl) &&
+		isHttpsPatchUrl(zipUrl) &&
 		!patchUrlLooksLikeZip(zipUrl)
 			? t("patch.urlHint")
 			: null;

@@ -184,6 +184,7 @@ const PREFIXES: PrefixRule[] = [
 	{ prefix: "patch already applied: ", key: "api.error.patchAlreadyApplied", singleLine: true },
 	{ prefix: "patch downgrade blocked: ", key: "api.error.patchDowngradeBlocked", singleLine: true },
 	{ prefix: "format not found: ", key: "api.error.formatNotFound", detail: true },
+	{ prefix: "project not found: ", key: "api.error.projectPathNotFound", detail: true },
 	{ prefix: "zip_path not found: ", key: "api.error.zipPathNotFound", detail: true },
 	{ prefix: "invalid zip_url: ", key: "api.error.invalidZipUrl", detail: true },
 	{

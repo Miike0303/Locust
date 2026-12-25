@@ -1,6 +1,6 @@
 /**
  * Resolve local zip vs URL for patch verify/apply (CLI/server parity).
- * Mutual exclusion + http(s) only for URLs.
+ * Mutual exclusion + https only for URLs, as the download has it.
  */
 
 export type PatchSourceOk = { zip_path: string } | { zip_url: string };
@@ -22,16 +22,16 @@ export type PatchSourceResult =
   | null;
 
 /**
- * True when `url` is a non-empty absolute http(s) URL with a host (no fetch).
- * Rejects `https://` alone, `http:///path`, and non-http schemes.
+ * True when `url` is a non-empty absolute https URL with a host (no fetch).
+ * Rejects `https://` alone and other schemes, plain http included.
  */
-export function isHttpPatchUrl(url: string): boolean {
+export function isHttpsPatchUrl(url: string): boolean {
   const t = url.trim();
   if (!t) return false;
   try {
     const u = new URL(t);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-    // hostname required (blocks "https://" and "http:///foo")
+    if (u.protocol !== "https:") return false;
+    // hostname required (blocks "https://")
     return u.hostname.length > 0;
   } catch {
     return false;
@@ -67,7 +67,7 @@ export function resolvePatchSource(
   }
   if (path) return { zip_path: path };
   if (url) {
-    if (!isHttpPatchUrl(url)) {
+    if (!isHttpsPatchUrl(url)) {
       return { error: PATCH_SOURCE_ERROR.badUrl };
     }
     return { zip_url: url };
