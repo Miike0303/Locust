@@ -1009,7 +1009,8 @@ impl Database {
         let stmt = conn.prepare_cached(
             "WITH counts AS (SELECT status, COUNT(*) AS n FROM strings GROUP BY status)
              SELECT counts.status, COALESCE(counts.n, 0), r.content_epoch, r.content_revision,
-                    (SELECT TOTAL(cost_usd) FROM translation_runs)
+                    (SELECT TOTAL(cost_usd) FROM translation_runs),
+                    EXISTS (SELECT 1 FROM translation_runs WHERE cost_is_complete = 0)
              FROM project_content_revision r LEFT JOIN counts ON TRUE
              WHERE r.singleton = 1",
         );
@@ -1021,7 +1022,7 @@ impl Database {
                     && message == "no such table: project_content_revision" =>
             {
                 conn.prepare_cached(
-                    "SELECT status, COUNT(*), NULL, NULL, 0.0 FROM strings GROUP BY status",
+                    "SELECT status, COUNT(*), NULL, NULL, 0.0, 0 FROM strings GROUP BY status",
                 )?
             }
             result => result?,
@@ -1033,12 +1034,14 @@ impl Database {
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<u64>>(3)?,
                 row.get::<_, f64>(4)?,
+                row.get::<_, bool>(5)?,
             ))
         })?;
         let mut stats = ProjectStats::default();
         for row in rows {
-            let (status, n, epoch, revision, cost) = row?;
+            let (status, n, epoch, revision, cost, incomplete) = row?;
             stats.total_cost_usd = cost;
+            stats.cost_is_incomplete = incomplete;
             stats.content_epoch = epoch;
             stats.content_revision = revision;
             stats.total += n;

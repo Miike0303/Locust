@@ -9,6 +9,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ProjectInfo, ProjectStats, TranslationRun } from "../lib/api.ts";
 import { ApiError } from "../lib/apiError.ts";
 import { setLocale, t } from "../lib/i18n/index.ts";
+import { formatUsdCost } from "../lib/translationCost.ts";
 
 const fixture: ProjectInfo = { path: "/games/Example", database_path: "/projects/example.db", format_id: "html", name: "Example" };
 const stats: ProjectStats = { total: 10, pending: 3, translated: 2, reviewed: 1, approved: 3, error: 1, total_cost_usd: 0.0123 };
@@ -122,6 +123,15 @@ test("the next step after a clean check is to write the translations", () => {
   assert.ok(render().includes(t("workflow.writeAction")));
   seed({ stats: done, "validation-summary": { MissingPlaceholder: { open: 1, ignored: 0 } }, "workflow-last-edit": null, "validation-last-run": 100 });
   assert.ok(!render().includes(t("workflow.writeAction")));
+});
+
+test("the total cost says when a run did not report its own", () => {
+  seed({ stats: { ...stats, total_cost_usd: 1.5 } });
+  assert.ok(render().includes(">$1.50</p>"));
+  seed({ stats: { ...stats, total_cost_usd: 1.5, cost_is_incomplete: true } });
+  assert.ok(render().includes(t("cost.partial", { cost: formatUsdCost(1.5) })));
+  seed({ stats: { ...stats, total_cost_usd: 0, cost_is_incomplete: true } });
+  assert.ok(render().includes(t("cost.unknown")));
 });
 
 test("switching databases cannot reuse another project's dashboard data", () => {

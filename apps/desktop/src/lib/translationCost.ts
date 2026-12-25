@@ -25,12 +25,11 @@ export function translationCompleteToastKey(
 		: "translate.toast.complete";
 }
 
-export type EditorStatsKey = "editor.stats" | "editor.statsWithCost";
+export type EditorStatsKey = "editor.stats" | "editor.statsWithCost" | "editor.statsWithPartialCost";
 
-export function editorStatsKey(costUsd: number): EditorStatsKey {
-	return shouldShowTranslationCost(costUsd)
-		? "editor.statsWithCost"
-		: "editor.stats";
+export function editorStatsKey(costUsd: number, incomplete = false): EditorStatsKey {
+	if (!shouldShowTranslationCost(costUsd)) return "editor.stats";
+	return incomplete ? "editor.statsWithPartialCost" : "editor.statsWithCost";
 }
 
 /** Never infer a free run from a zero subtotal or legacy missing metadata. */

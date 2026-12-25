@@ -32,6 +32,8 @@ assert.notEqual(
 
 assert.equal(editorStatsKey(0), "editor.stats");
 assert.equal(editorStatsKey(2), "editor.statsWithCost");
+assert.equal(editorStatsKey(2, true), "editor.statsWithPartialCost");
+assert.equal(editorStatsKey(0, true), "editor.stats");
 
 console.log("translationCost.test.ts: ok");
 

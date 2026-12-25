@@ -164,6 +164,9 @@ pub struct ProjectStats {
     pub approved: usize,
     pub error: usize,
     pub total_cost_usd: f64,
+    /// A run did not report all of its cost, so the total is a minimum.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_is_incomplete: bool,
     /// Persistent database identity; changes when a project DB is recreated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_epoch: Option<String>,

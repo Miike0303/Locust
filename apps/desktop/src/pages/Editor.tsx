@@ -37,6 +37,7 @@ import {
 	saveSkipReviewPreference,
 	saveWorkflowGuideDismissed,
 } from "../lib/workflowGuide";
+import { wholePercent } from "../lib/percent";
 import { useWorkflowCheck } from "../lib/useWorkflowCheck";
 import { openValidation, qaLastRunKey } from "../lib/qaDashboard";
 import { addToast } from "../stores/toastStore";
@@ -76,7 +77,7 @@ function EditorProgress({ stats }: { stats: ProjectStats }) {
 	const t = useT();
 	const total = stats.total || 0;
 	const done = stats.translated + stats.reviewed + stats.approved;
-	const percent = total > 0 ? Math.round((done / total) * 100) : 0;
+	const percent = wholePercent(done, total);
 	const width = (n: number) => `${total > 0 ? (n / total) * 100 : 0}%`;
 	const label = t("editor.progressAria", { done, total, percent });
 	return (
@@ -426,7 +427,7 @@ export default function Editor() {
 						<div className="ml-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
 							<EditorProgress stats={statsData} />
 							<span className="text-caption text-text-muted">
-								{t(editorStatsKey(statsData.total_cost_usd), {
+								{t(editorStatsKey(statsData.total_cost_usd, statsData.cost_is_incomplete), {
 									pending: statsData.pending,
 									translated: statsData.translated,
 									approved: statsData.approved,

@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { getFormats, getConfig, getProviders, getInjectionStatus, type AppConfig, type ProjectOpenResponse, type ProjectStats } from "../lib/api";
 import { draftProjectKey } from "../lib/projectScope";
+import { wholePercent } from "../lib/percent";
 import { statusStyles } from "../lib/statusStyles";
 import { APP_VERSION } from "../lib/appVersion";
 import { useProjectStore } from "../stores/projectStore";
@@ -108,7 +109,7 @@ function RecentProjectRow({ project, opening, onOpen, onUpdate, onQueue }: {
 		enabled: false,
 	});
 	const percent = stats && stats.total > 0
-		? Math.min(100, Math.max(0, Math.round((stats.translated + stats.reviewed + stats.approved) / stats.total * 100)))
+		? wholePercent(stats.translated + stats.reviewed + stats.approved, stats.total)
 		: undefined;
 	const opened = Date.parse(project.last_opened);
 	const seconds = (opened - Date.now()) / 1000;

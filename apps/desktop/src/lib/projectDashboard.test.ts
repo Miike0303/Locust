@@ -23,6 +23,13 @@ test("progress counts translated, reviewed and approved and identifies the game 
   ]);
 });
 
+test("the project and its files are not complete while one row is pending", () => {
+  const nearly = { ...stats, total: 1000, pending: 1, translated: 999, reviewed: 0, approved: 0, error: 0 };
+  const model = build({ stats: nearly, files: [{ ...nearly, file_path: "a.json" }] });
+  assert.equal(model.percent, 99);
+  assert.equal(model.topFiles[0].percent, 99);
+});
+
 test("zero totals produce zero progress and a full neutral empty track without NaN", () => {
   const model = build({ stats: { ...stats, total: 0, pending: 0, translated: 0, reviewed: 0, approved: 0, error: 0 } });
   assert.equal(model.percent, 0);

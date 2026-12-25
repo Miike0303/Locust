@@ -563,6 +563,7 @@ export const es: Record<keyof typeof en, string> = {
   "editor.partialExtractionDetail": "La extracción está incompleta. Las frases guardadas se conservan; puede quedar más texto en estos archivos.",
   "editor.stats": "{pending} pendientes · {translated} traducidas · {approved} aprobadas",
   "editor.statsWithCost": "{pending} pendientes · {translated} traducidas · {approved} aprobadas · ${cost}",
+  "editor.statsWithPartialCost": "{pending} pendientes · {translated} traducidas · {approved} aprobadas · ≥ ${cost}",
   "editor.viewHistory": "Historial",
   "editor.viewHistoryTitle": "Coste y tokens de cada pasada (Ajustes → Historial)",
   "editor.nextStepTitle": "Siguiente paso del flujo",
