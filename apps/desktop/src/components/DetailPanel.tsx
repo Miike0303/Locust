@@ -59,8 +59,16 @@ export default function DetailPanel({
 	const saving = draft?.saving ?? false;
 	const [changingStatus, setChangingStatus] = useState(false);
 	// A disabled preferred field cannot receive the shared modal's initial focus.
+	const savedFromField = useRef(false);
 	useEffect(() => {
-		if (!compact) { fallbackFocusRef.current = null; return; }
+		if (!compact) {
+			fallbackFocusRef.current = null;
+			const field = translationRef.current;
+			if (saving || changingStatus || !savedFromField.current || !field) return;
+			savedFromField.current = false;
+			if (field.ownerDocument.activeElement === field.ownerDocument.body) field.focus();
+			return;
+		}
 		const root = dialogRef.current;
 		if (!root || !isTopmostOverlayDialog(root)) return;
 		if (!root.contains(document.activeElement)) {
@@ -109,6 +117,9 @@ export default function DetailPanel({
 	const handleSave = (overwrite = false, force = false): Promise<boolean> => {
 		if (!isCurrentProject()) return Promise.resolve(false);
 		const id = entry.id;
+		// The field is disabled while it saves, and a browser takes its focus then.
+		const field = translationRef.current;
+		savedFromField.current = !!field && field.ownerDocument?.activeElement === field;
 		setActionError(null);
 		return saveDraft(draftKey, entry.translation || "", async (text, expectedTranslation) => {
 			if (!isCurrentProject()) throw new Error(t("detail.projectChanged"));
@@ -328,7 +339,10 @@ export default function DetailPanel({
 
 				<MemorySuggestions projectKey={projectKey} entry={entry} sampleSources={sampleSources}
 					busy={saving || changingStatus} onUse={text => {
-						if (isCurrentProject() && !saving && !changingStatus) editDraft(draftKey, text, entry.translation);
+						if (!isCurrentProject() || saving || changingStatus) return;
+						editDraft(draftKey, text, entry.translation);
+						// The text is saved when the field loses the focus.
+						translationRef.current?.focus();
 					}} />
 
 				<StringHistory key={draftKey} projectKey={projectKey} entryId={entry.id}

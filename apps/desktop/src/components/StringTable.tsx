@@ -272,7 +272,16 @@ export default function StringTable({
 	});
 
 	const rows = table.getRowModel().rows;
-	const focusedRowId = rows.find(row => row.original.id === focusedEntryId)?.original.id ?? rows[0]?.original.id;
+	// A saved row can leave a filtered list. The row that takes its place is next.
+	const focusedIndex = useRef(0);
+	const foundIndex = rows.findIndex(row => row.original.id === focusedEntryId);
+	if (foundIndex >= 0) focusedIndex.current = foundIndex;
+	const focusedRowId = rows[Math.min(focusedIndex.current, rows.length - 1)]?.original.id;
+	useEffect(() => {
+		// The browser drops the focus with the row, without an event.
+		if (!bodyFocused || document.activeElement !== document.body) return;
+		bodyRef.current?.rows[Math.min(focusedIndex.current, rows.length - 1)]?.focus();
+	}, [bodyFocused, focusedRowId]);
 
 	return (
 		<div className="overflow-auto flex-1 bg-surface">

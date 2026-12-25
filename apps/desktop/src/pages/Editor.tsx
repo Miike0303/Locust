@@ -105,7 +105,7 @@ export default function Editor() {
 	const t = useT();
 	const tableRef = useRef<HTMLTableElement>(null);
 	const detailRef = useRef<HTMLElement>(null);
-	const { filter, selectedEntryId, setSelected, isTranslating } = useEditorStore();
+	const { filter, selectedEntryId, setSelected, setFilter, isTranslating } = useEditorStore();
 	const validationWorklist = useEditorStore((s) => s.validationWorklist);
 	const validationWorklistIndex = useEditorStore((s) => s.validationWorklistIndex);
 	const startValidationWorklist = useEditorStore((s) => s.startValidationWorklist);
@@ -145,6 +145,7 @@ export default function Editor() {
 	const {
 		data: stringsData,
 		isLoading: stringsLoading,
+		isFetching: stringsFetching,
 		isError: stringsError,
 		error: stringsErrorDetail,
 		refetch,
@@ -269,13 +270,25 @@ export default function Editor() {
 		: null;
 	const previousDetailKey = useRef<string | null>(null);
 	useEffect(() => {
-		const detailChanged = previousDetailKey.current !== detailKey;
+		if (!selectedEntryId) previousDetailKey.current = null;
+		// The details are gone while a list loads. The same row does not open again
+		// after that: the focus may be in the search field.
+		if (!detailKey || previousDetailKey.current === detailKey) return;
 		// Record transitions behind modals so closing one preserves its restored focus.
 		previousDetailKey.current = detailKey;
-		if (detailChanged && detailKey && !editorModalOpen) {
+		if (!editorModalOpen) {
 			detailRef.current?.querySelector<HTMLTextAreaElement>("textarea:not([readonly])")?.focus();
 		}
-	}, [detailKey, editorModalOpen]);
+	}, [detailKey, selectedEntryId, editorModalOpen]);
+
+	// Rows that were saved can leave a filtered list, and with them its last page.
+	const pageSize = filter.limit ?? 100;
+	const lastOffset = stringsData && !stringsFetching && (filter.offset ?? 0) > 0 && (filter.offset ?? 0) >= stringsData.total
+		? Math.max(0, (Math.ceil(stringsData.total / pageSize) - 1) * pageSize)
+		: null;
+	useEffect(() => {
+		if (lastOffset !== null) setFilter({ offset: lastOffset });
+	}, [lastOffset, setFilter]);
 
 	// Action hotkeys pause behind work modals; Escape remains available in their inputs.
 	useHotkey(
@@ -628,6 +641,7 @@ export default function Editor() {
 					</div>
 				) : (
 					<StringTable
+						key={JSON.stringify(filter)}
 						tableRef={tableRef}
 						data={entries}
 						onRefetch={handleRefetch}
