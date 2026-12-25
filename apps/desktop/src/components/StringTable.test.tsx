@@ -14,6 +14,7 @@ import { ApiError } from "../lib/apiError";
 const h = {
   states: [] as any[], cursor: 0, tableCore, t, drafts, useEditorStore, useProjectStore,
   effects: [] as (() => void)[], hotkeys: [] as any[], queryData: {} as Record<string, unknown>,
+  loading: null as string | null,
   writes: [] as { id: string; patch: any }[], reads: [] as string[],
   write: async (_id: string, _patch: any): Promise<void> => {},
   latest: "Latest translation",
@@ -55,7 +56,7 @@ const hooks = registerHooks({
         "../stores/editorStore": "export const useEditorStore=selector=>selector?selector(h.useEditorStore.getState()):h.useEditorStore.getState();",
         "../stores/projectStore": "export const useProjectStore=Object.assign(selector=>selector?selector(h.useProjectStore.getState()):h.useProjectStore.getState(),{getState:h.useProjectStore.getState});",
         "../stores/draftStore": `export const useDraftStore=Object.assign(selector=>selector(h.drafts.useDraftStore.getState()),{getState:h.drafts.useDraftStore.getState});${Object.keys(drafts).filter(k => k !== "useDraftStore").map(k => `export const ${k}=h.drafts.${k};`).join("")}`,
-        "@tanstack/react-query": "export const skipToken=null;export const useIsMutating=()=>0;export const useQuery=options=>({data:h.queryData[options.queryKey[0]],isLoading:false,isError:false});export const useQueryClient=()=>({invalidateQueries:async()=>{}});",
+        "@tanstack/react-query": "export const skipToken=null;export const useIsMutating=()=>0;export const useQuery=options=>({data:options.queryKey[0]===h.loading?undefined:h.queryData[options.queryKey[0]],isLoading:options.queryKey[0]===h.loading,isError:false});export const useQueryClient=()=>({invalidateQueries:async()=>{}});",
         "@tanstack/react-table": "export const useReactTable=h.createTable;export const getCoreRowModel=h.tableCore.getCoreRowModel;export const getSortedRowModel=h.tableCore.getSortedRowModel;export const flexRender=(value,context)=>typeof value==='function'?value(context):value;",
         "react-router-dom": "export const useNavigate=()=>()=>{};",
         "../lib/projectScope": "export const useProjectScopedQueryEnabled=()=>true;export const projectScopedQueryFn=(_key,fn)=>fn;",
@@ -101,7 +102,7 @@ function key(row: any, value: string, extras = {}) {
 }
 beforeEach(() => {
   h.states = [];
-  h.effects = []; h.hotkeys = []; h.queryData = {};
+  h.effects = []; h.hotkeys = []; h.queryData = {}; h.loading = null;
   h.writes = []; h.reads = []; h.write = async () => {}; h.latest = "Latest translation";
   useEditorStore.setState({ selectedEntryId: null, filter: { limit: 100, offset: 0 } });
   useProjectStore.setState({ project });
@@ -234,8 +235,42 @@ test("row navigation clamps at boundaries, follows sorting, and recovers when it
   assert.deepEqual(bodyRows.map(n => n.props.tabIndex), [-1, 0, -1], "focus stays on Bravo after sorting");
   key(bodyRows[1], "Enter");
   assert.equal(useEditorStore.getState().selectedEntryId, entries[2].id);
-  assert.deepEqual(rows(renderTable(entries.slice(0, 2))).map(n => n.props.tabIndex), [0, -1]);
+  assert.deepEqual(rows(renderTable(entries.slice(0, 2))).map(n => n.props.tabIndex), [-1, 0], "the row that took its place");
   assert.equal(rows(renderTable([])).length, 0);
+});
+
+test("a saved row that leaves the list gives the focus to the row that takes its place", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const body = {};
+  const page: { activeElement: unknown; body: object } = { activeElement: body, body };
+  Object.defineProperty(globalThis, "document", { configurable: true, value: page });
+  const focused: number[] = [];
+  const show = (data = entries) => {
+    h.effects = [];
+    const tree = renderTable(data);
+    const tbody = nodes(tree).find(n => n.type === "tbody");
+    tbody.props.ref.current = { rows: data.map((_, index) => ({ focus() { focused.push(index); } })) };
+    h.effects.forEach(effect => effect());
+    return { tbody, rows: rows(tree) };
+  };
+  try {
+    const first = show();
+    first.rows[1].props.onFocus();
+    first.tbody.props.onFocus();
+    page.activeElement = first.rows[1];
+    show();
+    assert.deepEqual(focused, [], "a row with the focus keeps it");
+    page.activeElement = body; // The browser drops the focus with the row.
+    show([entries[0], entries[2]]);
+    assert.deepEqual(focused, [1]);
+    // The focus is somewhere else, for example in the details.
+    page.activeElement = {};
+    assert.deepEqual(show([entries[0]]).rows.map(n => n.props.tabIndex), [0]);
+    assert.deepEqual(focused, [1]);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "document", original);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
 });
 
 test("row keys ignore nested controls and modifiers and preserve action hotkeys", () => {
@@ -611,6 +646,79 @@ test("open details: row focused -> Ctrl+T -> Escape restores the same row and ta
   }
 });
 
+
+test("the list that loads again does not take the focus from the search field", () => {
+  useEditorStore.setState({ selectedEntryId: entries[0].id });
+  h.queryData = { strings: { entries, total: entries.length }, string: entries[0] };
+  let focused = 0;
+  const render = () => {
+    h.cursor = 0; h.hotkeys = []; h.effects = [];
+    const detail = nodes(Editor()).find(n => n.type === DetailPanel);
+    if (detail) detail.props.panelRef.current = { querySelector() { return { focus() { focused++; } }; } };
+    h.effects.forEach(effect => effect());
+    return !!detail;
+  };
+  render();
+  assert.equal(focused, 1);
+  h.loading = "strings";
+  assert.equal(render(), false);
+  h.loading = null;
+  assert.equal(render(), true);
+  assert.equal(focused, 1, "the same row was already open");
+});
+
+test("a page that the saved rows left empty gives way to the last page", () => {
+  const offsetAfter = (offset: number, total: number, shown = 0) => {
+    h.states = []; h.cursor = 0; h.effects = [];
+    useEditorStore.setState({ filter: { limit: 100, offset } });
+    h.queryData = { strings: { entries: entries.slice(0, shown), total } };
+    Editor();
+    h.effects.forEach(effect => effect());
+    return useEditorStore.getState().filter.offset;
+  };
+  assert.equal(offsetAfter(100, 100), 0);
+  assert.equal(offsetAfter(300, 250), 200);
+  assert.equal(offsetAfter(100, 0), 0);
+  assert.equal(offsetAfter(100, 103, 3), 100);
+});
+
+test("a save from the keyboard keeps the cursor in the translation", async () => {
+  const states: any[] = [];
+  const body = {};
+  const page: { activeElement: unknown; body: object } = { activeElement: null, body };
+  let focused = 0;
+  const field = { ownerDocument: page, focus() { focused++; page.activeElement = field; } };
+  const render = () => {
+    h.states = states; h.cursor = 0; h.effects = [];
+    const tree = nodes(DetailPanel({ projectKey, entry: entries[0], onRefetch() {}, onClose() {} }));
+    const input = tree.find(n => n.type === "textarea");
+    input.props.ref.current = field;
+    // A browser takes the focus from a field that is disabled.
+    if (input.props.disabled && page.activeElement === field) page.activeElement = body;
+    h.effects.forEach(effect => effect());
+    return { input, use: tree.find(n => n.props?.onUse) };
+  };
+  h.write = async () => { throw new Error("Offline"); };
+  const save = async (start: (input: any) => void) => {
+    const { input } = render();
+    input.props.onChange({ target: { value: `Text ${focused}` } });
+    page.activeElement = field;
+    start(render().input);
+    render();
+    await settleWrites();
+    render();
+  };
+  await save(input => input.props.onKeyDown({ key: "Enter", ctrlKey: true }));
+  assert.equal(page.activeElement, field);
+  assert.equal(focused, 1);
+  // Another element has the focus: a click outside the field saved it.
+  await save(input => { page.activeElement = body; input.props.onBlur({}); });
+  assert.equal(focused, 1);
+  // The text of a suggestion is saved like typed text, when the field loses the focus.
+  render().use.props.onUse("Suggested");
+  assert.equal(focused, 2);
+  assert.equal(render().input.props.value, "Suggested");
+});
 
 test("detail autofocus follows opening and entry changes, without deferring focus until modal close", () => {
   useEditorStore.setState({ selectedEntryId: entries[0].id });
