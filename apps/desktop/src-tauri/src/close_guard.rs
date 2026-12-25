@@ -87,8 +87,10 @@ async fn wait_for_work(state: &AppState, limit: Duration) -> bool {
     .is_ok()
 }
 
-/// Cancel a translation at once, and a patch only when it does not end in time:
-/// a cancelled patch stays interrupted until the user undoes it.
+/// Cancel a translation at once, and other work only when it does not end in time.
+/// A cancelled patch stays interrupted until the user undoes it. A cancelled
+/// injection removes its copies, which can take long; one that already changes the
+/// game cannot be cancelled.
 async fn stop_running_work(state: &AppState, limit: Duration) {
     if wait_for_work(state, limit).await {
         return;
@@ -96,7 +98,8 @@ async fn stop_running_work(state: &AppState, limit: Duration) {
     for job in active_jobs(state).patches {
         let _ = cancel_translation_job(state, &job);
     }
-    wait_for_work(state, limit / 5).await;
+    let cancelled = state.file_progress.cancel();
+    wait_for_work(state, if cancelled { limit * 3 } else { limit / 5 }).await;
 }
 
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
@@ -178,7 +181,7 @@ mod tests {
     async fn close_guard_waits_for_the_running_work_but_not_for_ever() {
         let state = create_test_state();
         let guard = try_project_operation(&state).unwrap();
-        // An injection cannot be cancelled: the wait ends without it.
+        // Nothing can cancel this one: the wait ends without it.
         stop_running_work(&state, Duration::from_millis(150)).await;
         assert!(is_busy(&active_jobs(&state)));
 
@@ -191,6 +194,33 @@ mod tests {
         assert!(!is_busy(&active_jobs(&state)));
         assert!(started.elapsed() < Duration::from_secs(30));
         work.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_guard_cancels_an_injection_that_has_not_changed_the_game() {
+        use locust_core::backup::progress::{step, track_cancellable, Step};
+        let state = create_test_state();
+        let guard = try_project_operation(&state).unwrap();
+        let progress = state.file_progress.clone();
+        let injection = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            track_cancellable(&progress, || {
+                step(Step::Backup, 1);
+                let started = std::time::Instant::now();
+                while progress.now().is_some_and(|now| !now.cancelling) {
+                    assert!(started.elapsed() < Duration::from_secs(30), "not cancelled");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            })
+        });
+        stop_running_work(&state, Duration::from_secs(1)).await;
+        assert!(!is_busy(&active_jobs(&state)));
+        let result = injection.await.unwrap();
+        assert!(matches!(
+            result,
+            Err(locust_core::error::LocustError::InjectionCancelled)
+        ));
     }
 
     #[tokio::test]
