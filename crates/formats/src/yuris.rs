@@ -107,7 +107,7 @@ impl YurisPlugin {
         dedupe_ybn_by_basename(out)
     }
 
-    /// Top-level `*.ypf` plus `ysbin/*.ypf` (common YU-RIS layout).
+    /// `*.ypf` in the game folder, in `ysbin/` and in `pac/`.
     fn find_ypf_files(root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if root.is_file() {
@@ -133,6 +133,15 @@ impl YurisPlugin {
         let ysbin = root.join("ysbin");
         if ysbin.is_dir() {
             push_ypf(&ysbin);
+        }
+        // Films in `pac/` have the same extension.
+        for entry in std::fs::read_dir(root.join("pac")).into_iter().flatten() {
+            let Ok(path) = entry.map(|entry| entry.path()) else {
+                continue;
+            };
+            if path.is_file() && Self::is_ypf(&path) && yuris_ypf::has_magic(&path) {
+                out.push(path);
+            }
         }
         out.sort();
         out.dedup();
@@ -1696,6 +1705,12 @@ impl FormatPlugin for YurisPlugin {
             )?);
         }
 
+        let loose_names: std::collections::HashSet<String> = ybn_files
+            .iter()
+            .filter_map(|path| Some(path.file_name()?.to_str()?.to_ascii_lowercase()))
+            .collect();
+        // Said to the user, but nothing is missing because of it.
+        let mut notes = Vec::new();
         let mut ypf_parse_errors = 0usize;
         let mut last_ypf_err = String::new();
         let mut ybn_seen = 0usize;
@@ -1707,8 +1722,11 @@ impl FormatPlugin for YurisPlugin {
                 .unwrap_or(arch_path.as_path())
                 .to_string_lossy()
                 .replace('\\', "/");
-            let archive = match YpfArchive::open(arch_path) {
-                Ok(a) => a,
+            let opened = yuris_ypf::holds_scripts(arch_path)
+                .and_then(|scripts| scripts.then(|| YpfArchive::open(arch_path)).transpose());
+            let archive = match opened {
+                Ok(Some(a)) => a,
+                Ok(None) => continue,
                 Err(e) => {
                     ypf_parse_errors += 1;
                     last_ypf_err = e.to_string();
@@ -1729,8 +1747,15 @@ impl FormatPlugin for YurisPlugin {
                 })
                 .and_then(|e| archive.read_entry(e).ok())
                 .and_then(|b| parse_commands(&b));
+            let in_pac = arch_rel.to_ascii_lowercase().starts_with("pac/");
+            let mut unpacked = 0usize;
             for entry in archive.ybn_entries() {
                 ybn_seen += 1;
+                let name = entry.name.rsplit(['/', '\\']).next().unwrap_or_default();
+                if in_pac && loose_names.contains(&name.to_ascii_lowercase()) {
+                    unpacked += 1;
+                    continue;
+                }
                 let rel = format!("{arch_rel}/{}", entry.name.replace('\\', "/"));
                 let payload = match archive.read_entry(entry) {
                     Ok(p) => p,
@@ -1768,6 +1793,11 @@ impl FormatPlugin for YurisPlugin {
                     }
                 }
             }
+            if unpacked > 0 {
+                notes.push(format!(
+                    "Scripts of {arch_rel} ({unpacked}) are also in the game folder as single .ybn files. Locust translates those files; the game may read only the archive. In that case, pack them again after the injection with the tool that unpacked them"
+                ));
+            }
         }
 
         for (version, scripts) in unknown_versions {
@@ -1801,8 +1831,10 @@ impl FormatPlugin for YurisPlugin {
             }
         }
 
+        let complete = warnings.is_empty();
+        warnings.append(&mut notes);
         Ok(Extraction {
-            complete: warnings.is_empty(),
+            complete,
             entries: all,
             warnings,
         })
@@ -3442,6 +3474,80 @@ mod tests {
         fs::write(dir.join("ysbin.ypf"), b"YPF\0fake").unwrap();
         let plugin = YurisPlugin::new();
         assert!(plugin.detect(&dir));
+    }
+
+    /// The layout of a sold game: every archive in `pac/`, scripts in one of them.
+    fn pac_game(dir: &Path) {
+        let script = build_minimal_ystb(TRUE_KEY_B4626AD8, "Hello, traveler!", "Welcome home.");
+        let pac = dir.join("pac");
+        fs::create_dir_all(&pac).unwrap();
+        let archive = |name: &str, inner: &str, payload: Vec<u8>| {
+            let files = [(inner.to_string(), payload, true)];
+            fs::write(
+                pac.join(name),
+                yuris_ypf::write_ypf(500, 0x36, &files).unwrap(),
+            )
+            .unwrap();
+        };
+        archive("ysbin.ypf", "ysbin/yst00001.ybn", script);
+        archive("cg.ypf", "cg/title.png", vec![1, 2, 3]);
+        // Films have the same extension, but are no archives.
+        fs::write(pac.join("ed.ypf"), b"\x0e\x6b\xcf\x11 a film").unwrap();
+    }
+
+    #[test]
+    fn a_game_with_its_archives_in_pac_is_translated() {
+        let dir_guard = tempdir();
+        let dir = dir_guard.path();
+        pac_game(dir);
+        let film = fs::read(dir.join("pac/ed.ypf")).unwrap();
+        let images = fs::read(dir.join("pac/cg.ypf")).unwrap();
+        let plugin = YurisPlugin::new();
+        assert!(plugin.detect(dir));
+        let found = plugin.extract_with_diagnostics(dir).unwrap();
+        assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+        assert!(found.complete);
+        let mut entries = found.entries;
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0]
+            .id
+            .starts_with("pac/ysbin.ypf/ysbin/yst00001.ybn"));
+        for entry in &mut entries {
+            entry.translation = Some(format!("{} [es]", entry.source));
+        }
+        let report = plugin.inject(dir, &entries).unwrap();
+        assert_eq!(report.strings_written, 2, "{report:?}");
+        let again = plugin.extract(dir).unwrap();
+        let texts: Vec<&str> = again.iter().map(|e| e.source.as_str()).collect();
+        assert_eq!(texts, ["Hello, traveler! [es]", "Welcome home. [es]"]);
+        assert_eq!(fs::read(dir.join("pac/ed.ypf")).unwrap(), film);
+        assert_eq!(fs::read(dir.join("pac/cg.ypf")).unwrap(), images);
+    }
+
+    #[test]
+    fn unpacked_copies_of_pac_scripts_keep_their_rows_and_are_named() {
+        let dir_guard = tempdir();
+        let dir = dir_guard.path();
+        pac_game(dir);
+        let unpacked = dir.join("pac/ysbin/ysbin");
+        fs::create_dir_all(&unpacked).unwrap();
+        fs::write(
+            unpacked.join("YST00001.ybn"),
+            build_minimal_ystb(TRUE_KEY_B4626AD8, "Hello, traveler!", "Welcome home."),
+        )
+        .unwrap();
+        let found = YurisPlugin::new().extract_with_diagnostics(dir).unwrap();
+        assert_eq!(found.entries.len(), 2);
+        assert!(found.entries[0]
+            .id
+            .starts_with("pac/ysbin/ysbin/YST00001.ybn"));
+        assert!(found.complete, "nothing was unreadable");
+        assert_eq!(found.warnings.len(), 1);
+        assert!(
+            found.warnings[0].contains("pac/ysbin.ypf"),
+            "{:?}",
+            found.warnings
+        );
     }
 
     #[test]

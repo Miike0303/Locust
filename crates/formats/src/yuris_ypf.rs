@@ -53,6 +53,12 @@ static SWAP_TABLE_04: &[u8] = &[
 static SWAP_TABLE_10: &[u8] = &[
     0x09, 0x0B, 0x0D, 0x13, 0x15, 0x1B, 0x20, 0x23, 0x26, 0x29, 0x2C, 0x2F, 0x2E, 0x32,
 ];
+/// Version 500 (0x1F4) only. Source: `NLMapV500` in shimamura-sakura/yuri; lengths
+/// 10 to 49 checked against the name hashes of a sold game.
+static SWAP_TABLE_500: &[u8] = &[
+    0x03, 0x0A, 0x06, 0x35, 0x0C, 0x10, 0x11, 0x18, 0x1C, 0x1E, 0x09, 0x0B, 0x0D, 0x13, 0x15, 0x1B,
+    0x20, 0x23, 0x26, 0x29, 0x2C, 0x2F, 0x14, 0x2E,
+];
 
 #[derive(Debug)]
 pub struct YpfError {
@@ -140,7 +146,9 @@ pub fn is_supported_version(version: u32) -> bool {
 }
 
 fn swap_table_for(version: u32) -> &'static [u8] {
-    if version < 0x100 {
+    if version == 500 {
+        SWAP_TABLE_500
+    } else if version < 0x100 {
         SWAP_TABLE_04
     } else if (0x12C..0x196).contains(&version) {
         SWAP_TABLE_10
@@ -265,36 +273,39 @@ pub struct YpfArchive {
     pub name_key: u8,
 }
 
-impl YpfArchive {
-    pub fn open(path: &Path) -> Result<Self, YpfError> {
-        let label = path.display().to_string();
-        let data = std::fs::read(path).map_err(|e| err(&label, format!("read failed: {e}")))?;
-        Self::from_bytes(path.to_path_buf(), data)
-    }
+/// What the start of an archive says about its members.
+struct Index {
+    version: u32,
+    entries: Vec<YpfEntry>,
+    name_key: u8,
+    /// Members that a 32-bit offset does not reach.
+    over_4_gib: bool,
+}
 
-    pub fn from_bytes(path: PathBuf, data: Vec<u8>) -> Result<Self, YpfError> {
-        let label = path.display().to_string();
+impl Index {
+    /// `data` holds at least the header and the index; the archive has `total` bytes.
+    fn parse(label: &str, data: &[u8], total: u64) -> Result<Self, YpfError> {
         if data.len() < HEADER_SIZE {
-            return Err(err(&label, "file too small for YPF header"));
+            return Err(err(label, "file too small for YPF header"));
         }
         if &data[0..4] != YPF_MAGIC {
             return Err(err(
-                &label,
+                label,
                 format!(
                     "missing YPF magic (got {:?})",
                     String::from_utf8_lossy(&data[0..4])
                 ),
             ));
         }
-        let version = read_u32(&data, 4)?;
+        let version = read_u32(data, 4)?;
         if !is_supported_version(version) {
             return Err(err(
-                &label,
+                label,
                 format!("unsupported YPF version {version:#x} ({version})"),
             ));
         }
-        let count = read_u32(&data, 8)? as usize;
-        let dir_size_field = read_u32(&data, 12)? as usize;
+        let count = read_u32(data, 8)? as usize;
+        let dir_size_field = read_u32(data, 12)? as usize;
         // dir_size field is data_offset in GARbro Create (= 0x20 + index length).
         let index_len = if dir_size_field >= HEADER_SIZE {
             dir_size_field - HEADER_SIZE
@@ -302,16 +313,17 @@ impl YpfArchive {
             dir_size_field
         };
         if count > 100_000 {
-            return Err(err(&label, format!("implausible entry count {count}")));
+            return Err(err(label, format!("implausible entry count {count}")));
         }
         let index_end = HEADER_SIZE
             .checked_add(index_len)
             .filter(|e| *e <= data.len())
-            .ok_or_else(|| err(&label, "YPF index size exceeds file"))?;
+            .ok_or_else(|| err(label, "YPF index size exceeds file"))?;
 
         let table = swap_table_for(version);
         let layout = Layout::of(version);
         let mut pos = HEADER_SIZE;
+        let mut over_4_gib = false;
         let mut entries = Vec::with_capacity(count);
         let mut name_key: Option<u8> = None;
 
@@ -320,34 +332,34 @@ impl YpfArchive {
             let min_need = 5 + layout.record_size();
             if remaining < min_need {
                 return Err(err(
-                    &label,
+                    label,
                     format!("truncated index at entry {i} (need {min_need}, have {remaining})"),
                 ));
             }
-            let mut name_hash = read_u32(&data, pos)?;
+            let mut name_hash = read_u32(data, pos)?;
             let stored_len = data[pos + 4];
             let name_len = decrypt_length(table, stored_len ^ 0xFF) as usize;
             if name_len == 0 || name_len > 0xFF {
                 return Err(err(
-                    &label,
+                    label,
                     format!("invalid name length {name_len} at entry {i}"),
                 ));
             }
             let name_start = pos
                 .checked_add(5)
-                .ok_or_else(|| err(&label, "offset overflow"))?;
+                .ok_or_else(|| err(label, "offset overflow"))?;
             let name_end = name_start
                 .checked_add(name_len)
                 .filter(|e| *e <= index_end)
-                .ok_or_else(|| err(&label, format!("name exceeds index at entry {i}")))?;
+                .ok_or_else(|| err(label, format!("name exceeds index at entry {i}")))?;
             let mut index_name = data[name_start..name_end].to_vec();
 
             if name_key.is_none() {
-                // The index stores CRC32 of the plaintext name, so a key guess is
+                // The index stores a hash of the plaintext name, so a key guess is
                 // verifiable — and cheap to brute-force when the ".ext" heuristic fails.
                 let verify = |k: u8| {
                     let plain: Vec<u8> = index_name.iter().map(|b| b ^ k).collect();
-                    crc32(&plain) == name_hash
+                    layout.name_hash(&plain) == name_hash || crc32(&plain) == name_hash
                 };
                 let guess = if name_len >= 4 {
                     Some(index_name[name_len - 4] ^ b'.')
@@ -366,7 +378,7 @@ impl YpfArchive {
                             );
                         })
                     })
-                    .ok_or_else(|| err(&label, "cannot determine name XOR key"))?;
+                    .ok_or_else(|| err(label, "cannot determine name XOR key"))?;
                 name_key = Some(key);
             }
             let key = name_key.unwrap();
@@ -385,21 +397,25 @@ impl YpfArchive {
             let fixed_end = after
                 .checked_add(layout.record_size())
                 .filter(|e| *e <= index_end)
-                .ok_or_else(|| err(&label, format!("entry trailer exceeds index at {i}")))?;
+                .ok_or_else(|| err(label, format!("entry trailer exceeds index at {i}")))?;
 
             let file_type = data[after];
             let is_packed = data[after + 1] != 0;
-            let unpacked_size = read_u32(&data, after + 2)?;
-            let packed_size = read_u32(&data, after + 6)?;
-            let offset = read_u32(&data, after + 10)?;
-            let mut checksum = read_u32(&data, fixed_end - 4)?;
+            let unpacked_size = read_u32(data, after + 2)?;
+            let packed_size = read_u32(data, after + 6)?;
+            let offset = read_u32(data, after + 10)?;
+            let mut checksum = read_u32(data, fixed_end - 4)?;
 
             // Bounds for payload
             let off = offset as usize;
             let psz = packed_size as usize;
-            if off.checked_add(psz).filter(|e| *e <= data.len()).is_none() {
+            if off
+                .checked_add(psz)
+                .filter(|e| *e as u64 <= total)
+                .is_none()
+            {
                 return Err(err(
-                    &label,
+                    label,
                     format!(
                         "entry {} payload out of range (offset={offset}, packed={packed_size})",
                         String::from_utf8_lossy(&plain_name)
@@ -410,10 +426,10 @@ impl YpfArchive {
             // and left the hashes of the older layout. The low half is right, so
             // read the entry and let the next injection write a valid record.
             if matches!(layout, Layout::Modern) {
-                let upper = u64::from(read_u32(&data, after + 14)?);
-                if (upper << 32) + u64::from(offset) + psz as u64 <= data.len() as u64 {
+                let upper = u64::from(read_u32(data, after + 14)?);
+                if (upper << 32) + u64::from(offset) + psz as u64 <= total {
                     if upper != 0 {
-                        return Err(err(&label, "archives over 4 GiB are not supported"));
+                        over_4_gib = true;
                     }
                 } else {
                     name_hash = layout.name_hash(&plain_name);
@@ -437,11 +453,74 @@ impl YpfArchive {
         }
 
         Ok(Self {
-            path,
-            data,
             version,
             entries,
             name_key: name_key.unwrap_or(0xFF),
+            over_4_gib,
+        })
+    }
+}
+
+pub fn has_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let mut start = [0; 4];
+    std::fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut start).is_ok())
+        && start == *YPF_MAGIC
+}
+
+/// The largest index a supported archive can have.
+const MAX_INDEX_SIZE: u64 = HEADER_SIZE as u64 + 100_000 * (5 + 0xFF + 22);
+
+/// Whether an archive has scripts. Reads only its index: archives of images
+/// and voices have gigabytes.
+pub fn holds_scripts(path: &Path) -> Result<bool, YpfError> {
+    use std::io::Read;
+    let label = path.display().to_string();
+    let read = || -> std::io::Result<(Vec<u8>, u64)> {
+        let mut file = std::fs::File::open(path)?;
+        let total = file.metadata()?.len();
+        let mut start = Vec::new();
+        file.by_ref()
+            .take(HEADER_SIZE as u64)
+            .read_to_end(&mut start)?;
+        if let Ok(size) = read_u32(&start, 12) {
+            // Some versions count the header, others do not: read enough for both.
+            let rest = u64::from(size).min(MAX_INDEX_SIZE);
+            file.take(rest).read_to_end(&mut start)?;
+        }
+        Ok((start, total))
+    };
+    let (start, total) = read().map_err(|e| err(&label, format!("read failed: {e}")))?;
+    let index = Index::parse(&label, &start, total)?;
+    Ok(index.entries.iter().any(is_script))
+}
+
+fn is_script(entry: &YpfEntry) -> bool {
+    Path::new(&entry.name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ybn"))
+}
+
+impl YpfArchive {
+    pub fn open(path: &Path) -> Result<Self, YpfError> {
+        let label = path.display().to_string();
+        let data = std::fs::read(path).map_err(|e| err(&label, format!("read failed: {e}")))?;
+        Self::from_bytes(path.to_path_buf(), data)
+    }
+
+    pub fn from_bytes(path: PathBuf, data: Vec<u8>) -> Result<Self, YpfError> {
+        let label = path.display().to_string();
+        let index = Index::parse(&label, &data, data.len() as u64)?;
+        if index.over_4_gib {
+            return Err(err(&label, "archives over 4 GiB are not supported"));
+        }
+        Ok(Self {
+            path,
+            data,
+            version: index.version,
+            entries: index.entries,
+            name_key: index.name_key,
         })
     }
 
@@ -491,13 +570,7 @@ impl YpfArchive {
     }
 
     pub fn ybn_entries(&self) -> impl Iterator<Item = &YpfEntry> {
-        self.entries.iter().filter(|e| {
-            Path::new(&e.name)
-                .extension()
-                .and_then(|x| x.to_str())
-                .map(|x| x.eq_ignore_ascii_case("ybn"))
-                .unwrap_or(false)
-        })
+        self.entries.iter().filter(|entry| is_script(entry))
     }
 }
 
@@ -763,6 +836,85 @@ mod tests {
             let dec = decrypt_length(t, enc ^ 0xFF);
             assert_eq!(dec, len, "len={len}");
         }
+    }
+
+    /// An index written by hand: `write_ypf` shares its tables with the reader.
+    fn version_500_archive(names: &[(&str, u8)], key: u8) -> Vec<u8> {
+        let mut index = Vec::new();
+        for (name, length_byte) in names {
+            index.extend(murmur2(name.as_bytes()).to_le_bytes());
+            index.push(!length_byte);
+            index.extend(name.bytes().map(|byte| byte ^ key));
+            index.extend([0u8; 22]);
+        }
+        let mut archive = YPF_MAGIC.to_vec();
+        archive.extend(500u32.to_le_bytes());
+        archive.extend((names.len() as u32).to_le_bytes());
+        archive.extend(((HEADER_SIZE + index.len()) as u32).to_le_bytes());
+        archive.resize(HEADER_SIZE, 0);
+        archive.extend(index);
+        archive
+    }
+
+    #[test]
+    fn version_500_has_its_own_name_lengths() {
+        // Length and stored byte, as measured in the archives of a sold game.
+        let names = [
+            ("bg/a01.png", 3),
+            ("voice/abc/0001.ogg", 18),
+            ("voice/ab/0001.ogg", 24),
+            ("voice/abcde/0001.ogg", 46),
+            ("voice/abcdefghi/0001.ogg", 17),
+        ];
+        let bytes = version_500_archive(&names, 0x36);
+        let archive = YpfArchive::from_bytes(PathBuf::from("v.ypf"), bytes.clone()).unwrap();
+        let read: Vec<&str> = archive.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(read, names.map(|(name, _)| name));
+        let written = rebuild_ypf(&archive, &HashMap::new()).unwrap();
+        for (name, length_byte) in names {
+            let stored: Vec<u8> = name.bytes().map(|byte| byte ^ 0x36).collect();
+            let at = written
+                .windows(stored.len())
+                .position(|window| window == stored)
+                .unwrap();
+            assert_eq!(written[at - 1], !length_byte, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_name_key_is_checked_with_the_hash_of_the_version() {
+        // No dot before the last three letters: the usual guess is wrong.
+        let bytes = version_500_archive(&[("title", 5)], 0x36);
+        let archive = YpfArchive::from_bytes(PathBuf::from("t.ypf"), bytes).unwrap();
+        assert_eq!(archive.entries[0].name, "title");
+        assert_eq!(archive.name_key, 0x36);
+    }
+
+    #[test]
+    fn a_member_beyond_4_gib_does_not_hide_the_names() {
+        let mut bytes = version_500_archive(&[("a.ogg", 5)], 0x36);
+        let upper = HEADER_SIZE + 5 + "a.ogg".len() + 14;
+        bytes[upper] = 1;
+        let index = Index::parse("voice.ypf", &bytes, 5 << 30).unwrap();
+        assert!(index.over_4_gib);
+        assert_eq!(index.entries[0].name, "a.ogg");
+    }
+
+    #[test]
+    fn scripts_are_looked_for_in_the_index_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cg.ypf");
+        for (name, expected) in [("a.png", false), ("a.YBN", true)] {
+            let files = vec![(name.to_string(), vec![7u8; 100], false)];
+            fs_write(&path, &write_ypf(500, 0x36, &files).unwrap());
+            assert_eq!(holds_scripts(&path).unwrap(), expected, "{name}");
+        }
+        fs_write(&path, b"not an archive");
+        assert!(holds_scripts(&path).is_err());
+    }
+
+    fn fs_write(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
     }
 
     #[test]
