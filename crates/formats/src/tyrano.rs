@@ -21,7 +21,8 @@
 //!   On lines without dialogue, `ptext`/`mtext`/`tb_ptext_show` `text` and
 //!   `dialog` `text`/`label_ok`/`label_cancel` are display attributes too, when
 //!   they hold a letter (all of them are inserted as HTML).
-//! - `#name` bare ASCII identifiers are **not** emitted; non-identifier display names
+//! - `#name` bare ASCII identifiers are emitted only with a capital, and only when
+//!   no character of the game can have that id; non-identifier display names
 //!   (e.g. `#表示名`) are emitted with tag `"speaker"` (name segment only; face after
 //!   `:` is preserved on inject). A speaker whose name is a literal
 //!   `[chara_new name=…]` id anywhere in the game (TyranoBuilder writes
@@ -314,6 +315,21 @@ fn speaker_display_name(line: &str) -> Option<&str> {
         return None;
     }
     Some(name)
+}
+
+/// `#Alice`: may be the id of a character, or a name that the game shows as it
+/// is. Ids are lower case in the templates, so only a capital makes it a name.
+fn is_plain_name(name: &str) -> bool {
+    is_bare_identifier(name) && name.starts_with(|c: char| c.is_ascii_uppercase())
+}
+
+/// Lines with such a speaker, by number.
+fn plain_name_lines(text: &str) -> HashSet<usize> {
+    text.split('\n')
+        .enumerate()
+        .filter(|(_, line)| speaker_range(line).is_some_and(|range| is_plain_name(&line[range])))
+        .map(|(index, _)| index + 1)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -660,10 +676,6 @@ fn literal_attribute(value: &str) -> bool {
         && !value.contains(['\\', '\r', '\n', '\t'])
 }
 
-fn scenario_slots(text: &str) -> Vec<KsSlot> {
-    scenario_slots_with_state(text, ScanState::default())
-}
-
 fn scenario_slots_with_state(text: &str, state: ScanState) -> Vec<KsSlot> {
     scenario_slots_keeping_speakers(text, state, &HashSet::new())
 }
@@ -816,6 +828,10 @@ const CHARACTER_ID_CONTEXT: &str = "Character id: once the character is defined,
     shows its [chara_new] jname for this speaker, so injection normally keeps the id. \
     Translate the jname.";
 
+/// Stands for the ids that the game computes (`[chara_new name=%name]`), and
+/// before a name marks one that has a voice, which need not be a character.
+const COMPUTED_ID: &str = "%";
+
 /// The literal `[chara_new name=…]` ids a scenario defines.
 fn character_ids(bytes: &[u8], rel: &str) -> Vec<String> {
     let Ok(decoded) = decode_ks_utf8(bytes, rel) else {
@@ -826,10 +842,16 @@ fn character_ids(bytes: &[u8], rel: &str) -> Vec<String> {
     for physical in decoded.text.split('\n') {
         let line = physical.strip_suffix('\r').unwrap_or(physical);
         for tag in scan_line(line, &mut state).tags {
+            // Voices go by the name in the line, with a character or without.
+            if tag.name == "voconfig" {
+                let name = tag_attribute(line, &tag, "name");
+                ids.extend(name.map(|(range, _)| format!("{COMPUTED_ID}{}", &line[range])));
+            }
             if tag.name == "chara_new" {
-                if let Some((range, _)) = tag_attribute(line, &tag, "name") {
-                    ids.push(line[range].to_string());
-                }
+                ids.push(match tag_attribute(line, &tag, "name") {
+                    Some((range, _)) => line[range].to_string(),
+                    None => COMPUTED_ID.to_string(),
+                });
             }
         }
     }
@@ -854,9 +876,34 @@ fn mark_kept_speakers(entries: &mut [StringEntry], ids: &HashSet<String>) {
     }
 }
 
+/// Drops the speaker rows with a plain English name that is the id of a
+/// character: the engine shows the `jname` of the character, and a translated
+/// line would no longer find it.
+fn drop_character_names(entries: &mut Vec<StringEntry>, ids: &HashSet<String>) {
+    let is_speaker = |entry: &StringEntry| entry.tags.iter().any(|tag| tag == "speaker");
+    if !entries
+        .iter()
+        .any(|entry| is_speaker(entry) && is_plain_name(&entry.source))
+    {
+        return;
+    }
+    let known: HashSet<String> = ids
+        .iter()
+        .map(|id| id.trim_start_matches(COMPUTED_ID).to_lowercase())
+        .collect();
+    let computed = ids.contains(COMPUTED_ID);
+    entries.retain(|entry| {
+        !is_speaker(entry)
+            || !is_plain_name(&entry.source)
+            || !(computed || known.contains(&entry.source.to_lowercase()))
+    });
+}
+
 fn entries_from_ks_bytes(bytes: &[u8], rel: &str, file_path: PathBuf) -> Result<Vec<StringEntry>> {
     let decoded = decode_ks_utf8(bytes, rel)?;
-    Ok(scenario_slots(&decoded.text)
+    let names = plain_name_lines(&decoded.text);
+    let slots = scenario_slots_keeping_speakers(&decoded.text, ScanState::default(), &names);
+    Ok(slots
         .into_iter()
         // Counters and positions (`overwrite=true` scores) are not text.
         .filter(|slot| !slot.letters_only || has_letters(&decoded.text[slot.range.clone()]))
@@ -952,7 +999,9 @@ fn prepare_ks_revision<'a>(
 ) -> Result<()> {
     let old = decode_ks_utf8(original, label)?;
     let new = decode_ks_utf8(current, label)?;
-    let old_slots = scenario_slots(&old.text);
+    let mut names = plain_name_lines(&old.text);
+    names.extend(plain_name_lines(&new.text));
+    let old_slots = scenario_slots_keeping_speakers(&old.text, ScanState::default(), &names);
     let kept = speaker_line_numbers(
         old_slots
             .iter()
@@ -1077,6 +1126,27 @@ fn bare_attribute_quote(translation: &str) -> std::result::Result<Option<char>, 
         .find(|q| !translation.contains(*q))
         .map(Some)
         .ok_or(())
+}
+
+/// `quote` ends the value of an attribute, and the engine knows no escape for
+/// it: the typographic one reads the same.
+fn typographic_quotes(translation: &str, quote: char) -> String {
+    let (opening, closing) = match quote {
+        '"' => ('“', '”'),
+        _ => ('‘', '’'),
+    };
+    let mut before = None;
+    let mut out = String::with_capacity(translation.len());
+    for c in translation.chars() {
+        let opens = before.is_none_or(|b: char| b.is_whitespace() || "([{¿¡—«“‘\"'".contains(b));
+        out.push(match c == quote {
+            true if opens => opening,
+            true => closing,
+            false => c,
+        });
+        before = Some(c);
+    }
+    out
 }
 
 /// Re-scan the complete line from its original state: checking the translated
@@ -1312,6 +1382,18 @@ fn apply_ks_translations_with_report(
         } else {
             translation
         };
+        let quoted;
+        let translation = match slot.kind {
+            SlotKind::Attribute(Some(q)) if translation.contains(q) => {
+                quoted = typographic_quotes(translation, q);
+                quoted.as_str()
+            }
+            SlotKind::Attribute(None) if bare_attribute_quote(translation).is_err() => {
+                quoted = typographic_quotes(translation, '"');
+                quoted.as_str()
+            }
+            _ => translation,
+        };
         // Trimmed first: a value starting with `&` is evaluated as script.
         let encoded;
         let translation = if strip_spaces
@@ -1470,7 +1552,8 @@ impl FormatPlugin for TyranoPlugin {
         let label = path.display().to_string();
         let mut warnings = Vec::new();
 
-        let ks_files = if path.is_file() && Self::is_ks(path) && Self::detect_path(path) {
+        let one_script = path.is_file() && Self::is_ks(path) && Self::detect_path(path);
+        let ks_files = if one_script {
             vec![path.to_path_buf()]
         } else {
             Self::find_scenario_ks(&root)
@@ -1687,6 +1770,11 @@ impl FormatPlugin for TyranoPlugin {
             }
         }
 
+        if one_script || !warnings.is_empty() {
+            // Scripts that were not read may create characters.
+            character_id_set.insert(COMPUTED_ID.to_string());
+        }
+        drop_character_names(&mut all, &character_id_set);
         mark_kept_speakers(&mut all, &character_id_set);
         let mut warnings_from_rows = locust_core::project::extraction_warnings(&all);
         warnings_from_rows.append(&mut warnings);
@@ -3006,10 +3094,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["kan ji", "Kan", "Seguir adelante", "No \"ahora\""]
         );
-        // A value that no single quote style can hold is still rejected.
+        // A value that no single quote style can hold as it is.
         let mut both = entries[2].clone();
         both.translation = Some("a \"b\" 'c'".into());
-        assert!(c119_apply(text, &[both]).is_none());
+        let (out, written, _) = c119_apply(text, &[both]).unwrap();
+        assert_eq!(written, 1);
+        assert!(std::str::from_utf8(&out)
+            .unwrap()
+            .contains("[glink text=\"a “b” 'c'\" target=*yes]"));
 
         // The next Direct injection retargets the now-quoted slots.
         let dir = tempfile::tempdir().unwrap();
@@ -3118,6 +3210,127 @@ mod tests {
                 1
             )
         );
+    }
+
+    /// `#Alice` shows "Alice" unless a character has that id or name.
+    #[test]
+    fn plain_english_speaker_names_are_offered_unless_a_character_has_them() {
+        let speakers = |cast: &str| {
+            let dir = tempdir();
+            let text = "#Alice\nHello.[p]\n#bob\nHi.[p]\n#Carol:smile\nHey.[p]\n#ALICE\nBye.[p]\n";
+            write_tyrano_layout(dir.path(), "scene.ks", text, true);
+            write_tyrano_layout(dir.path(), "cast.ks", cast, true);
+            let entries = TyranoPlugin::new().extract(dir.path()).unwrap();
+            entries
+                .into_iter()
+                .filter(|entry| entry.tags == ["speaker"])
+                .map(|entry| entry.id.rsplit('/').next().unwrap().to_owned() + " " + &entry.source)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            speakers("*start\n"),
+            ["scene.ks#1 Alice", "scene.ks#5 Carol", "scene.ks#7 ALICE"]
+        );
+        assert_eq!(
+            speakers("[chara_new name=alice jname=\"Miss A\"]\n"),
+            ["scene.ks#5 Carol"]
+        );
+        assert_eq!(
+            speakers("[chara_new name=c1 jname=Carol]\n[voconfig name=Alice sebuf=1]\n"),
+            ["scene.ks#5 Carol"]
+        );
+        // The game computes its ids: any name may be one of them.
+        assert!(speakers("[macro name=add]\n[chara_new name=%id]\n[endmacro]\n").is_empty());
+
+        // A voice alone does not make a character of a speaker.
+        let dir = tempdir();
+        let text = "[voconfig name=店員 sebuf=1]\n#店員\nこんにちは。[p]\n";
+        write_tyrano_layout(dir.path(), "scene.ks", text, true);
+        let entries = TyranoPlugin::new().extract(dir.path()).unwrap();
+        assert_eq!(entries[0].source, "店員");
+        assert!(!entries[0].metadata.contains_key(CHARACTER_ID_METADATA));
+
+        // Scripts that were not read may define them as well.
+        let speakers = |path: &Path| {
+            let entries = TyranoPlugin::new().extract(path).unwrap();
+            entries
+                .iter()
+                .filter(|entry| entry.tags == ["speaker"])
+                .count()
+        };
+        let dir = tempdir();
+        let scene = write_tyrano_layout(dir.path(), "scene.ks", "#Alice\nHello.[p]\n", true);
+        assert_eq!(speakers(dir.path()), 1);
+        assert_eq!(speakers(&scene), 0);
+        fs::write(scene.with_file_name("cast.ks"), [0xff, 0xff, 0xff]).unwrap();
+        assert_eq!(speakers(dir.path()), 0);
+    }
+
+    #[test]
+    fn direct_revision_finds_a_plain_english_speaker_again() {
+        use locust_core::backup::RevisionOriginal;
+        let text = "#Alice\nHello.[p]\n";
+        let mut entries = c119_entries(text);
+        assert_eq!(entries[0].source, "Alice");
+        entries[0].translation = Some("Alicia".into());
+        entries[1].translation = Some("Hola.[p]".into());
+        let (out, written, _) = c119_apply(text, &entries).unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(out, b"#Alicia\nHola.[p]\n");
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.ks");
+        let current = dir.path().join("scene.ks");
+        fs::write(&original, text).unwrap();
+        fs::write(&current, &out).unwrap();
+        let originals = HashMap::from([(
+            current.clone(),
+            RevisionOriginal::capture(&original).unwrap(),
+        )]);
+        let mut entries =
+            entries_from_ks_bytes(text.as_bytes(), "scene.ks", current.clone()).unwrap();
+        entries[0].translation = Some("Ali".into());
+        entries[1].translation = Some("Buenas.[p]".into());
+        TyranoPlugin::new()
+            .prepare_revision_entries(&mut entries, &originals)
+            .unwrap();
+        let entries: Vec<_> = entries.iter().collect();
+        let (out, written, _) = apply_ks_translations(&out, "scene.ks", &entries)
+            .unwrap()
+            .unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(out, b"#Ali\nBuenas.[p]\n");
+    }
+
+    #[test]
+    fn quotes_in_a_translated_choice_become_typographic() {
+        for (text, translation, expected) in [
+            (
+                "[glink text=\"Go\" target=*a]\n",
+                "Say \"I'll go\" (\"now\")",
+                "[glink text=\"Say “I'll go” (“now”)\" target=*a]\n",
+            ),
+            (
+                "[glink text='Go' target=*a]\n",
+                "I'll say \"go\"",
+                "[glink text='I’ll say \"go\"' target=*a]\n",
+            ),
+            (
+                "[glink text=Go target=*a]\n",
+                "I'll say \"go\"",
+                "[glink text=\"I'll say “go”\" target=*a]\n",
+            ),
+            (
+                "[glink text=Go target=*a]\n",
+                "I'll go",
+                "[glink text=\"I'll go\" target=*a]\n",
+            ),
+        ] {
+            let mut entries = c119_entries(text);
+            entries[0].translation = Some(translation.into());
+            let (out, written, _) = c119_apply(text, &entries).unwrap();
+            assert_eq!(written, 1);
+            assert_eq!(std::str::from_utf8(&out).unwrap(), expected);
+        }
     }
 
     /// The game's own character ids (`#akane`) stay out of reach: only lines
@@ -3924,7 +4137,13 @@ mod tests {
                 .replace("Next", "Después")
                 .as_bytes()
         );
-        for replacement in ["bad' target=*oops", "&f.code", "line\nbreak"] {
+        // A quote of the translation never ends the value.
+        entries[0].translation = Some("bad' target=*oops".into());
+        assert_eq!(
+            c119_apply(text, &entries[..1]).unwrap().0,
+            text.replace("Continue", "bad’ target=*oops").as_bytes()
+        );
+        for replacement in ["&f.code", "line\nbreak"] {
             entries[0].translation = Some(replacement.into());
             assert!(
                 c119_apply(text, &entries[..1]).is_none(),
