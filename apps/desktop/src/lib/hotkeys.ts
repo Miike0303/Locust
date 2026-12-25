@@ -6,6 +6,7 @@ import {
   HOTKEY_MAP,
   shouldHandleEscape,
   shouldRunActionHotkey,
+  typedKey,
   type HotkeyActionId,
   type HotkeyBinding,
 } from "./hotkeyPolicy";
@@ -41,7 +42,7 @@ export function matchesEvent(e: KeyboardEvent, binding: HotkeyBinding): boolean 
     return e.key === "?" || (e.shiftKey && e.key === "/");
   }
   if ((binding.shift ?? false) !== e.shiftKey) return false;
-  return e.key.toLowerCase() === binding.key.toLowerCase();
+  return typedKey(e) === binding.key.toLowerCase();
 }
 
 export function useHotkey(
@@ -78,6 +79,16 @@ export function useHotkey(
     window.addEventListener("keydown", handler, capture);
     return () => window.removeEventListener("keydown", handler, capture);
   }, [action, enabled, allowInEditable, capture]);
+}
+
+/** Whether an interrupted injection may be why the game could not be opened. */
+async function injectionIsPending(path: string): Promise<boolean> {
+  try {
+    const { getInjectionStatus } = await import("./api");
+    return !!(await getInjectionStatus(path)).pending;
+  } catch {
+    return false;
+  }
 }
 
 let openProjectInFlight = false;
@@ -122,6 +133,11 @@ export function useGlobalHotkeys(onShowHelp: () => void) {
             navigate("/", { state: { formatPickerPath: path } });
           } else {
             addLog("error", t("activity.project.openFailed"), msg, "project");
+            if (await injectionIsPending(path)) {
+              addToast("warning", t("recovery.pending"));
+              navigate("/", { state: { recoveryPath: path } });
+              return;
+            }
             addToast("error", t("welcome.toast.failedOpen", { error: msg }));
           }
         }

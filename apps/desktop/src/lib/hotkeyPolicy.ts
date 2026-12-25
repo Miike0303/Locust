@@ -52,10 +52,22 @@ export const REVIEW_KEYS = {
 
 export interface ReviewKeyEventLike {
   key: string;
+  code?: string;
   ctrlKey?: boolean;
   metaKey?: boolean;
   altKey?: boolean;
   shiftKey?: boolean;
+}
+
+/** The key as a Latin letter or a digit. Other alphabets type no Latin letter,
+ * and French keyboards type digits only with Shift: there the place counts. */
+export function typedKey(e: { key: string; code?: string }): string {
+  const key = e.key.toLowerCase();
+  if (/^[a-z0-9]$/.test(key)) return key;
+  const digit = /^Digit([0-9])$/.exec(e.code ?? "");
+  if (digit) return digit[1];
+  const letter = /^Key([A-Z])$/.exec(e.code ?? "");
+  return letter && /^[^\x00-\x7f]$/.test(key) ? letter[1].toLowerCase() : key;
 }
 
 /** Ctrl+Enter approves; single keys act only without Ctrl, Meta or Alt (so Ctrl+S or Alt+P do nothing). */
@@ -65,7 +77,7 @@ export function reviewKeyAction(e: ReviewKeyEventLike): ReviewKeyAction | null {
   if (e.key === "Enter") return ctrl && !otherModifier ? "approve" : null;
   if (ctrl || otherModifier) return null;
   // Caps Lock gives "A" as well, but without Shift.
-  const key = e.shiftKey === true ? e.key : e.key.toLowerCase();
+  const key = e.shiftKey === true ? e.key : typedKey(e);
   const match = (Object.keys(REVIEW_KEYS) as ReviewKeyAction[]).find(action => REVIEW_KEYS[action] === key);
   return match ?? null;
 }

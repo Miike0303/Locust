@@ -27,6 +27,7 @@ test("Welcome only mounts modal Suspense boundaries while open, preserving props
   assert.match(source, /\{recoveryPath !== null && \(\s*<Suspense fallback=\{null\}>\s*<InjectionRecoveryModal defaultGamePath=\{recoveryPath\} onClose=\{\(\) => setRecoveryPath\(null\)\} \/>\s*<\/Suspense>\s*\)\}/);
   assert.match(source, /onClick=\{\(\) => setShowPatchModal\(true\)\}/);
   assert.match(source, /setRecoveryPath\(path\)/);
+  assert.match(source, /const interrupted = recoveryPathFromState\(location\.state\);\s+if \(!interrupted\) return;\s+setRecoveryPath\(interrupted\);/);
 });
 
 test("the HTML entry declares an SVG favicon instead of a missing favicon.ico", () => {

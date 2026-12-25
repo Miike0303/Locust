@@ -47,6 +47,7 @@ import {
 	pickGameSource,
 	pickGameFile,
 	pickLocustDbFile,
+	recoveryPathFromState,
 	runOpenAction,
 	shouldOpenProjectDb,
 } from "../lib/openProjectFlow";
@@ -217,6 +218,13 @@ export default function Welcome() {
 		if (!pendingPath) return;
 		setSelectedFormat("");
 		setPicker({ path: pendingPath, reason: "detect-failed" });
+		navigate(".", { replace: true, state: {} });
+	}, [location.state, navigate]);
+
+	useEffect(() => {
+		const interrupted = recoveryPathFromState(location.state);
+		if (!interrupted) return;
+		setRecoveryPath(interrupted);
 		navigate(".", { replace: true, state: {} });
 	}, [location.state, navigate]);
 
