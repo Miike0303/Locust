@@ -16,6 +16,7 @@ const h = {
   logs: [] as unknown[][], jobError: null as string | null,
   connectedIds: [] as string[], manualSockets: false, cancelledIds: [] as string[], cancelError: null as Error | null,
   batchErrors: [] as string[], translated: 1, remaining: undefined as number | undefined, progressTotal: 100, onJob: () => {},
+  opened: {} as object, preflightOf: null as null | ((path: string) => ProjectOpenPreflight),
   stats: {} as object, runs: [] as object[],
   openedPaths: [] as string[], onOpen: async (_path: string) => {},
   preflight: { kind: "resume_available", database_path: "/fixture/game.locust.db", project_path: "/fixture/game", format_id: "renpy" } as ProjectOpenPreflight,
@@ -26,8 +27,8 @@ registerHooks({
     const stubs: Record<string, string> = {
       "/src/lib/api.ts": `const h=globalThis.__resumeQueue;
         const result={project_path:'/fixture/game',project_name:'Fixture',format_id:'renpy',total_strings:1,supported_modes:['replace'],database_path:'/fixture/game.locust.db',extraction_warnings:['Saved warning'],added:0,updated:0,stale_source_reset:0,removed:0,preserved_translations:0};
-        export async function preflightProjectOpen(){h.calls.push('preflight');return h.preflight;}
-        export async function openProject(path){h.calls.push('extract');h.openedPaths.push(path);await h.onOpen(path);return {...result,project_path:path,database_path:path+'.locust.db'};}
+        export async function preflightProjectOpen(path){h.calls.push('preflight');return h.preflightOf?.(path)??h.preflight;}
+        export async function openProject(path){h.calls.push('extract');h.openedPaths.push(path);await h.onOpen(path);return {...result,project_path:path,database_path:path+'.locust.db',...h.opened};}
         export async function resumeProject(){h.calls.push('resume');return result;}
         export async function getStats(){return h.stats;}
         export async function getTranslationRuns(){return h.runs;}
@@ -89,6 +90,7 @@ Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
 const { useQueueStore: queue } = await import("./queueStore.ts");
 if (storageDescriptor) Object.defineProperty(globalThis, "localStorage", storageDescriptor);
 else Reflect.deleteProperty(globalThis, "localStorage");
+const { restoreQueue, serializeQueue } = await import("../lib/queuePersistence.ts");
 const { useProjectStore: project } = await import("./projectStore.ts");
 const { useEditorStore: editor } = await import("./editorStore.ts");
 const { setLocale, t } = await import("../lib/i18n/index.ts");
@@ -103,7 +105,7 @@ beforeEach(() => {
   h.connectedIds = []; h.manualSockets = false; h.cancelledIds = []; h.cancelError = null; JobSocket.instances = [];
   h.calls = []; h.toasts = []; h.logs = []; h.jobError = null; h.openedPaths = [];
   h.batchErrors = []; h.translated = 1; h.remaining = undefined; h.progressTotal = 100; h.onJob = () => {};
-  h.onOpen = async () => {};
+  h.onOpen = async () => {}; h.opened = {}; h.preflightOf = null;
   h.stats = { total: 1, pending: 1, translated: 0, reviewed: 0, approved: 0, error: 0 }; h.runs = [];
   h.preflight = { kind: "resume_available", database_path: "/fixture/game.locust.db", project_path: "/fixture/game", format_id: "renpy" };
   setLocale("en");
@@ -198,6 +200,66 @@ for (const locale of ["en", "es"] as const) test(`queue leaves a game alone that
   assert.equal(h.calls.filter(call => call === "translate").length, 1);
 });
 
+test("the questions about all games come before the first one is translated", async () => {
+  const asks = h.preflight;
+  h.preflightOf = path => path.endsWith("saved") ? { ...asks, project_path: path } as ProjectOpenPreflight : { kind: "extract" };
+  for (const name of ["first", "saved", "also-saved"]) queue.getState().addItem(`/fixture/${name}`);
+  const running = queue.getState().startQueue();
+  const first = await pendingChoice();
+  assert.equal(first.gamePath, "/fixture/saved");
+  resolveProjectOpenChoice(first, "resume");
+  const second = await pendingChoice();
+  assert.equal(second.gamePath, "/fixture/also-saved");
+  assert.ok(!h.calls.includes("extract"));
+  resolveProjectOpenChoice(second, "cancel");
+  await running;
+  assert.equal(getProjectOpenChoice(), null);
+  assert.deepEqual(queue.getState().items.map(i => i.status), ["done", "done", "cancelled"]);
+  assert.deepEqual(h.calls.filter(call => ["extract", "resume", "translate"].includes(call)), ["extract", "translate", "resume", "translate"]);
+  assert.equal(h.calls.filter(call => call === "preflight").length, 5, "a cancelled game is not opened again");
+});
+
+test("a game that cannot be examined does not stop the questions about the others", async () => {
+  h.preflightOf = path => {
+    if (path.endsWith("broken")) throw new Error("fixture: unreadable");
+    return { kind: "extract" };
+  };
+  for (const name of ["broken", "good"]) queue.getState().addItem(`/fixture/${name}`);
+  await queue.getState().startQueue();
+  assert.deepEqual(queue.getState().items.map(i => i.status), ["error", "done"]);
+});
+
+for (const locale of ["en", "es"] as const) test(`the queue says what opening a game changed in ${locale}`, async () => {
+  setLocale(locale);
+  h.preflight = { kind: "extract" };
+  h.opened = { stale_source_reset: 3, extraction_warnings: ["a.rpy: unreadable", "b.rpy: unreadable"], persistence_warning: "disk" };
+  queue.getState().addItem("/fixture/game");
+  await queue.getState().startQueue();
+  assert.equal(queue.getState().items[0].status, "done");
+  const shown = h.toasts.filter(([level]) => level === "warning").map(([, message]) => String(message));
+  assert.ok(shown.some(message => message.includes(t("welcome.toast.staleReset", { count: 3 }))), shown.join());
+  const warnings = t("queue.toast.openWarnings", { name: "Fixture", count: 2 });
+  assert.ok(shown.includes(warnings));
+  assert.ok(h.logs.some(([level, message, detail]) => level === "warning" && message === warnings && detail === "a.rpy: unreadable\nb.rpy: unreadable"));
+  assert.ok(h.logs.some(([level, , detail]) => level === "warning" && detail === "Fixture: disk"));
+});
+
+test("a game added by its program is saved with the folder that was opened", async () => {
+  h.preflight = { kind: "extract" };
+  h.opened = { project_path: "/fixture/game", database_path: "/fixture/game.locust.db" };
+  queue.getState().addItem("/fixture/game/Game.exe");
+  let saved: ReturnType<typeof queue.getState> | null = null;
+  const stop = queue.subscribe(state => { if (state.activeJob) saved ??= state; });
+  await queue.getState().startQueue();
+  stop();
+  assert.ok(saved);
+  const { items, activeJob } = saved as ReturnType<typeof queue.getState>;
+  assert.equal(items[0].projectPath, "/fixture/game");
+  const snapshot = serializeQueue({ items, activeJob, translationParams: params, history: [] })!;
+  const read = restoreQueue(snapshot);
+  assert.equal(read.activeJob?.jobId, "job");
+});
+
 for (const locale of ["en", "es"] as const) {
   test(`queue row localizes terminal provider failure and logs raw detail once in ${locale}`, async () => {
     setLocale(locale);
@@ -268,7 +330,7 @@ for (const locale of ["en", "es"] as const) {
     h.preflight = { kind: "extract" };
     h.batchErrors = ["provider error: OpenAI returned status 401 Unauthorized"];
     for (const translated of [100, 101]) {
-      h.translated = translated;
+      h.translated = translated; h.opened = { extraction_warnings: [] };
       h.calls = []; h.toasts = []; h.logs = [];
       queue.getState().addItem("/fixture/game");
       await queue.getState().startQueue();
@@ -372,6 +434,7 @@ test("queue cancellation after batch failure keeps the item cancelled and the ne
   h.preflight = { kind: "extract" };
   h.batchErrors = ["provider error: OpenAI returned status 401 Unauthorized"];
   h.onJob = () => queue.getState().cancelQueue();
+  h.opened = { extraction_warnings: [] };
   queue.getState().addItem("/fixture/game");
   queue.getState().addItem("/fixture/next");
   await queue.getState().startQueue();
