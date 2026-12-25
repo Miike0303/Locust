@@ -4,8 +4,9 @@ use std::fs;
 use std::path::Path;
 
 use locust_core::database::{Database, EntryFilter, GuardedMerge};
-use locust_core::extraction::FormatPlugin;
+use locust_core::extraction::{FormatPlugin, FormatRegistry};
 use locust_core::models::{StringEntry, StringStatus};
+use locust_core::project::open_project;
 use locust_formats::html_game::HtmlGamePlugin;
 
 const INDEX: &str = "<html><body><p>Welcome home</p><p>Second line</p></body></html>";
@@ -178,6 +179,159 @@ async fn a_text_that_changes_in_place_keeps_its_old_translation() {
             ("Chapter one", StringStatus::Pending)
         );
         assert_eq!(row.translation.as_deref(), Some("Texto"));
+    }
+}
+
+/// The lines of a removed page are not those of another page with the same file name.
+#[tokio::test]
+async fn a_removed_page_does_not_lend_equal_lines_to_another_page() {
+    for older_version in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        fs::create_dir_all(root.join("pages")).unwrap();
+        for (page, line) in [("index.html", "Hi"), ("pages/index.html", "Chapter")] {
+            let text = format!("<html><body><p>{line}</p><p>Back</p></body></html>");
+            fs::write(root.join(page), text).unwrap();
+        }
+        let mut saved = if older_version {
+            saved_by_an_older_version(&root)
+        } else {
+            extract(&root)
+        };
+        for entry in &mut saved {
+            if entry.file_path.display().to_string().contains("pages") {
+                entry.translation = Some("es".into());
+                entry.status = StringStatus::Approved;
+            }
+        }
+        let db = Database::open_in_memory().unwrap();
+        db.save_entries(&saved).unwrap();
+
+        fs::remove_file(root.join("pages/index.html")).unwrap();
+        let moved = temp.path().join("moved");
+        fs::rename(&root, &moved).unwrap();
+        let stats = db.merge_entries(&extract(&moved)).unwrap();
+        assert_eq!((stats.added, stats.removed), (0, 2), "{older_version}");
+        for (text, translation, _) in page_rows(&db) {
+            assert_eq!(translation, None, "{text} {older_version}");
+        }
+    }
+}
+
+const LINES: &str =
+    "<html><body><p>One</p><p>Yes</p><p>Two</p><p>Yes</p><p>Three</p></body></html>";
+
+/// A project with every line of `LINES` translated and approved, each with its number.
+fn translated_page(root: &Path, page: &str, older_version: bool) -> Database {
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join(page), LINES).unwrap();
+    let mut saved = if older_version {
+        saved_by_an_older_version(root)
+    } else {
+        extract(root)
+    };
+    assert_eq!(saved.len(), 5);
+    for (number, entry) in saved.iter_mut().enumerate() {
+        entry.translation = Some(format!("es {number}"));
+        entry.status = StringStatus::Approved;
+    }
+    let db = Database::open_in_memory().unwrap();
+    db.save_entries(&saved).unwrap();
+    db
+}
+
+/// Text, translation and status in the order of the page.
+fn page_rows(db: &Database) -> Vec<(String, Option<String>, StringStatus)> {
+    let mut rows = db.get_entries(&EntryFilter::default()).unwrap();
+    rows.sort_by_key(|row| row.metadata["html_start"].as_u64().unwrap());
+    let row = |row: StringEntry| (row.source, row.translation, row.status);
+    rows.into_iter().map(row).collect()
+}
+
+fn page_with_a_new_line() -> (String, Vec<(String, Option<String>, StringStatus)>) {
+    let kept = |text: &str, number: usize| {
+        let translation = Some(format!("es {number}"));
+        (text.to_string(), translation, StringStatus::Approved)
+    };
+    let rows = vec![
+        kept("One", 0),
+        ("New line".to_string(), None, StringStatus::Pending),
+        kept("Yes", 1),
+        kept("Two", 2),
+        kept("Yes", 3),
+        kept("Three", 4),
+    ];
+    let page = LINES.replacen("<p>Yes", "<p>New line</p><p>Yes", 1);
+    (page, rows)
+}
+
+#[test]
+fn a_new_line_in_a_page_leaves_the_others_with_their_translation() {
+    for older_version in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        let db = translated_page(&root, "game.html", older_version);
+        let (page, rows) = page_with_a_new_line();
+        fs::write(root.join("game.html"), page).unwrap();
+        for added in [1, 0] {
+            let stats = db.merge_entries(&extract(&root)).unwrap();
+            assert_eq!((stats.added, stats.removed), (added, 0), "{older_version}");
+            assert_eq!(page_rows(&db), rows, "{older_version}");
+        }
+    }
+}
+
+/// "Two" takes the place of "One", and a page that is not UTF-8 is left out.
+#[test]
+fn an_update_with_an_unread_page_keeps_a_copy_of_the_lines_that_are_gone() {
+    for older_version in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        fs::create_dir_all(root.join("pages")).unwrap();
+        let page = |lines: &str| format!("<html><body>{lines}</body></html>");
+        fs::write(root.join("index.html"), page("<p>One</p><p>Two</p>")).unwrap();
+        let mut saved = if older_version {
+            saved_by_an_older_version(&root)
+        } else {
+            extract(&root)
+        };
+        for entry in &mut saved {
+            entry.translation = Some(format!("es {}", entry.source));
+        }
+        let project = Database::open(&temp.path().join("game.locust.db")).unwrap();
+        project.save_entries(&saved).unwrap();
+        drop(project);
+
+        fs::write(root.join("index.html"), page("<p>Two</p>")).unwrap();
+        fs::write(root.join("pages/index.html"), b"<html><p>\x83\x65</p>").unwrap();
+        let mut registry = FormatRegistry::new();
+        registry.register(Box::new(HtmlGamePlugin::new()));
+        let live = Database::open_in_memory().unwrap();
+        let opened = open_project(&live, &registry, &root, None).unwrap();
+        assert_eq!(opened.extraction_warnings.len(), 1, "{older_version}");
+        assert_eq!(opened.removed, 1, "{older_version}");
+        let copy = opened
+            .project_copy
+            .expect("the text of \"One\" is only there");
+        let copy = Database::open(&copy).unwrap();
+        let kept = copy.get_entries(&EntryFilter::default()).unwrap();
+        let kept: Vec<_> = kept.into_iter().map(|row| row.translation).collect();
+        assert!(kept.contains(&Some("es One".into())), "{older_version}");
+    }
+}
+
+#[test]
+fn the_only_page_of_a_game_can_have_another_name() {
+    for older_version in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        let db = translated_page(&root, "game-1.0.html", older_version);
+        let (page, rows) = page_with_a_new_line();
+        fs::remove_file(root.join("game-1.0.html")).unwrap();
+        fs::write(root.join("game-1.1.html"), page).unwrap();
+        let stats = db.merge_entries(&extract(&root)).unwrap();
+        assert_eq!((stats.added, stats.removed), (1, 0), "{older_version}");
+        assert_eq!(page_rows(&db), rows, "{older_version}");
     }
 }
 
