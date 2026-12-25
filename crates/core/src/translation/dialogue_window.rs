@@ -116,10 +116,29 @@ fn scene(row: &StringEntry) -> &str {
     }
 }
 
+/// Original name to translated name, from the name rows of a pivot project. One
+/// name row can serve many lines, and a script can store all its names together.
+fn pivot_names(rows: &[StringEntry]) -> HashMap<&str, &str> {
+    let mut names = HashMap::new();
+    for row in rows.iter().filter(|row| has_tag(row, SPEAKER_TAG)) {
+        match row.injection_source() {
+            Ok(original) if original != row.source => {
+                names
+                    .entry(original.trim())
+                    .or_insert_with(|| row.source.trim());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
 /// Who says the line: the name that its row carries, or the name row before it.
-fn speaker_of(rows: &[StringEntry], index: usize) -> Option<String> {
+/// The rows of a pivot project carry the original name.
+fn speaker_of(rows: &[StringEntry], names: &HashMap<&str, &str>, index: usize) -> Option<String> {
     if let Some(speaker) = resolve_speaker(&rows[index], "") {
-        return Some(clip(&speaker.name));
+        let name = speaker.name.as_str();
+        return Some(clip(names.get(name).copied().unwrap_or(name)));
     }
     index
         .checked_sub(1)
@@ -184,6 +203,7 @@ pub(super) fn build(
         };
         rows.retain(|row| has_tag(row, DIALOGUE_TAG) || has_tag(row, SPEAKER_TAG));
         rows.sort_by(script_order);
+        let names = pivot_names(&rows);
         let positions: HashMap<_, _> = rows
             .iter()
             .enumerate()
@@ -217,7 +237,7 @@ pub(super) fn build(
                 .filter(|index| !is_name(*index))
                 .take(NEXT_LINES)
                 .collect();
-            let speaker = speaker_of(&rows, position);
+            let speaker = speaker_of(&rows, &names, position);
             if speaker.is_none() && before.is_empty() && after.is_empty() {
                 continue;
             }
@@ -229,7 +249,7 @@ pub(super) fn build(
                 let lines: Vec<_> = before
                     .map(|index| {
                         let listed = index > first && is_name(index - 1) || is_name(index);
-                        let speaker = speaker_of(&rows, index).filter(|_| !listed);
+                        let speaker = speaker_of(&rows, &names, index).filter(|_| !listed);
                         describe(&rows[index], speaker, true)
                     })
                     .collect();
@@ -238,7 +258,7 @@ pub(super) fn build(
             if !after.is_empty() {
                 let lines: Vec<_> = after
                     .iter()
-                    .map(|&index| describe(&rows[index], speaker_of(&rows, index), false))
+                    .map(|&index| describe(&rows[index], speaker_of(&rows, &names, index), false))
                     .collect();
                 window.insert("after".into(), lines.into());
             }
@@ -369,6 +389,39 @@ mod tests {
                 "after": [{"speaker": "Keigo", "source": "Three"}],
             })
         );
+    }
+
+    #[test]
+    fn a_pivot_names_the_speaker_in_its_own_language() {
+        let mut rows = [
+            ("a.ks#1:name", "Akane", "茜", SPEAKER_TAG),
+            ("a.ks#1:text", "Good evening.", "今晩は。", DIALOGUE_TAG),
+            ("a.ks#2:text", "It is late.", "遅いね。", DIALOGUE_TAG),
+            ("a.ks#3:name", "Ken", "健", SPEAKER_TAG),
+            ("a.ks#4:text", "Is it?", "そう？", DIALOGUE_TAG),
+        ]
+        .map(|(id, source, original, tag)| {
+            let mut row = row(id, source, tag);
+            row.metadata.insert(
+                crate::models::INJECTION_SOURCE_METADATA_KEY.into(),
+                original.into(),
+            );
+            row
+        });
+        // One name row serves two lines. The last name was never translated.
+        for (line, name) in [(1, "茜"), (2, "茜"), (4, "幸")] {
+            rows[line].metadata.insert("speaker".into(), name.into());
+        }
+        assert_eq!(
+            window(&rows, "a.ks#1:text"),
+            serde_json::json!({
+                "speaker": "Akane",
+                "before": [{"speaker": "Akane"}],
+                "after": [{"speaker": "Akane", "source": "It is late."}],
+            })
+        );
+        assert_eq!(window(&rows, "a.ks#2:text")["speaker"], "Akane");
+        assert_eq!(window(&rows, "a.ks#4:text")["speaker"], "幸");
     }
 
     #[test]
