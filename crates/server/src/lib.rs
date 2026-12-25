@@ -1212,6 +1212,16 @@ mod tests {
             Some("live")
         );
         assert!(active_patch_job_for_game(&state, &game_b.to_string_lossy()).is_none());
+        for (game, job) in [(&game_a, Some("live")), (&game_b, None)] {
+            let request = serde_json::json!({ "game_path": game });
+            let axum::Json(status) = crate::routes::patch::patch_status(
+                axum::extract::State(state.clone()),
+                axum::Json(serde_json::from_value(request).unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status["active_job"].as_str(), job);
+        }
 
         let _ = std::fs::remove_dir_all(&game_a);
         let _ = std::fs::remove_dir_all(&game_b);
