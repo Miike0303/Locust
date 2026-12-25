@@ -26,6 +26,10 @@ for (const [locale, copy] of [
       assert.ok(render({ status }).includes(`>${label}</button>`));
     });
   }
+  test(`badge of a patch whose files changed in ${locale}`, () => {
+    setLocale(locale);
+    assert.ok(render({ status: "unknown", drift: { changed: ["a"], missing: [] } }).includes(`>${copy.modified}</button>`));
+  });
   for (const mode of ["direct", "add"] as const) {
     test(`badge ${mode} and language/time tooltip in ${locale}`, () => {
       setLocale(locale);

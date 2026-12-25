@@ -68,7 +68,7 @@ function statusPresentation(
 			};
 		default:
 			return {
-				label: t("patch.status.unknown"),
+				label: t(data.drift ? "patch.status.modified" : "patch.status.unknown"),
 				className:
 					"bg-warning-muted text-warning border-warning/40",
 				Icon: HelpCircle,

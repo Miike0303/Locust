@@ -25,6 +25,35 @@ for (const outcome of ["Clean", "AlreadyApplied", "UpgradeAvailable"]) {
   });
 }
 
+test("another installed patch is not reported as a file in conflict", () => {
+  const display = patchVerificationSummary(report({
+    outcome: `Mismatch([${mismatch("(patch_id)", "first-patch", "second-patch")}])`,
+  }));
+  assert.equal(display.severity, "warning");
+  assert.deepEqual(display.conflicts, []);
+  const both = patchVerificationSummary(report({
+    outcome: `Mismatch([${mismatch("(patch_id)", "first-patch", "second-patch")}, ${mismatch("data", "a file", "missing")}])`,
+  }));
+  assert.equal(both.summaryKey, "patch.verify.otherPatch");
+  assert.deepEqual(both.conflicts.map(({ path }) => path), ["data"]);
+  assert.match(translate(en, "en", display.summaryKey, display.params), /^Another patch is installed \(first-patch\)\. Roll it back/);
+  assert.match(translate(es, "es", display.summaryKey, display.params), /^Hay otro parche instalado \(first-patch\)\./);
+});
+
+test("a patch without fingerprints of the original files is not reported as verified", () => {
+  for (const [tier, outcome, summaryKey] of [
+    ["Structural", "Clean", "patch.verify.unconfirmed"],
+    ["Structural", "UpgradeAvailable", "patch.verify.unconfirmed"],
+    ["Legacy", "Clean", "patch.verify.unconfirmedLegacy"],
+  ]) {
+    const display = patchVerificationSummary(report({ tier, outcome }));
+    assert.equal(display.severity, "warning");
+    assert.equal(display.summaryKey, summaryKey);
+    assert.equal(patchVerificationSummary(report({ tier, outcome: "AlreadyApplied" })).severity, "success");
+  }
+  assert.equal(patchVerificationSummary(report({ tier: null })).severity, "success", "an older server");
+});
+
 test("conflicts warn and count unique paths across the outcome and conflict list", () => {
   const path = "data/one.txt";
   const display = patchVerificationSummary(report({

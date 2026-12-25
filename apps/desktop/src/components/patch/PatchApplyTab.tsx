@@ -294,6 +294,17 @@ export default function PatchApplyTab({
 							})}
 						</div>
 					)}
+					{status.drift && (
+						<div className="text-caption text-warning">
+							<p>{t("patch.drift", {
+								id: status.patch_id ?? "",
+								count: status.drift.changed.length + status.drift.missing.length,
+							})}</p>
+							<ul className="list-disc pl-5 max-h-32 overflow-y-auto break-all">
+								{[...status.drift.changed, ...status.drift.missing].map((path) => <li key={path}>{path}</li>)}
+							</ul>
+						</div>
+					)}
 					{status.status === "interrupted" && (
 						<div className="text-caption text-warning">
 							{t("patch.interrupted", { id: status.patch_id ?? "" })}

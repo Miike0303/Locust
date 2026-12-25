@@ -1143,6 +1143,8 @@ export interface PatchStatusResult {
   replaced?: number;
   added?: number;
   state?: string;
+  /** Files of the installed patch that are no longer what it installed. */
+  drift?: { changed: string[]; missing: string[] };
 }
 
 export const patchVerify = (params: PatchPathsParams): Promise<PatchVerifyResult> =>
