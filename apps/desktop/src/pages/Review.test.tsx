@@ -639,11 +639,12 @@ test("context shows the first and last file edges, including rows outside the re
 });
 
 test("context crosses a page boundary and keeps three rows on either side in locator order", async () => {
-  const entries = Array.from({ length: 60 }, (_, i) => ({ ...row(`r${i}`), status: "pending" as StringEntry["status"] }));
-  entries[49].status = "translated";
+  const entries = Array.from({ length: 5010 }, (_, i) => ({ ...row(`r${i}`), status: "pending" as StringEntry["status"] }));
+  entries[4999].status = "translated";
+  h.reads = [];
   await startWith(entries);
-  assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]), ["r46", "r47", "r48", "r49", "r50", "r51", "r52"]);
-  assert.ok(h.reads.some(filter => filter.file_path === "dialogue.json" && filter.offset === 50));
+  assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]), [4996, 4997, 4998, 4999, 5000, 5001, 5002].map(n => `r${n}`));
+  assert.deepEqual(h.reads.filter(filter => filter.file_path === "dialogue.json").map(filter => filter.offset), [0, 5000]);
 });
 
 test("known speaker membership is shown on the card and context; arbitrary context is not a speaker", async () => {
@@ -819,14 +820,13 @@ for (const locator of [
   (n: number) => `Map001.json#0#event_${n}#page_0#cmd_0#msg`,
   (n: number) => `Map001.json#0#event_1#page_${n}#cmd_0#msg`,
 ]) {
-  test(`context orders numeric locators across 9/10 and API pages: ${locator(8)}`, async () => {
+  test(`context orders numeric locators across 9/10: ${locator(8)}`, async () => {
     const entries = Array.from({ length: 120 }, (_, i) => ({
       ...row(locator(i + 1)), status: i === 7 ? "translated" : "pending",
     } as StringEntry)).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     await startWith(entries);
     assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]),
       [5, 6, 7, 8, 9, 10, 11].map(locator));
-    assert.ok(h.reads.some(filter => filter.file_path && filter.offset === 100));
   });
 }
 
@@ -1077,8 +1077,8 @@ test("many selections and approvals in one file build its complete context index
     await settle();
   }
   assert.deepEqual(h.contextBuilds, ["dialogue.json"]);
-  assert.equal(h.reads.filter(filter => filter.file_path === "dialogue.json" && !filter.status).length, 2,
-    "the index includes both context pages");
+  assert.equal(h.reads.filter(filter => filter.file_path === "dialogue.json" && !filter.status).length, 1,
+    "one request reads a file of this size");
   assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]),
     [47, 48, 49, 50, 51, 52, 53].map(n => `r${n}`));
 });

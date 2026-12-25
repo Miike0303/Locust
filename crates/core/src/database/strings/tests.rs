@@ -453,17 +453,12 @@ fn benchmark_editor_string_pages() {
                 "SELECT {ENTRY_COLUMNS}, COUNT(*) OVER () AS total FROM strings {where_clause}"
             );
             append_entry_pagination(&mut old_sql, &mut page_params, &filter);
-            let (api_sql, api_params) = entry_page_sql(&filter, &where_clause, &params);
+            let sort_ids = sorts_entry_ids(&filter, Some(db.count_entries(&filter).unwrap()));
+            let (api_sql, api_params) = entry_page_sql(&filter, &where_clause, &params, sort_ids);
             let old_plan = latency_plan(&db, &old_sql, &page_params);
             let api_plan = latency_plan(&db, &api_sql, &api_params);
             println!("SQL {size} {name} window: {old_sql:?}");
             println!("SQL {size} {name} api: {api_sql:?}");
-            if !split_entry_page(&filter) {
-                assert_eq!(api_sql.as_bytes(), old_sql.as_bytes(), "{name}");
-                assert_eq!(api_params, page_params, "{name}");
-                assert_eq!(api_plan, old_plan, "{name}");
-                println!("IDENTICAL {size} {name}: SQL bytes, parameters, full EQP tuples");
-            }
             println!("PLAN {size} {name} window: {:?}", old_plan);
             println!("PLAN {size} {name} api: {:?}", api_plan);
             println!(
@@ -559,7 +554,7 @@ fn benchmark_editor_string_pages() {
 }
 
 // Frozen predecessor SQL builder: independent of the production WHERE,
-// pagination and page-query helpers so this catches accidental SQL changes.
+// pagination and page-query helpers so this catches accidental result changes.
 fn pre_next06_page_sql(filter: &EntryFilter) -> (String, Vec<Value>) {
     let mut sql = String::from("SELECT id, source, translation, status, file_path, context, tags, metadata, char_limit, provider_used, created_at, translated_at, reviewed_at, COUNT(*) OVER () AS total FROM strings WHERE 1=1");
     let mut params = Vec::new();
@@ -596,38 +591,90 @@ fn pre_next06_page_sql(filter: &EntryFilter) -> (String, Vec<Value>) {
 }
 
 #[test]
-fn selective_page_sql_is_byte_identical_to_pre_next06() {
-    let mut comparisons = 0;
-    for mask in 0..16 {
-        if mask & 14 == 0 {
-            continue; // Only unfiltered and status-only pages may change.
-        }
-        for text in ["captain", "冒険者", "", "%", "quote's_"] {
-            for limit in [None, Some(0), Some(100)] {
-                for offset in [None, Some(0), Some(500)] {
-                    let filter = EntryFilter {
-                        status: (mask & 1 != 0).then_some(StringStatus::Translated),
-                        file_path: (mask & 2 != 0).then(|| text.to_owned()),
-                        tag: (mask & 4 != 0).then(|| text.to_owned()),
-                        search: (mask & 8 != 0).then(|| text.to_owned()),
-                        limit,
-                        offset,
-                    };
-                    if filter.search.is_some() && text.contains(['%', '_']) {
-                        continue; // These no longer act as wildcards.
-                    }
-                    let (where_clause, params) = entry_where_clause(&filter);
-                    let (sql, bindings) = entry_page_sql(&filter, &where_clause, &params);
-                    let (before, before_bindings) = pre_next06_page_sql(&filter);
-                    assert!(!split_entry_page(&filter), "{filter:?}");
-                    assert_eq!(sql.as_bytes(), before.as_bytes(), "{filter:?}");
-                    assert_eq!(bindings, before_bindings, "{filter:?}");
-                    comparisons += 1;
-                }
+fn selective_pages_equal_the_frozen_window_query() {
+    let db = Database::open_in_memory().unwrap();
+    seed_latency_project(&db, 401);
+    let mut with_rows = 0;
+    for mask in 2..16 {
+        for limit in [None, Some(0), Some(3), Some(100)] {
+            for offset in [None, Some(0), Some(2), Some(500)] {
+                let filter = EntryFilter {
+                    status: (mask & 1 != 0).then_some(StringStatus::Translated),
+                    file_path: (mask & 2 != 0).then(|| "data/chapter-07.json".into()),
+                    tag: (mask & 4 != 0).then(|| "dialogue".into()),
+                    search: (mask & 8 != 0).then(|| "captain".into()),
+                    limit,
+                    offset,
+                };
+                let (sql, params) = pre_next06_page_sql(&filter);
+                let expected: Vec<(String, usize)> = lock_connection(&db.conn)
+                    .prepare(&sql)
+                    .unwrap()
+                    .query_map(rusqlite::params_from_iter(&params), |row| {
+                        Ok((row.get("id")?, row.get("total")?))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                let (entries, total) = db.get_entries_page(&filter).unwrap();
+                let (whole, legacy_total) = legacy_entries_page(&db, &filter).unwrap();
+                assert_eq!(total, legacy_total, "{filter:?}");
+                assert_eq!(
+                    serde_json::to_value(&entries).unwrap(),
+                    serde_json::to_value(whole).unwrap(),
+                    "{filter:?}"
+                );
+                let page: Vec<_> = entries.into_iter().map(|entry| (entry.id, total)).collect();
+                assert_eq!(page, expected, "{filter:?}");
+                with_rows += usize::from(!page.is_empty());
             }
         }
     }
-    assert_eq!(comparisons, 486);
+    assert!(with_rows > 80, "{with_rows}");
+}
+
+#[test]
+fn a_rare_status_is_found_by_its_index_and_a_common_one_by_walking_the_ids() {
+    let of_status = EntryFilter {
+        status: Some(StringStatus::Error),
+        ..Default::default()
+    };
+    assert!(sorts_entry_ids(&of_status, Some(20_000)));
+    assert!(!sorts_entry_ids(&of_status, Some(20_001)));
+    assert!(!sorts_entry_ids(&EntryFilter::default(), Some(0)));
+    let db = Database::open_in_memory().unwrap();
+    seed_latency_project(&db, 401);
+    for status in [StringStatus::Translated, StringStatus::Error] {
+        for (limit, offset) in [(100, 0), (3, 2), (0, 0), (100, 500)] {
+            let filter = EntryFilter {
+                status: Some(status.clone()),
+                limit: Some(limit),
+                offset: Some(offset),
+                ..Default::default()
+            };
+            let (where_clause, params) = entry_where_clause(&filter);
+            let page = |sort_ids: bool| -> Vec<(String, String)> {
+                let (sql, params) = entry_page_sql(&filter, &where_clause, &params, sort_ids);
+                lock_connection(&db.conn)
+                    .prepare(&sql)
+                    .unwrap()
+                    .query_map(rusqlite::params_from_iter(&params), |row| {
+                        Ok((row.get("id")?, row.get("source")?))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+            };
+            assert_eq!(page(true), page(false), "{filter:?}");
+            let (entries, _) = db.get_entries_page(&filter).unwrap();
+            let entries: Vec<_> = entries.into_iter().map(|e| (e.id, e.source)).collect();
+            assert_eq!(entries, page(false), "{filter:?}");
+            let (sql, params) = entry_page_sql(&filter, &where_clause, &params, true);
+            assert!(latency_plan(&db, &sql, &params)
+                .iter()
+                .any(|(_, _, _, detail)| detail.contains("INDEX idx_strings_status (status=?)")));
+        }
+    }
 }
 
 #[test]
@@ -680,7 +727,7 @@ fn search_finds_accented_capitals_and_takes_wildcards_literally() {
 }
 
 #[test]
-fn search_sql_and_full_query_plans_are_identical_with_metadata_rows() {
+fn search_reads_whole_rows_only_for_its_page() {
     let db = Database::open_in_memory().unwrap();
     seed_latency_project(&db, 401);
     // EntryFilter has no metadata predicate. Metadata must remain hydrated
@@ -695,13 +742,17 @@ fn search_sql_and_full_query_plans_are_identical_with_metadata_rows() {
         let (before_sql, before_params) = pre_next06_page_sql(&filter);
         let before_plan = latency_plan(&db, &before_sql, &before_params);
         let (where_clause, params) = entry_where_clause(&filter);
-        let (after_sql, after_params) = entry_page_sql(&filter, &where_clause, &params);
-        assert_eq!(before_sql.as_bytes(), after_sql.as_bytes());
+        let (after_sql, after_params) = entry_page_sql(&filter, &where_clause, &params, true);
         assert_eq!(before_params, after_params);
-        assert_eq!(before_plan, latency_plan(&db, &after_sql, &after_params));
-        assert!(before_plan
-            .iter()
-            .any(|(_, _, _, detail)| detail == "SCAN strings"));
+        let after_plan = latency_plan(&db, &after_sql, &after_params);
+        for plan in [&before_plan, &after_plan] {
+            assert!(plan
+                .iter()
+                .any(|(_, _, _, detail)| detail == "SCAN strings"));
+        }
+        // The matches are sorted by their ids; only the rows of the page are read whole.
+        let by_id = "SEARCH strings USING INDEX sqlite_autoindex_strings_1 (id=?)";
+        assert!(after_plan.iter().any(|(_, _, _, detail)| detail == by_id));
         let (before, before_total) = legacy_entries_page(&db, &filter).unwrap();
         let (after, after_total) = db.get_entries_page(&filter).unwrap();
         assert_eq!(before_total, after_total);
@@ -729,7 +780,7 @@ fn guarded_pages_use_covering_counts_and_id_index_without_sorting() {
             ..Default::default()
         };
         let (where_clause, params) = entry_where_clause(&filter);
-        let (sql, page_params) = entry_page_sql(&filter, &where_clause, &params);
+        let (sql, page_params) = entry_page_sql(&filter, &where_clause, &params, false);
         let count_plan = latency_plan(
             &db,
             &format!("SELECT COUNT(*) FROM strings {where_clause}"),
@@ -1796,6 +1847,17 @@ fn test_get_entries_page_preserves_shared_originals_and_errors() {
         serde_json::to_value(&expected).unwrap()
     );
     let head = page[0].textasset_original.as_ref().unwrap();
+    // A page of one file is read by another query.
+    let of_file = EntryFilter {
+        file_path: Some(page[0].file_path.to_string_lossy().into_owned()),
+        ..filter.clone()
+    };
+    let (filtered, _) = db.get_entries_page(&of_file).unwrap();
+    assert_eq!(filtered.len(), 2);
+    for entry in &filtered {
+        let restored = entry.textasset_original.as_ref().unwrap();
+        assert_eq!(restored.text(), original);
+    }
     for entry in &page {
         let restored = entry.textasset_original.as_ref().unwrap();
         assert!(Arc::ptr_eq(head, restored));

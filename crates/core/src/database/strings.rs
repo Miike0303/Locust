@@ -119,7 +119,7 @@ impl Database {
 
     /// Return a page and its unpaginated total. Unfiltered/status-only pages
     /// count a covering index and walk the id index in one read snapshot.
-    /// Selective filters retain the window query and its empty-page count.
+    /// Selective filters and rare statuses sort only ids, then read the rows of the page.
     pub fn get_entries_page(&self, filter: &EntryFilter) -> Result<(Vec<StringEntry>, usize)> {
         let conn = lock_connection(&self.conn);
         let (where_clause, param_values) = entry_where_clause(filter);
@@ -132,13 +132,14 @@ impl Database {
         } else {
             None
         };
-        let (sql, page_params) = entry_page_sql(filter, &where_clause, &param_values);
         let mut entries = Vec::new();
         let mut total = if split {
             Some(count_filtered_entries(&conn, &where_clause, &param_values)?)
         } else {
             None
         };
+        let sort_ids = sorts_entry_ids(filter, total);
+        let (sql, page_params) = entry_page_sql(filter, &where_clause, &param_values, sort_ids);
         let mut originals = OriginalCache::new();
         {
             let mut stmt = conn.prepare(&sql)?;
@@ -1027,7 +1028,9 @@ impl Database {
     pub fn get_file_stats(&self) -> Result<Vec<FileStats>> {
         let conn = lock_connection(&self.conn);
         let mut stmt = conn.prepare_cached(
-            "SELECT file_path, status, COUNT(*) FROM strings GROUP BY file_path, status",
+            // The index on the file alone would look up the status row by row.
+            "SELECT file_path, status, COUNT(*) FROM strings NOT INDEXED
+             GROUP BY file_path, status ORDER BY file_path, status",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -1925,6 +1928,16 @@ type OriginalCache = HashMap<String, Arc<crate::models::TextAssetOriginal>>;
 
 const ENTRY_COLUMNS: &str = "id, source, translation, status, file_path, context, tags, metadata, char_limit, provider_used, created_at, translated_at, reviewed_at";
 
+/// Sorting this many ids takes a few milliseconds.
+const FEW_MATCHES: usize = 20_000;
+
+/// Walking the ids is instant for a common status, but reads the whole project
+/// for a rare one. `matches` is known only for the pages that are split.
+fn sorts_entry_ids(filter: &EntryFilter, matches: Option<usize>) -> bool {
+    !split_entry_page(filter)
+        || (filter.status.is_some() && matches.is_some_and(|matches| matches <= FEW_MATCHES))
+}
+
 fn split_entry_page(filter: &EntryFilter) -> bool {
     filter.file_path.is_none() && filter.tag.is_none() && filter.search.is_none()
 }
@@ -1933,16 +1946,23 @@ fn entry_page_sql(
     filter: &EntryFilter,
     where_clause: &str,
     params: &[Value],
+    sort_ids: bool,
 ) -> (String, Vec<Value>) {
-    let mut sql = if split_entry_page(filter) {
+    let mut sql = if !sort_ids {
         // Reuse the PRIMARY KEY index, including for status-only pages: SQLite
         // otherwise chooses the status index and sorts all matching wide rows.
         format!("SELECT {ENTRY_COLUMNS} FROM strings INDEXED BY sqlite_autoindex_strings_1 {where_clause}")
     } else {
-        format!("SELECT {ENTRY_COLUMNS}, COUNT(*) OVER () AS total FROM strings {where_clause}")
+        format!("SELECT id AS page_id, COUNT(*) OVER () AS total FROM strings {where_clause}")
     };
     let mut page_params = params.to_vec();
     append_entry_pagination(&mut sql, &mut page_params, filter);
+    if sort_ids {
+        // Sorting whole rows for every page of a big file took seconds.
+        sql = format!(
+            "SELECT {ENTRY_COLUMNS}, total FROM ({sql}) CROSS JOIN strings ON id = page_id ORDER BY page_id"
+        );
+    }
     (sql, page_params)
 }
 
