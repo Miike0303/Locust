@@ -51,6 +51,7 @@ import {
 import {
 	formatProviderOptionLabel,
 } from "../lib/providerReadiness";
+import { wholePercent } from "../lib/percent";
 import { buildSettingsPath } from "../lib/settingsNav";
 import { gameFileExtensions } from "../lib/gameSource";
 import EmptyState from "./EmptyState";
@@ -681,10 +682,7 @@ function QueueItemRow({
 }) {
 	const t = useT();
 	const Icon = statusIcons[item.status] ?? Clock;
-	const percent =
-		item.progress.total > 0
-			? Math.round((item.progress.completed / item.progress.total) * 100)
-			: 0;
+	const percent = wholePercent(item.progress.completed, item.progress.total);
 	const isActive =
 		item.status === "extracting" ||
 		item.status === "translating" ||

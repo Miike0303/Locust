@@ -102,7 +102,7 @@ function ProjectDashboard({ projectKey, gamePath }: { projectKey: string; gamePa
         </section>
         <section className={CARD} aria-labelledby="dashboard-cost">
           <h2 id="dashboard-cost" className="font-semibold">{t("dashboard.cost")}</h2>
-          <p className="text-page font-bold tabular-nums">{formatDashboardCost(stats.total_cost_usd)}</p>
+          <p className="text-page font-bold tabular-nums">{stats.cost_is_incomplete ? formatObservedCost(stats.total_cost_usd, false, t) : formatDashboardCost(stats.total_cost_usd)}</p>
           <p className="text-caption text-text-muted">{t("dashboard.lastRun")}</p>
           {lastRun ? <div className="space-y-1">
             <p className="break-words">{lastRun.provider}</p>

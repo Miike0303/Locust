@@ -198,6 +198,8 @@ export interface ProjectStats {
   total: number; pending: number; translated: number;
   reviewed: number; approved: number; error: number;
   total_cost_usd: number;
+  /** A run did not report all of its cost, so the total is a minimum. */
+  cost_is_incomplete?: boolean;
   content_epoch?: string;
   content_revision?: number;
 }

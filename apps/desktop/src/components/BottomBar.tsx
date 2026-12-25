@@ -2,6 +2,7 @@ import { formatObservedCost } from "../lib/translationCost";
 import { useQueueStore } from "../stores/queueStore";
 import { useEditorStore } from "../stores/editorStore";
 import { Loader2 } from "lucide-react";
+import { wholePercent } from "../lib/percent";
 import { useT, type TranslateFn } from "../lib/i18n";
 
 function formatEta(
@@ -27,7 +28,7 @@ export default function BottomBar() {
 	if (!progress || progress.total === 0) return null;
 	if (!isTranslating && !queueRunning) return null;
 
-	const percent = Math.round((progress.completed / progress.total) * 100);
+	const percent = wholePercent(progress.completed, progress.total);
 	const eta = formatEta(progress.startedAt, progress.completed, progress.total, t);
 
 	return (

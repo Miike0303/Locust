@@ -237,6 +237,24 @@ mod tests {
         assert_eq!((stats.total, stats.total_cost_usd), (1, 1.75));
     }
 
+    #[tokio::test]
+    async fn project_stats_tell_when_a_run_did_not_report_its_cost() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(!db.get_stats().unwrap().cost_is_incomplete);
+        for cost_is_complete in [true, false, true] {
+            let run = TranslationRun {
+                started_at: "2026-01-01T00:00:00Z".into(),
+                cost_usd: 0.5,
+                cost_is_complete,
+                ..TranslationRun::default()
+            };
+            db.record_translation_run(&run).await.unwrap();
+            let incomplete = db.get_stats().unwrap().cost_is_incomplete;
+            let runs = db.get_translation_runs().unwrap();
+            assert_eq!(incomplete, runs.iter().any(|run| !run.cost_is_complete));
+        }
+    }
+
     #[test]
     fn test_resolve_export_source_lang_does_not_materialize_ledger() {
         let db = Database::open_in_memory().unwrap();

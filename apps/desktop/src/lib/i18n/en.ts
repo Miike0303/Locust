@@ -565,6 +565,7 @@ export const en = {
   "editor.partialExtractionDetail": "This project contains a partial extraction. Previously saved lines are kept; more text may remain in these files.",
   "editor.stats": "{pending} pending · {translated} translated · {approved} approved",
   "editor.statsWithCost": "{pending} pending · {translated} translated · {approved} approved · ${cost}",
+  "editor.statsWithPartialCost": "{pending} pending · {translated} translated · {approved} approved · ≥ ${cost}",
   "editor.viewHistory": "History",
   "editor.viewHistoryTitle": "Translation run cost and tokens (Settings → History)",
   "editor.nextStepTitle": "Next workflow step",

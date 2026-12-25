@@ -1,4 +1,5 @@
 import type { FileStats, ProjectInfo, ProjectStats, StringStatus } from "./api";
+import { wholePercent } from "./percent";
 import { resolveWorkflowGuideStep, type WorkflowCheckState } from "./workflowGuide";
 
 const STATUSES: readonly StringStatus[] = ["pending", "translated", "reviewed", "approved", "error"];
@@ -11,9 +12,7 @@ export function formatDashboardCost(costUsd: number): string {
 }
 
 function donePercent(stats: Pick<ProjectStats, "total" | "translated" | "reviewed" | "approved">): number {
-  return stats.total > 0
-    ? Math.min(100, Math.round((stats.translated + stats.reviewed + stats.approved) / stats.total * 100))
-    : 0;
+  return wholePercent(stats.translated + stats.reviewed + stats.approved, stats.total);
 }
 
 function relativePath(filePath: string, gamePath: string): string {
