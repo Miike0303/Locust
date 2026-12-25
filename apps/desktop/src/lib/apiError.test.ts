@@ -233,6 +233,7 @@ assert.equal(
 );
 assert.equal(localizeApiError("404: no project open"), "No hay ningún proyecto abierto.");
 assert.equal(localizeApiError("path not found"), "No se encontró la ruta.");
+assert.equal(localizeApiError("project not found: C:\\Games\\Old"), "No se encontró la ruta: C:\\Games\\Old");
 assert.equal(
 	localizeApiError("422: format not detected"),
 	"No se pudo detectar el formato del juego.",

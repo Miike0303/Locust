@@ -9,7 +9,7 @@ import {
 import type { TranslateFn } from "../../lib/i18n";
 import ProgressBar from "../ProgressBar";
 import { patchVerificationSummary } from "../../lib/patchVerification";
-import { isHttpPatchUrl, patchSourceReady, resolvePatchSource } from "../../lib/patchSource";
+import { isHttpsPatchUrl, patchSourceReady, resolvePatchSource } from "../../lib/patchSource";
 
 interface PatchApplyTabProps {
 	t: TranslateFn;
@@ -112,7 +112,7 @@ export default function PatchApplyTab({
 					className={`w-full mt-1 p-2 border rounded bg-surface text-body text-text placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent-fg focus:border-accent-fg ${
 						urlFieldError
 							? "border-danger"
-							: zipUrl.trim() && isHttpPatchUrl(zipUrl)
+							: zipUrl.trim() && isHttpsPatchUrl(zipUrl)
 								? "border-success"
 								: "border-border"
 					}`}

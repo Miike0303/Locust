@@ -402,13 +402,15 @@ export const useQueueStore = create<QueueStore>((set, get) => ({
           addToast("warning", t("queue.toast.validationFailed", { name: result.project_name }));
         }
       } catch (err: any) {
-        if (get().cancelRequested && !(err instanceof QueueJobUnavailableError) && !jobIsMissing(err)) {
+        // Before there is a job, a 404 is about something else, such as the provider.
+        const jobLost = jobProjectKey !== null && jobIsMissing(err);
+        if (get().cancelRequested && !(err instanceof QueueJobUnavailableError) && !jobLost) {
           markCancelled();
         } else {
           const raw = err.message ?? String(err);
           updateItem({
             status: "error",
-            error: jobIsMissing(err) ? t("queue.jobOutcomeUnknown") : raw === JOB_STREAM_LOST_MESSAGE ? t(JOB_STREAM_LOST_MESSAGE) : localizeApiError(raw),
+            error: jobLost ? t("queue.jobOutcomeUnknown") : raw === JOB_STREAM_LOST_MESSAGE ? t(JOB_STREAM_LOST_MESSAGE) : localizeApiError(raw),
           });
           addLog("error", t("activity.queue.itemFailed", { name: item.projectName }), raw, "queue");
           addToast("error", t("queue.toast.itemFailed", { name: item.projectName }));

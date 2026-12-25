@@ -1083,7 +1083,7 @@ export const deleteBackup = (id: string, confirmUnverified = false): Promise<voi
 export interface PatchPathsParams {
   game_path: string;
   zip_path?: string;
-  /** http(s) URL of a patch zip — server downloads then applies/verifies. */
+  /** https URL of a patch zip — server downloads then applies/verifies. */
   zip_url?: string;
   force?: boolean;
   confirm_legacy?: boolean;

@@ -98,7 +98,7 @@ The Tauri app talks to the same core/server as the CLI. For a full in-app loop:
    (Iavra/VisuMZ): **Register … in game UI** (same as CLI `register-lang`) from the
    Inject modal.
 4. **Patch → Pack** (zip) then Apply on a clean install; or use CLI apply. Apply accepts
-   a local zip **or** an http(s) **URL** (desktop Patch modal + `locust apply --url`).
+   a local zip **or** an https **URL** (desktop Patch modal + `locust apply --url`).
 5. **Settings → Glossary** for preferred terms; **Settings → History** for past runs
    (cost / tokens / duration — same ledger as `locust stats`).
 
