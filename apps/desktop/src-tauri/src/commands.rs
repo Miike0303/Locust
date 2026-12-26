@@ -720,7 +720,7 @@ async fn preview_import_file(
     path: String,
     keep_existing: bool,
 ) -> Result<serde_json::Value, String> {
-    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let content = locust_core::export::read_catalog(Path::new(&path)).map_err(|e| e.to_string())?;
     let preview = locust_server::preview_catalog(s.clone(), format, content, keep_existing)
         .await
         .map_err(|(_, message)| message)?;
@@ -796,7 +796,7 @@ async fn apply_import_translations(
     path: String,
     allow_undeclared_language: bool,
 ) -> Result<serde_json::Value, String> {
-    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let content = locust_core::export::read_catalog(Path::new(&path)).map_err(|e| e.to_string())?;
     if content.trim().is_empty() {
         return Err("import file is empty".into());
     }
