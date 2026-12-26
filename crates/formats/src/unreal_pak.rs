@@ -55,8 +55,9 @@ pub const WRITE_VERSION_CLASSIC: u32 = 3;
 const COMPRESSION_METHOD_NAME_LEN: usize = 32;
 const COMPRESSION_METHOD_COUNT_V8: usize = 5;
 
-/// Aggregate serialized primary + secondary index byte cap.
-pub const MAX_INDEX_SIZE: u64 = 32 * 1024 * 1024;
+/// Aggregate serialized primary + secondary index byte cap. A game of 200,000 files
+/// can need more than 32 MiB.
+pub const MAX_INDEX_SIZE: u64 = 256 * 1024 * 1024;
 /// Uncompressed LocRes payload cap for a single record.
 pub const MAX_LOCRES_PAYLOAD: u64 = 64 * 1024 * 1024;
 /// Footer magic is searched in this tail window (absolute file bytes).

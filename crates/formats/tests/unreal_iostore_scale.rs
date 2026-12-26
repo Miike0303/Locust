@@ -26,9 +26,11 @@ fn set32(v: &mut [u8], at: usize, n: u32) {
 }
 impl Fixture {
     fn new(count: usize) -> Self {
-        Self::build(count, 64, "../../../Game/Content/")
+        Self::build(count, 64, "../../../Game/Content/", &[])
     }
-    fn build(count: usize, block_size: usize, mount: &str) -> Self {
+    /// `others` are the names of files that hold no text.
+    fn build(count: usize, block_size: usize, mount: &str, others: &[String]) -> Self {
+        let files = count + others.len();
         let dir = tempfile::tempdir().unwrap();
         let toc = dir.path().join("scale.utoc");
         let mut payload = Vec::new();
@@ -45,23 +47,26 @@ impl Fixture {
         for n in [u32::MAX, u32::MAX, u32::MAX, 0] {
             put32(&mut directory, n);
         }
-        put32(&mut directory, count as u32);
-        for i in 0..count {
+        put32(&mut directory, files as u32);
+        for i in 0..files {
             for n in [
                 i as u32,
-                if i + 1 < count {
+                if i + 1 < files {
                     i as u32 + 1
                 } else {
                     u32::MAX
                 },
-                i as u32,
+                i.min(count - 1) as u32,
             ] {
                 put32(&mut directory, n);
             }
         }
-        put32(&mut directory, count as u32);
+        put32(&mut directory, files as u32);
         for i in 0..count {
             string(&mut directory, &format!("resource{i:06}.locres"));
+        }
+        for name in others {
+            string(&mut directory, name);
         }
         let mut bytes = vec![0u8; 144];
         bytes[..16].copy_from_slice(b"-==--==--==--==-");
@@ -149,8 +154,18 @@ fn neutral_fixture_reads_small_resources() {
 }
 
 #[test]
+fn the_files_without_text_of_a_big_game_do_not_count() {
+    let assets: Vec<_> = (0..1100)
+        .map(|i| format!("{i}{}.uasset", "x".repeat(16_000)))
+        .collect();
+    let f = Fixture::build(2, 64, "../../../Game/Content/", &assets);
+    assert_eq!(read_index(&f.toc).unwrap().records.len(), 2);
+    assert_eq!(UnrealPlugin::new().extract(&f.toc).unwrap().len(), 2);
+}
+
+#[test]
 fn amplified_mount_is_rejected_before_expanding_all_virtual_paths() {
-    let f = Fixture::build(1100, 64, &"M".repeat(16000));
+    let f = Fixture::build(1100, 64, &"M".repeat(16000), &[]);
     let error = read_index(&f.toc)
         .err()
         .expect("mount expansion must be charged against the aggregate path budget");
@@ -163,7 +178,7 @@ fn amplified_mount_is_rejected_before_expanding_all_virtual_paths() {
 #[test]
 #[ignore = "explicit multi-block performance measurement"]
 fn measure_multiblock_resources() {
-    let f = Fixture::build(10_000, 16, "../../../Game/Content/");
+    let f = Fixture::build(10_000, 16, "../../../Game/Content/", &[]);
     let index = read_index(&f.toc).unwrap();
     let start = Instant::now();
     for record in &index.records {
