@@ -619,6 +619,23 @@ pub(crate) fn refuse_unfinished_restore(root: &Path, restoring: Option<&str>) ->
     )))
 }
 
+fn is_staged_restore(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(".locust-restore-")?.strip_suffix(".tmp"))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// The files that a killed restore was writing in this folder of the game.
+fn remove_staged_restores(dir: &Path) {
+    let Ok(items) = fs::read_dir(dir) else { return };
+    for item in items.flatten() {
+        if is_staged_restore(&item.file_name()) && item.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = fs::remove_file(item.path());
+        }
+    }
+}
+
 fn failure(message: impl Into<String>) -> LocustError {
     LocustError::BackupError(message.into())
 }
@@ -880,6 +897,7 @@ fn preview_created_outputs(
     let mut removals = BTreeMap::new();
     let mut directories = Vec::new();
     let mut compiled = Vec::new();
+    let stopped = target.join(UNFINISHED_RESTORE).is_file();
     let mut walk = WalkDir::new(target)
         .follow_links(false)
         .min_depth(1)
@@ -903,6 +921,9 @@ fn preview_created_outputs(
             .to_owned();
         if relative == Path::new(UNFINISHED_RESTORE) {
             continue; // it goes when this restore ends
+        }
+        if stopped && entry.file_type().is_file() && is_staged_restore(entry.file_name()) {
+            continue; // this restore removes it
         }
         let key = output_key(&relative);
         let meta = fs::symlink_metadata(entry.path())?;
@@ -1581,6 +1602,12 @@ impl BackupManager {
             crate::export::write_file_atomically(&mark, |file| {
                 file.write_all(backup_id.as_bytes())
             })?;
+        }
+        if started {
+            let folders: BTreeSet<_> = (inventory.keys())
+                .filter_map(|rel| destination(rel).parent().map(Path::to_path_buf))
+                .collect();
+            folders.iter().for_each(|dir| remove_staged_restores(dir));
         }
         for (rel, entry) in &inventory {
             let size = match entry {
@@ -4267,6 +4294,10 @@ mod tests {
         fs::write(game.join("one.txt"), "original").unwrap();
         let mark = game.join(UNFINISHED_RESTORE);
         fs::write(&mark, &first.id).unwrap();
+        let staged = game.join(format!(".locust-restore-{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&staged, "orig").unwrap();
+        let other = game.join(".locust-restore-notes.tmp");
+        fs::write(&other, "not Locust's").unwrap();
 
         let error = crate::project::lock_game_source(&game).err().unwrap();
         assert!(error.to_string().contains(&first.id), "{error}");
@@ -4275,11 +4306,14 @@ mod tests {
         assert_eq!(fs::read(game.join("two.txt")).unwrap(), b"dos");
 
         let preview = manager.preview_restore(&first.id).unwrap();
-        assert!(preview.kept.is_empty());
+        assert_eq!(preview.kept.len(), 1); // the other file
         assert!(mark.exists());
+        assert!(staged.exists());
         manager.restore(&first.id).unwrap();
         assert_eq!(fs::read(game.join("two.txt")).unwrap(), b"original");
         assert!(!mark.exists());
+        assert!(!staged.exists());
+        assert!(other.exists());
         crate::project::lock_game_source(&game).unwrap();
     }
 
