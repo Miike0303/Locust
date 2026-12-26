@@ -19,7 +19,7 @@ tracing-subscriber.workspace = true
 human-panic = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4"] }
-tauri = { version = "2.10.3", features = ["custom-protocol"] }
+tauri = { version = "2.11.6", features = ["custom-protocol"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-updater = "2"
