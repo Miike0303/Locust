@@ -41,7 +41,8 @@ const COMPRESSION_LZ4: u32 = 2;
 const COMPRESSION_LZ4HC: u32 = 3;
 
 pub const UNITY_FS_SIGNATURE: &str = "UnityFS";
-const MAX_UNCOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
+/// The storage is kept in memory, and a machine without room gets an error.
+const MAX_UNCOMPRESSED_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const MAX_INFO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GROWTH_HEADROOM: usize = 8 * 1024 * 1024;
 #[cfg(test)]
@@ -444,7 +445,7 @@ fn checked_resize_len(
         .and_then(|n| n.checked_add(replacement_size))
         .and_then(|n| n.checked_add(padding))
         .filter(|&n| n <= MAX_UNCOMPRESSED_BYTES)
-        .ok_or_else(|| err(label, "UnityFS rebuild exceeds 1 GiB or has invalid sizes"))
+        .ok_or_else(|| err(label, "UnityFS rebuild exceeds 4 GiB or has invalid sizes"))
 }
 
 fn storage_capacity_hint(expected: usize) -> usize {
@@ -602,7 +603,7 @@ fn parse_archive(
                 .checked_add(b.uncompressed_size as usize)
                 .filter(|&n| n <= MAX_UNCOMPRESSED_BYTES)
         })
-        .ok_or_else(|| err(label, "UnityFS storage exceeds 1 GiB"))?;
+        .ok_or_else(|| err(label, "UnityFS storage exceeds 4 GiB"))?;
     blocks
         .iter()
         .try_fold(pos, |at, b| at.checked_add(b.compressed_size as usize))
@@ -1235,6 +1236,17 @@ mod tests {
         let sf = SerializedFile::parse(got.to_vec(), "CAB-test").unwrap();
         let ta = sf.read_text_asset(1).unwrap();
         assert_eq!(ta.script, "Hello from the bundle.");
+    }
+
+    /// More than 1 GiB, as in games that keep every asset in `data.unity3d`.
+    #[test]
+    fn a_big_bundle_is_not_refused_for_its_size() {
+        let mut bytes = build_test_bundle(&[("CAB", &[0; 64])], false, 6, false, true);
+        let info = bytes.len() - 58; // hash, block count, block, node count, node
+        assert_eq!(bytes[info + 20..info + 24], 64u32.to_be_bytes());
+        bytes[info + 20..info + 24].copy_from_slice(&(1025u32 << 20).to_be_bytes());
+        let error = UnityFsArchive::parse(bytes, "big.unity3d").unwrap_err();
+        assert!(error.message.contains("uncompressed blob"), "{error}");
     }
 
     #[test]
