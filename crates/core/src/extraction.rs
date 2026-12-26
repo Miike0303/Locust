@@ -1541,9 +1541,9 @@ fn injection_relative(path: &Path, root: &Path) -> Option<PathBuf> {
     if !parts.iter().zip(&root_parts).all(|(a, b)| {
         #[cfg(windows)]
         {
-            a.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+            let fold =
+                |part: &std::path::Component| part.as_os_str().to_string_lossy().to_lowercase();
+            fold(a) == fold(b)
         }
         #[cfg(not(windows))]
         {
@@ -2126,7 +2126,14 @@ fn copy_dir_for_inject_under_lock(
             let mut input = std::fs::File::open(root.join(rel))?;
             let mut output = std::fs::File::create_new(target.join(rel))?;
             progress::copy(&mut input, &mut output)?;
-            output.set_permissions(input.metadata()?.permissions())?;
+            let permissions = input.metadata()?.permissions();
+            let read_only = permissions.readonly();
+            output.set_permissions(permissions)?;
+            drop(output);
+            if read_only {
+                // A game copied from a disc. The plugin has to write here.
+                crate::injection_transaction::make_writable(&target.join(rel))?;
+            }
             Ok(())
         },
     )?;
@@ -2873,6 +2880,33 @@ mod tests {
         copy_dir_for_inject(&original, &nested).unwrap();
         assert!(nested.join("movie.mp4").is_file());
         assert!(!nested.join("new-output").exists());
+    }
+
+    #[test]
+    fn a_read_only_file_of_the_game_can_be_written_in_the_copy() {
+        let base = tempfile::tempdir().unwrap();
+        let original = base.path().join("original");
+        let copy = base.path().join("copy");
+        fs::create_dir(&original).unwrap();
+        let script = original.join("script.txt");
+        fs::write(&script, "original").unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&script, permissions).unwrap();
+        copy_dir_for_inject(&original, &copy).unwrap();
+        fs::write(copy.join("script.txt"), "translated").unwrap();
+        assert!(fs::metadata(&script).unwrap().permissions().readonly());
+        assert_eq!(fs::read_to_string(&script).unwrap(), "original");
+        crate::injection_transaction::make_writable(&script).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_typed_in_another_letter_case_is_the_same_folder() {
+        let file = Path::new(r"C:\Juegos\ÉTÉ\data\Map001.json");
+        let found = injection_relative(file, Path::new(r"\\?\C:\juegos\Été"));
+        assert_eq!(found.unwrap(), Path::new(r"data\Map001.json"));
+        assert!(injection_relative(file, Path::new(r"C:\Juegos\Ete")).is_none());
     }
 
     #[test]
