@@ -480,3 +480,34 @@ fn w4_08_cli_fresh_pivot_uses_explicit_pair_without_run_or_config() {
         "日本語"
     );
 }
+
+/// Without a run, the project language is the one of Settings: an English game
+/// counts as Japanese.
+#[test]
+fn a_refused_source_language_names_the_option_that_sets_it() {
+    let fixture = Fixture::new();
+    std::fs::write(&fixture.catalog, fixture.write("xliff", "en", "es")).unwrap();
+    let import = |flags: &[&str]| {
+        fixture
+            .command()
+            .arg("import")
+            .arg(&fixture.project)
+            .args(["-f", "xliff", "-l", "es", "-i"])
+            .arg(&fixture.catalog)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let refused = import(&[]);
+    let message = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(!refused.status.success());
+    assert!(message.contains("pass --source-lang"), "{message}");
+    let imported = import(&["--source-lang", "en"]);
+    assert!(imported.status.success(), "{imported:?}");
+
+    // A recorded language is not an assumption.
+    fixture.record_pair("ja", "es");
+    let message = String::from_utf8_lossy(&import(&[]).stderr).into_owned();
+    assert!(message.contains("does not match project source language 'ja'"));
+    assert!(!message.contains("pass --source-lang"), "{message}");
+}

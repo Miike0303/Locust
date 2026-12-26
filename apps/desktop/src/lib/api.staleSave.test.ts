@@ -172,3 +172,34 @@ for (const tauri of [true, false]) {
     h.response = undefined;
   });
 }
+
+test("HTTP changes name the project of this tab, so the server refuses them in another", async () => {
+  h.setTauri(false); h.reject = false; h.response = { applied: 0, imported: 0 };
+  const sent: [string, string | null][] = [];
+  const answer = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    sent.push([String(url).split("/api")[1], new Headers(init?.headers).get("X-Locust-Database")]);
+    return answer(url, init);
+  };
+  const project = { path: "/game", format_id: "f", name: "game", database_path: "C:\\juegos\\año.db" };
+  useProjectStore.getState().setProject(project);
+  try {
+    await api.patchString("row", { translation: "draft" });
+    await api.batchPatchStrings([], "manual");
+    await api.importPo("");
+    await api.setValidationIssueIgnored(1, true);
+    await api.startTranslation({ provider_id: "mock", options: {} } as any);
+    await api.getStringHistory("row");
+    await api.patchStatus({ game_path: "/game" });
+    const mine = "C%3A%5Cjuegos%5Ca%C3%B1o.db";
+    assert.deepEqual(sent, [
+      ["/strings/row", mine], ["/strings/batch", mine], ["/import/po", mine],
+      ["/validation/issues/1", mine], ["/translate/start", mine],
+      ["/strings/row/history", null], ["/patch/status", null],
+    ]);
+  } finally {
+    globalThis.fetch = answer;
+    useProjectStore.getState().clearProject();
+    h.response = undefined;
+  }
+});

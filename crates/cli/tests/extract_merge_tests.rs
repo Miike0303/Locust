@@ -77,6 +77,7 @@ const EXTRACT_COUNT_ROWS: &[&str] = &[
     "Source changed (reset to pending)",
     "Removed",
     "Translations preserved",
+    "Translations kept for review",
     "Translations lost",
 ];
 
@@ -441,7 +442,8 @@ async fn cli_extract_dry_run_previews_lost_translations_without_writing() {
     assert!(dry.contains("Dry run: nothing was written"), "{dry}");
     assert_eq!(summary_count(&dry, "Source changed (reset to pending)"), 1);
     assert_eq!(summary_count(&dry, "Removed"), 1);
-    assert_eq!(summary_count(&dry, "Translations lost"), 1);
+    assert_eq!(summary_count(&dry, "Translations kept for review"), 1);
+    assert_eq!(summary_count(&dry, "Translations lost"), 0);
 
     let db = Database::open(&project).unwrap();
     let still = db.get_entry(&changed.id).unwrap().unwrap();

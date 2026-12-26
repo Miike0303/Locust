@@ -5,7 +5,7 @@ use axum::Json;
 use locust_core::database::TRANSLATED_ELSEWHERE_MESSAGE;
 use locust_core::models::ProgressEvent;
 use locust_core::translation::{
-    run_fallback_chain, unique_provider_chain, TranslationOptionsRequest,
+    run_fallback_chain, settings_cost_limit, unique_provider_chain, TranslationOptionsRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -59,6 +59,7 @@ pub(crate) async fn translate_estimate(
     let options = req.options.resolve(
         &req.provider_id,
         state.config.read().await.default_batch_size,
+        None, // an estimate spends nothing
     );
     // Registry::get clones the Arc. Never retain its read lock across provider awaits.
     let provider = state
@@ -116,17 +117,25 @@ pub async fn spawn_translation_job(
     if state.current_project.read().await.is_none() {
         return Err("no project open".into());
     }
+    let chain = unique_provider_chain(provider_id.as_str(), fallback_provider_ids.as_deref());
+    let (batch_size, cost_limit) = {
+        let config = state.config.read().await;
+        (config.default_batch_size, config.default_cost_limit)
+    };
+    let cost_limit = {
+        let reg = state.provider_registry.read().await;
+        let providers: Vec<_> = chain.iter().filter_map(|id| reg.get(id)).collect();
+        settings_cost_limit(&providers, cost_limit)
+    };
     let options = options
         .into()
-        .resolve(&provider_id, state.config.read().await.default_batch_size)
+        .resolve(&provider_id, batch_size, cost_limit)
         .capture_scope(&state.db)
         .map_err(|e| e.to_string())?;
     let reg = state.provider_registry.read().await;
     if reg.get(&provider_id).is_none() {
         return Err("provider not found".into());
     }
-
-    let chain = unique_provider_chain(provider_id.as_str(), fallback_provider_ids.as_deref());
 
     let mut resolve_map: std::collections::HashMap<
         String,
@@ -491,6 +500,94 @@ mod tests {
             .unwrap()
             .translation
             .is_none());
+    }
+
+    /// Costs one dollar for each request.
+    struct PaidProvider {
+        id: &'static str,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl locust_core::translation::TranslationProvider for PaidProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn name(&self) -> &str {
+            "Paid fixture"
+        }
+        fn is_free(&self) -> bool {
+            false
+        }
+        fn requires_api_key(&self) -> bool {
+            true
+        }
+        async fn translate(
+            &self,
+            requests: &[locust_core::models::TranslationRequest],
+        ) -> locust_core::Result<Vec<locust_core::models::TranslationResult>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(requests
+                .iter()
+                .map(|r| locust_core::models::TranslationResult {
+                    entry_id: r.entry_id.clone(),
+                    translation: format!("Traducido {}", r.source),
+                    detected_source_lang: None,
+                    provider: self.id().into(),
+                    tokens_used: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_usd: Some(1.0),
+                })
+                .collect())
+        }
+        async fn estimate_cost(&self, _: usize, _: &str) -> Option<f64> {
+            Some(1.0)
+        }
+        async fn health_check(&self) -> locust_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_without_a_limit_of_its_own_keeps_the_one_of_settings() {
+        // A subscription has no price for each request: the limit would stop it.
+        for (id, limit, calls) in [
+            ("paid-fixture", None, 0),
+            ("paid-fixture", Some(serde_json::Value::Null), 1),
+            ("paid-fixture", Some(2.into()), 1),
+            ("grok-sub", None, 1),
+        ] {
+            let (url, _server, state) = setup_with_state().await;
+            mark_project_open(&state).await;
+            let entry = StringEntry::new("e0", "Hello", "intro.json".into());
+            state.db.save_entries(&[entry]).unwrap();
+            state.config.write().await.default_cost_limit = Some(0.5);
+            let provider = Arc::new(PaidProvider {
+                id,
+                calls: Default::default(),
+            });
+            let mut registry = locust_core::translation::ProviderRegistry::new();
+            registry.register(provider.clone());
+            *state.provider_registry.write().await = registry;
+            let mut options = serde_json::json!({
+                "source_lang": "en", "target_lang": "es",
+                "use_glossary": false, "use_memory": false, "skip_approved": true
+            });
+            if let Some(limit) = &limit {
+                options["cost_limit_usd"] = limit.clone();
+            }
+            let response = client()
+                .post(format!("{url}/api/translate/start"))
+                .json(&serde_json::json!({"provider_id": id, "options": options}))
+                .send()
+                .await
+                .unwrap();
+            let body: serde_json::Value = response.json().await.unwrap();
+            let receipt = scoped_terminal(&state, body["job_id"].as_str().unwrap()).await;
+            let made = provider.calls.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(made, calls, "{id} {limit:?}: {receipt}");
+        }
     }
 
     #[tokio::test]
@@ -1211,7 +1308,7 @@ mod tests {
                     serde_json::json!({"provider_id": provider, "options": options}),
                 )
                 .unwrap();
-                let resolved = params.options.resolve(&params.provider_id, None);
+                let resolved = params.options.resolve(&params.provider_id, None, None);
                 assert_eq!(
                     (
                         resolved.batch_size,

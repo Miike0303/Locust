@@ -22,6 +22,24 @@ impl RecordedBackup {
     }
 }
 
+/// Point the rows of `file` at `renamed`.
+fn rename_file(tx: &rusqlite::Transaction<'_>, file: &str, renamed: &Path) -> Result<()> {
+    let renamed = renamed.to_string_lossy();
+    tx.execute(
+        "UPDATE strings SET file_path = ?1 WHERE file_path = ?2",
+        params![renamed, file],
+    )?;
+    // Unity rows name their file a second time.
+    tx.execute(
+        "UPDATE strings
+         SET metadata = json_set(metadata, '$.unity_identity.physical_path', ?1)
+         WHERE file_path = ?2
+           AND json_type(metadata, '$.unity_identity.physical_path') = 'text'",
+        params![renamed.replace('\\', "/"), renamed],
+    )?;
+    Ok(())
+}
+
 impl Database {
     /// Backfill existing provenance when a project is opened or switched in.
     pub(super) fn index_backup_references(&self) -> Result<()> {
@@ -195,6 +213,38 @@ impl Database {
         Ok(())
     }
 
+    /// Name the files of the rows by their whole path, when their relative one leads
+    /// from the current folder into `game`. For Unity, which finds saved rows by it.
+    pub fn make_paths_absolute(&self, game: &Path) -> Result<()> {
+        let folder = match game.parent() {
+            Some(parent) if game.is_file() => parent,
+            _ => game,
+        };
+        let conn = lock_connection(&self.conn);
+        let tx = write_transaction(&conn)?;
+        let files = tx
+            .prepare("SELECT DISTINCT file_path FROM strings")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        for file in files {
+            let path = Path::new(&file);
+            if is_absolute_anywhere(path) {
+                continue;
+            }
+            // The rows of a bundle name a file inside it.
+            let Some(real) = path.ancestors().find(|real| real.is_file()) else {
+                continue;
+            };
+            let mut absolute = crate::extraction::whole_path(real)?;
+            absolute.extend(path.components().skip(real.components().count()));
+            if rel_under_root(&absolute, folder).is_some() {
+                rename_file(&tx, &file, &absolute)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn relocate(&self, from: &Path, to: &Path, recordings: bool) -> Result<()> {
         let conn = lock_connection(&self.conn);
         let tx = write_transaction(&conn)?;
@@ -217,19 +267,7 @@ impl Database {
             }
             if let Some(relative) = rel_under_recorded_root(Path::new(&file), from) {
                 let moved = to.join(relative.split('/').collect::<PathBuf>());
-                let moved = moved.to_string_lossy();
-                tx.execute(
-                    "UPDATE strings SET file_path = ?1 WHERE file_path = ?2",
-                    params![moved, file],
-                )?;
-                // Unity rows name their file a second time.
-                tx.execute(
-                    "UPDATE strings
-                     SET metadata = json_set(metadata, '$.unity_identity.physical_path', ?1)
-                     WHERE file_path = ?2
-                       AND json_type(metadata, '$.unity_identity.physical_path') = 'text'",
-                    params![moved.replace('\\', "/"), moved],
-                )?;
+                rename_file(&tx, &file, &moved)?;
             }
         }
         tx.commit()?;

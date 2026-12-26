@@ -193,10 +193,16 @@ fn killed_marker_writer_leaves_a_complete_discoverable_generation() {
                 child.0.try_wait().unwrap().is_none(),
                 "writer ended before interruption"
             );
-            let value: serde_json::Value =
-                serde_json::from_slice(&fs::read(store.journal_path()).unwrap()).unwrap();
-            if value["generation"].as_u64().unwrap() >= 3 {
-                break;
+            // One run on Windows got "not found" here, once, with the writer alive.
+            let marker = match fs::read(store.journal_path()) {
+                Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::NotFound => None,
+                marker => Some(marker.unwrap()),
+            };
+            if let Some(marker) = marker {
+                let value: serde_json::Value = serde_json::from_slice(&marker).unwrap();
+                if value["generation"].as_u64().unwrap() >= 3 {
+                    break;
+                }
             }
             assert!(Instant::now() < deadline, "writer did not publish progress");
             thread::sleep(Duration::from_millis(5));

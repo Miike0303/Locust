@@ -480,7 +480,7 @@ fn append_text(
 pub fn tmx_units_for_batch(units: &[TmxUnit]) -> (Vec<ImportedTranslation>, usize) {
     let updates: Vec<_> = units
         .iter()
-        .filter(|u| !u.needs_review && !u.target.is_empty())
+        .filter(|u| !u.needs_review && !super::blank_target(&u.source, &u.target))
         .map(|u| ImportedTranslation {
             id: u.id.clone(),
             source: u.source.clone(),

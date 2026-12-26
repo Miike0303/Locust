@@ -55,27 +55,6 @@ use locust_formats::{default_registry, godot_pck, unreal_locres};
 #[path = "support/unity_fixture.rs"]
 mod unity_fixture;
 
-const PLUGINS: &[&str] = &[
-    "godot-dialogic",
-    "rpgmaker-mv",
-    "rpgmaker-vxa",
-    "renpy",
-    "wolf-rpg",
-    "sugarcube",
-    "unreal",
-    "unity",
-    "html-game",
-    "qsp",
-    "tyrano",
-    "kirikiri",
-    "kirikiri-scn",
-    "yuris",
-    "nscripter",
-    "liarsoft",
-    "gswin",
-    "vntextpatch",
-];
-
 type Snapshot = BTreeMap<PathBuf, Vec<u8>>;
 
 fn snapshot(root: &Path) -> Snapshot {
@@ -395,7 +374,7 @@ fn liar_xfl(text: &str) -> Vec<u8> {
     script.extend(offsets);
     script.extend(pool);
 
-    let mut archive = b"LB ".to_vec();
+    let mut archive = b"LB\x01\0".to_vec();
     archive.extend_from_slice(&40u32.to_le_bytes());
     archive.extend_from_slice(&1u32.to_le_bytes());
     let mut name = [0u8; 32];
@@ -732,7 +711,9 @@ macro_rules! matrix {
             #[test]
             fn translations_survive_a_move() { super::moved_game($id); }
         }
-    )+ };
+    )+
+        const PLUGINS: &[&str] = &[$($id),+];
+    };
 }
 
 matrix! {
@@ -749,25 +730,9 @@ matrix! {
     tyrano => "tyrano",
     kirikiri => "kirikiri",
     kirikiri_scn => "kirikiri-scn",
+    yuris => "yuris",
     nscripter => "nscripter",
     liarsoft => "liarsoft",
     gswin => "gswin",
     vntextpatch => "vntextpatch",
-}
-
-mod yuris {
-    #[test]
-    fn identity_bytes() {
-        super::identity("yuris");
-    }
-
-    #[test]
-    fn single_edit_isolation() {
-        super::single_edit("yuris");
-    }
-
-    #[test]
-    fn translations_survive_a_move() {
-        super::moved_game("yuris");
-    }
 }

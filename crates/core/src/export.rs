@@ -1229,12 +1229,30 @@ fn parse_import_tmx(content: &str, project: &ImportLanguagePair) -> Result<Parse
     })
 }
 
+/// A segment of only spaces is not a translation, unless its source is one too.
+pub(crate) fn blank_target(source: &str, target: &str) -> bool {
+    target.is_empty() || (target.trim().is_empty() && !source.trim().is_empty())
+}
+
+/// The text of a catalog file. The error names the file and says when it is not UTF-8.
+pub fn read_catalog(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        LocustError::Other(anyhow::anyhow!("cannot read {}: {error}", path.display()))
+    })?;
+    String::from_utf8(bytes).map_err(|_| {
+        LocustError::Other(anyhow::anyhow!(
+            "{} is not UTF-8 text; save it as UTF-8 and import it again",
+            path.display()
+        ))
+    })
+}
+
 /// Empty msgstr / missing id / fuzzy count toward `skipped`; the database checks source identity.
 pub fn po_entries_for_batch(entries: &[PoEntry]) -> (Vec<ImportedTranslation>, usize) {
     let mut skipped = 0usize;
     let mut updates = Vec::with_capacity(entries.len());
     for pe in entries {
-        if pe.fuzzy || pe.translation.is_empty() {
+        if pe.fuzzy || blank_target(&pe.source, &pe.translation) {
             skipped += 1;
             continue;
         }
@@ -1262,7 +1280,7 @@ pub fn xliff_units_for_batch(units: &[XliffUnit]) -> (Vec<ImportedTranslation>, 
             .target_state
             .as_deref()
             .is_some_and(|state| state == "new" || state.starts_with("needs-"));
-        if unit.target.is_empty() || unfinished {
+        if blank_target(&unit.source, &unit.target) || unfinished {
             skipped += 1;
             continue;
         }
@@ -2708,6 +2726,40 @@ msgstr "Hola"
             assert_eq!(marked.languages.source, plain.languages.source, "{format}");
             assert_eq!(marked.languages.target, plain.languages.target, "{format}");
         }
+    }
+
+    #[test]
+    fn a_target_of_only_spaces_does_not_replace_a_translation() {
+        for (source, target, taken) in [("Attack", " \t", 0), (" ", " ", 1), ("Attack", " a", 1)] {
+            let mut entry = StringEntry::new("a", source, std::path::PathBuf::from("a.txt"));
+            entry.translation = Some(target.into());
+            entry.status = StringStatus::Approved;
+            let entries = [entry];
+            let po = import_po(&export_po(&entries, "en", "es")).unwrap();
+            assert_eq!(po_entries_for_batch(&po).0.len(), taken, "{source:?} PO");
+            let units = import_xliff(&export_xliff(&entries, "en", "es")).unwrap();
+            assert_eq!(
+                xliff_units_for_batch(&units).0.len(),
+                taken,
+                "{source:?} XLIFF"
+            );
+            let tmx = export_tmx(&entries, "en", "es").unwrap();
+            let units = import_tmx(&tmx, "en", "es").unwrap();
+            assert_eq!(tmx_units_for_batch(&units).0.len(), taken, "{source:?} TMX");
+        }
+    }
+
+    #[test]
+    fn a_catalog_that_is_not_utf8_is_named_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("es.po");
+        std::fs::write(&path, b"\xff\xfem\0s\0g\0").unwrap();
+        let error = read_catalog(&path).unwrap_err().to_string();
+        assert!(error.contains("es.po is not UTF-8 text"), "{error}");
+        std::fs::write(&path, "msgid").unwrap();
+        assert_eq!(read_catalog(&path).unwrap(), "msgid");
+        let error = read_catalog(&dir.path().join("gone.po")).unwrap_err();
+        assert!(error.to_string().contains("gone.po"), "{error}");
     }
 
     #[test]

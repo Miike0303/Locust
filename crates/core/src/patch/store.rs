@@ -104,6 +104,36 @@ impl PatchStore {
         Ok(PatchStatus::NotPatched)
     }
 
+    /// A file with text of the game that still has the content of the installed patch,
+    /// or that an interrupted installation was going to write.
+    pub fn patched_file(&self, has_text: impl Fn(&Path) -> bool) -> Result<Option<String>> {
+        let has_text = |path: &String| has_text(Path::new(path));
+        let receipt = match self.status()? {
+            PatchStatus::Patched(receipt) => receipt,
+            PatchStatus::Interrupted(journal) => {
+                let plan = journal.plan;
+                let replaced = plan.replaced.into_iter().map(|file| file.path);
+                let added = plan.added.into_iter().map(|file| file.path);
+                return Ok(replaced.chain(added).find(has_text));
+            }
+            PatchStatus::NotPatched | PatchStatus::Unknown => return Ok(None),
+        };
+        let replaced = receipt.replaced.iter();
+        let replaced = replaced.map(|file| (&file.path, &file.patched_sha256));
+        let added = receipt.added.iter();
+        let added = added.map(|file| (&file.path, &file.patched_sha256));
+        for (path, patched) in replaced.chain(added) {
+            if !has_text(path) {
+                continue;
+            }
+            let live = self.game_root.join(safe_stored_rel(path)?);
+            if sha256_path(&live).is_ok_and(|hash| hash == *patched) {
+                return Ok(Some(path.clone()));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn read_receipt(&self) -> Result<Option<Receipt>> {
         let p = self.receipt_path();
         if !p.is_file() || self.undo_finished() {

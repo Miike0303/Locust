@@ -76,4 +76,20 @@ pub fn default_registry() -> FormatRegistry {
 }
 
 #[cfg(test)]
+mod tests {
+    #[test]
+    fn each_format_has_a_description_in_both_languages_of_the_app() {
+        for catalog in [
+            include_str!("../../../apps/desktop/src/lib/i18n/en.ts"),
+            include_str!("../../../apps/desktop/src/lib/i18n/es.ts"),
+        ] {
+            for format in super::default_registry().list() {
+                let key = format!("\"format.desc.{}\":", format.id);
+                assert!(catalog.contains(&key), "missing {key}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod recovery_discovery_tests;

@@ -332,7 +332,7 @@ export default function InjectModal({
 				format_id: project.format_id,
 				mode: isDirect ? undefined : mode,
 				languages: selectedLangs,
-				output_dir: isDirect ? undefined : outputDir.trim() || undefined,
+				output_dir: mode === "replace" ? outputDir.trim() || undefined : undefined,
 				direct: isDirect,
 				...(mode === "replace" ? { require_binary_slot_fit: true } : {}),
 			});

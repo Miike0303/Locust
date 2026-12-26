@@ -8,7 +8,7 @@ import ts from "typescript";
 import { en } from "./en.ts";
 import { es } from "./es.ts";
 import { setLocale, t, translate } from "./index.ts";
-import { formatDescriptionKey, KNOWN_FORMAT_IDS } from "../formatDescriptions.ts";
+import { formatDescriptionKey } from "../formatDescriptions.ts";
 import { projectOpenMergeNotice } from "../projectOpenMerge.ts";
 
 const enKeys = Object.keys(en).sort();
@@ -98,10 +98,11 @@ assert.equal(
   "5 items",
 );
 
-// Format cards: translated user-facing descriptions, no developer notes.
-for (const id of KNOWN_FORMAT_IDS) {
+// Format cards: translated user-facing descriptions, no developer notes. A test of
+// crates/formats checks that each registered format has one.
+for (const id of Object.keys(en).filter(key => key.startsWith("format.desc.")).map(key => key.slice("format.desc.".length))) {
   const key = formatDescriptionKey(id);
-  assert.ok(key, `missing format.desc.${id}`);
+  assert.ok(key, id);
   for (const locale of ["en", "es"] as const) {
     const text = translate(locale === "en" ? en : es, locale, key);
     assert.ok(text.length > 0 && text !== key, `${locale} ${id}`);
@@ -289,9 +290,8 @@ test("each page keeps one name for Speakers and QA", () => {
   assert.equal(en["qa.run"], "Run validation", "the action keeps its name");
 });
 
-test("S31 wording keeps placeholders identical between languages", () => {
-  const keys = enKeys.filter(key => /^(recovery|pivot|activity\.pivot|fastWorkflow|estimate|export|detail|fontPatch|settings\.field)\./.test(key)) as (keyof typeof en)[];
-  for (const key of keys) assert.deepEqual(placeholderSet(es[key]), placeholderSet(en[key]), key);
+test("every text keeps the same placeholders in both languages", () => {
+  for (const key of enKeys as (keyof typeof en)[]) assert.deepEqual(placeholderSet(es[key]), placeholderSet(en[key]), key);
 });
 
 test("Rule95 publishing strings have catalog and placeholder parity", () => {

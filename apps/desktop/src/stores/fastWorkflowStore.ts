@@ -4,7 +4,7 @@ import {
   openProjectDb, patchPack, patchStatus, patchVerify, runPivot, startTranslation, validate, validationKindLabel,
   type ProjectInfo, type ProgressEventCompleted,
 } from "../lib/api";
-import { ApiError, isCopyRefusal, isGameRefusal, isPackRefusal } from "../lib/apiError";
+import { ApiError, isGameRefusal } from "../lib/apiError";
 import {
   canResumeFastWorkflow, createFastWorkflowReceipt, readFastWorkflowReceipt,
   hasUncertainWorkflowWrite, runFastWorkflow, writeFastWorkflowReceipt,
@@ -46,8 +46,10 @@ const failure = (key: string): Error => new Error(`fastWorkflow.${key}`);
 const abortError = (): Error => Object.assign(new Error("fastWorkflow.cancelled"), { name: "AbortError" });
 const stageResult = (receipt: FastWorkflowReceipt, id: FastWorkflowStageId) =>
   receipt.stages.find(stage => stage.id === id)?.result;
-const samePath = (a: string, b: string): boolean =>
-  a.replace(/\\/g, "/").replace(/\/$/, "") === b.replace(/\\/g, "/").replace(/\/$/, "");
+/** The backend answers with both spellings of a Windows path, plain and \\?\. */
+const plainPath = (path: string): string =>
+  path.replace(/\\/g, "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "").replace(/\/$/, "");
+const samePath = (a: string, b: string): boolean => plainPath(a) === plainPath(b);
 
 /** Every request rechecks the current identity, including after awaited reads. */
 function assertScope(receipt: FastWorkflowReceipt): ProjectInfo {
@@ -369,11 +371,18 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
       const before = await getInjectionStatus(receipt.project.path);
       assertScope(receipt);
       if (before.pending || !before.applied) throw failure("reconcileBlocked");
-      context.checkpoint({ injectionIds: before.applied.map(item => item.transaction_id) });
+      const injectionIds = before.applied.map(item => item.transaction_id);
+      context.checkpoint({ injectionIds });
       assertNotCancelled(context);
       assertScope(receipt);
-      context.checkpoint({ writeStarted: true });
       const isCopy = options.injectMode === "replace";
+      // A copy never replaces a folder, so a second try cannot damage the first one.
+      context.checkpoint({ writeStarted: !isCopy });
+      // The backend undoes an injection that fails. If one is still running, it refuses another.
+      const unlockUntouchedGame = async () => {
+        const { pending, applied } = await getInjectionStatus(receipt.project.path);
+        if (!pending && applied?.every(item => injectionIds.includes(item.transaction_id))) context.checkpoint({ writeStarted: false });
+      };
       let ended = false;
       const cancelInjection = async () => {
         // It may not have begun yet. Too late, it goes on and its result counts.
@@ -386,12 +395,11 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
         project_path: receipt.project.path, format_id: receipt.project.format_id,
         mode: options.injectMode === "direct" ? undefined : options.injectMode,
         direct: options.injectMode === "direct", languages: [options.targetLang],
-        output_dir: options.injectMode === "direct" ? undefined : options.outputDir.trim() || undefined,
-        ...(isCopy ? { require_binary_slot_fit: true } : {}),
-      }).catch((error: unknown) => {
+        ...(isCopy ? { output_dir: options.outputDir.trim() || undefined, require_binary_slot_fit: true } : {}),
+      }).catch(async (error: unknown) => {
         const cancelled = error instanceof ApiError && error.key === "api.error.injectionCancelled";
-        const refused = isCopy ? isCopyRefusal(error) : isGameRefusal(error);
-        if (cancelled || refused) context.checkpoint({ writeStarted: false });
+        if (cancelled || isGameRefusal(error)) context.checkpoint({ writeStarted: false });
+        else await unlockUntouchedGame().catch(() => {});
         throw error;
       }).finally(() => {
         ended = true;
@@ -401,17 +409,15 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
       const reportedRoot = report.injected_roots?.[options.targetLang];
       // Preserve the response before optional postflight reads can fail.
       context.checkpoint({ backupId, injectedRoot: reportedRoot });
+      const outcome = classifyInjectReport(report);
       const refused = report.languages_failed?.[0];
-      if (refused && !report.languages_processed.length) {
-        // The original is untouched and an incomplete copy was removed.
-        if (isCopy || isGameRefusal(new ApiError(refused[1]))) {
-          context.checkpoint({ writeStarted: false });
-          throw new Error(refused[1]);
-        }
-      }
-      if (classifyInjectReport(report) !== "success") throw failure("injectionFailed");
+      if (refused && isGameRefusal(new ApiError(refused[1]))) context.checkpoint({ writeStarted: false });
+      else if (outcome !== "success") await unlockUntouchedGame().catch(() => {});
+      if (refused && !report.languages_processed.length) throw new Error(refused[1]);
+      // "unchanged": the game already has every text, from an earlier injection.
+      if (outcome !== "success" && outcome !== "unchanged") throw failure("injectionFailed");
       const { root } = await recordingOf(receipt);
-      if (reportedRoot && !samePath(reportedRoot, root)) throw failure("reconcileBlocked");
+      if (!samePath(reportedRoot ?? before.game_root, root)) throw failure("reconcileBlocked");
       return { injectedRoot: root, backupId };
     }
     context.checkpoint({ writeStarted: false });
@@ -429,7 +435,8 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
         // Without the hashes of the originals a clean game refuses the patch.
         : originals ? { pristine: true } : {}),
     }).catch((error: unknown) => {
-      if (isPackRefusal(error)) context.checkpoint({ writeStarted: false });
+      // It only reads the game, and the file gets its name when it is complete.
+      context.checkpoint({ writeStarted: false });
       throw error;
     });
     context.checkpoint({ outputPath: report.output_path, patchId: report.patch_id });
@@ -445,6 +452,15 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
     const saved = stageResult(receipt, stage);
     // Explicit preflight intent proves that this executor never dispatched a write.
     if (saved?.writeStarted === false) return { outcome: "retry" };
+    const retryInjection = async () => {
+      // The runner compares the texts with the checked ones only when no write was sent.
+      const { fingerprint } = await readContentRevision(receipt);
+      if (stageResult(receipt, "validate")?.contentRevision?.fingerprint === fingerprint) return { outcome: "retry" as const };
+      context.checkpoint({ writeStarted: false });
+      throw failure("contentChanged");
+    };
+    // A copy that exists is refused, never replaced.
+    if (stage === "inject" && receipt.options.injectMode === "replace") return retryInjection();
     const root = stage === "pack" ? stageResult(receipt, "inject")?.injectedRoot : receipt.project.path;
     if (!root) return { outcome: "blocked" };
     assertScope(receipt);
@@ -455,12 +471,12 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
     if (injectionStatus.pending || status.injection_pending || status.status === "interrupted" || status.status === "unknown") {
       return { outcome: "blocked" };
     }
-    const { root: recordedRoot } = await recordingOf(receipt);
     if (stage === "inject") {
-      // Replace has no committed transaction journal. Its interrupted output
-      // cannot be attributed safely, so retain it for inspection.
-      if (receipt.options.injectMode === "replace" || !saved?.injectionIds || !injectionStatus.applied) return { outcome: "blocked" };
+      if (!saved?.injectionIds || !injectionStatus.applied) return { outcome: "blocked" };
       const fresh = injectionStatus.applied.filter(item => !saved.injectionIds!.includes(item.transaction_id));
+      // It was undone, or it had nothing to change.
+      if (!fresh.length) return retryInjection();
+      const { root: recordedRoot } = await recordingOf(receipt);
       const startedAt = receipt.stages.find(item => item.id === "inject")?.startedAt ?? Infinity;
       const appliedAt = fresh.length === 1 && fresh[0].applied_at ? Date.parse(fresh[0].applied_at) : NaN;
       if (fresh.length !== 1 || fresh[0].mode !== receipt.options.injectMode ||
@@ -469,12 +485,14 @@ export const fastWorkflowAdapter: FastWorkflowAdapter = {
         !samePath(recordedRoot, injectionStatus.game_root)) return { outcome: "blocked" };
       return { outcome: "done", result: { ...saved, injectedRoot: recordedRoot } };
     }
+    const { root: recordedRoot } = await recordingOf(receipt);
     if (stage !== "pack" || !saved?.outputPath || !samePath(root, recordedRoot)) return { outcome: "blocked" };
     assertScope(receipt);
     // ZIP application status cannot establish pack completion. Verify the exact
-    // owned destination and its manifest instead; never retry an unknown pack.
-    const verified = await patchVerify({ game_path: root, zip_path: saved.outputPath });
+    // owned destination and its manifest instead: the patch of another run stays.
+    const verified = await patchVerify({ game_path: root, zip_path: saved.outputPath }).catch(() => null);
     assertScope(receipt);
+    if (!verified) return { outcome: "retry" }; // no whole patch there
     const manifest = verified.manifest as Record<string, unknown> | null;
     const startedAt = receipt.stages.find(item => item.id === "pack")?.startedAt ?? Infinity;
     const createdAt = typeof manifest?.created_at === "string" ? Date.parse(manifest.created_at) : NaN;

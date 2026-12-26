@@ -209,7 +209,7 @@ async fn exercise_all_modes(row: StringEntry, expected: &str, refused: bool) {
                         OutputMode::Replace
                     },
                     vec!["es".into()],
-                    Some(output.clone()),
+                    (mode != "add").then(|| output.clone()),
                     tx,
                 )
                 .await;

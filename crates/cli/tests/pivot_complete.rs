@@ -176,3 +176,23 @@ fn pivot_default_still_allows_partial_and_pending_nonempty_translations() {
     assert_eq!(rows[1].source, "Retained English");
     assert_eq!(snapshot(&project), before);
 }
+
+#[tokio::test]
+async fn the_suggested_command_names_the_language_of_the_pivot() {
+    let (root, project) = fixture(&[translated("id", "Hello", "Hola")]);
+    Database::open(&project)
+        .unwrap()
+        .record_translation_run(&locust_core::database::TranslationRun {
+            source_lang: "en".into(),
+            target_lang: "es".into(),
+            strings_translated: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let output = root.path().join("output.db");
+    pivot_command(&project, &output, false)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("-s es -t fr"));
+}

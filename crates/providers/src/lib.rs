@@ -220,22 +220,18 @@ pub fn default_registry(config: &AppConfig) -> ProviderRegistry {
 
     // Any other config entry with a base_url is treated as a custom
     // OpenAI-compatible endpoint (vLLM, OpenRouter, self-hosted, ...).
-    const KNOWN_IDS: [&str; 12] = [
+    const KEYLESS_IDS: [&str; 7] = [
         "google",
+        "mock",
         "argos",
-        "deepl",
-        "openai",
-        "claude",
         "lmstudio",
         "ollama",
-        "deepseek",
-        "grok",
-        "gemini",
         "grok-sub",
         "antigravity",
     ];
     for (id, pc) in &config.providers {
-        if KNOWN_IDS.contains(&id.as_str()) {
+        if KEYLESS_IDS.contains(&id.as_str()) || KEY_GATED_PROVIDERS.iter().any(|def| def.id == id)
+        {
             continue;
         }
         if let Some(ref base_url) = pc.base_url {
@@ -298,6 +294,37 @@ mod tests {
         assert_eq!(custom.effective_model(), Some("fixture-model"));
         assert_eq!(custom.model_policy().unwrap().context_window, Some(1000));
         assert_eq!(custom.estimate_cost(100, "es").await, None);
+    }
+
+    #[test]
+    fn a_provider_with_an_address_is_registered_once() {
+        let mut config = AppConfig::default();
+        let mut ids: Vec<String> = default_registry(&config)
+            .list()
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect();
+        ids.extend(KEY_GATED_PROVIDERS.iter().map(|def| def.id.to_string()));
+        ids.push("custom".into());
+        for id in &ids {
+            let settings = ProviderConfig {
+                api_key: Some("fixture".into()),
+                base_url: Some("http://127.0.0.1:1".into()),
+                model: None,
+                free_tier: false,
+                extra: Default::default(),
+            };
+            config.providers.insert(id.clone(), settings);
+        }
+        let mut registered: Vec<String> = default_registry(&config)
+            .list()
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect();
+        registered.sort();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(registered, ids);
     }
 
     /// The settings keep an address that was cleared as an empty text.

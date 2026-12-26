@@ -8,7 +8,7 @@ use locust_core::database::{EntryFilter, GlossaryEntry};
 use locust_core::export;
 use locust_core::glossary::Glossary;
 
-use crate::util::open_existing_project;
+use crate::util::{open_existing_project, saved_file_name};
 use crate::GlossaryCommands;
 
 pub(crate) fn cmd_glossary(action: GlossaryCommands) -> anyhow::Result<()> {
@@ -43,7 +43,7 @@ pub(crate) fn cmd_glossary(action: GlossaryCommands) -> anyhow::Result<()> {
                 context,
                 case_sensitive,
             };
-            require_usable(&entry)?;
+            entry.usable().map_err(anyhow::Error::msg)?;
             let db = Arc::new(open_existing_project(&project)?);
             let glossary = Glossary::new(db);
             glossary.add_entry(&entry)?;
@@ -100,24 +100,6 @@ pub(crate) fn cmd_glossary(action: GlossaryCommands) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Empty fields never match, and neither does a pair that is not `<source>-<target>`.
-fn require_usable(entry: &GlossaryEntry) -> anyhow::Result<()> {
-    for (field, value) in [
-        ("term", &entry.term),
-        ("translation", &entry.translation),
-        ("lang_pair", &entry.lang_pair),
-    ] {
-        anyhow::ensure!(!value.trim().is_empty(), "empty {field}");
-    }
-    let pair = entry.lang_pair.split_once('-');
-    anyhow::ensure!(
-        pair.is_some_and(|(source, target)| !source.is_empty() && !target.is_empty()),
-        "language pair '{}' must name the source and the target language, for example en-es",
-        entry.lang_pair
-    );
-    Ok(())
-}
-
 fn read_glossary_import(input: &Path) -> anyhow::Result<Vec<GlossaryEntry>> {
     const MAX_GLOSSARY_BYTES: u64 = 32 * 1024 * 1024;
     let mut bytes = Vec::new();
@@ -151,7 +133,8 @@ fn read_glossary_import(input: &Path) -> anyhow::Result<Vec<GlossaryEntry>> {
     }
     let entries: Vec<GlossaryEntry> = serde_json::from_value(value)?;
     for (index, entry) in entries.iter().enumerate() {
-        require_usable(entry)
+        entry
+            .usable()
             .map_err(|error| anyhow::anyhow!("glossary entry {}: {error}", index + 1))?;
     }
     Ok(entries)
@@ -177,6 +160,14 @@ pub(crate) fn cmd_export(
             output.display()
         );
     }
+    let file = match file {
+        Some(file) => Some(
+            saved_file_name(&db, file.into())?
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => None,
+    };
     let scope = export::ExportScope::parse(
         file.clone(),
         (!status.is_empty()).then_some(status.as_slice()),
@@ -273,7 +264,7 @@ pub(crate) async fn cmd_import(
         );
         String::from_utf8(bytes)?
     } else {
-        std::fs::read_to_string(&input)?
+        export::read_catalog(&input)?
     };
 
     anyhow::ensure!(
@@ -296,6 +287,17 @@ pub(crate) async fn cmd_import(
         source_lang.is_none() || requested_source != requested_target,
         "source and target languages must differ"
     );
+    let assumed_source = source_lang.is_none() && db.get_translation_runs()?.is_empty();
+    let name_the_option = |error: locust_core::error::LocustError| {
+        let error = anyhow::Error::from(error);
+        if assumed_source && error.to_string().contains("catalog source language") {
+            return anyhow::anyhow!(
+                "{error}. The project has no translation run yet, so its source language is the \
+                 one of Settings; if the file is right, pass --source-lang with its language"
+            );
+        }
+        error
+    };
     let project_languages = export::project_import_languages(
         &db,
         source_lang
@@ -313,8 +315,10 @@ pub(crate) async fn cmd_import(
         },
         &project_languages,
     )?;
-    let catalog = export::parse_import_catalog(&format, &content, &project_languages)?;
-    let languages = export::validate_import_languages(&catalog.languages, &project_languages)?;
+    let catalog = export::parse_import_catalog(&format, &content, &project_languages)
+        .map_err(name_the_option)?;
+    let languages = export::validate_import_languages(&catalog.languages, &project_languages)
+        .map_err(name_the_option)?;
     for warning in &languages.warnings {
         eprintln!(
             "Warning: {} {} language: declared {:?}, project {:?}",

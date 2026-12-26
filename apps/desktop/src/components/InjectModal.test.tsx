@@ -320,6 +320,16 @@ test("explicit Direct survives rerenders and equivalent project/mode state updat
   });
 });
 
+test("a folder typed for a copy is not sent with an Add injection", async () => {
+  reset("en", "replace");
+  setOutput("/output");
+  selectMode("add");
+  await inject("add");
+  const params = calls.find(call => call.command === "run_inject")?.params as { mode?: string; output_dir?: string };
+  assert.equal(params.mode, "add");
+  assert.equal(params.output_dir, undefined);
+});
+
 for (const locale of ["en", "es"] as const) {
   test(`${locale} copy gates empty/whitespace output before validation or injection`, async () => {
     reset(locale, "replace");

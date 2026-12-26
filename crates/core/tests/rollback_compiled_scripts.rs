@@ -60,6 +60,26 @@ fn undoing_a_patch_keeps_the_compiled_script_that_it_replaced() {
 }
 
 #[test]
+fn undoing_a_forced_patch_names_the_compiled_script_of_a_file_that_was_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    std::fs::create_dir_all(game.join("game")).unwrap();
+    std::fs::write(game.join("other.txt"), "mine").unwrap();
+    let zip = temp.path().join("patch.zip");
+    write_patch(&zip, &[("game/script.rpy", b"changed", Some("original"))]);
+    let options = ApplyOptions {
+        force: true,
+        ..Default::default()
+    };
+    apply(&game, &zip, options, |_| {}).unwrap();
+    std::fs::write(game.join("game/script.rpyc"), "compiled").unwrap();
+    let report = rollback(&game, RollbackOptions::default()).unwrap();
+    assert!(!game.join("game/script.rpy").exists());
+    let named = |text: &String| text.starts_with("game/script.rpyc is still there");
+    assert!(report.messages.iter().any(named), "{:?}", report.messages);
+}
+
+#[test]
 fn undoing_a_patch_removes_the_compiled_picker_and_names_the_rest() {
     let temp = tempfile::tempdir().unwrap();
     let game = temp.path().join("game");

@@ -37,6 +37,22 @@ impl std::fmt::Display for OtherFormat {
 
 impl std::error::Error for OtherFormat {}
 
+/// The files of the game are those of an installed patch.
+#[derive(Debug)]
+struct PatchedGame(String);
+
+impl std::fmt::Display for PatchedGame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}. `locust patch-rollback <game>` undoes it; `--force` merges anyway.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for PatchedGame {}
+
 fn merge_extracted(
     db: &Database,
     db_path: &Path,
@@ -65,6 +81,16 @@ fn merge_extracted(
                 game_root.display()
             );
         }
+    }
+    let stats = db.get_stats()?;
+    if !force && stats.translated + stats.reviewed + stats.approved > 0 {
+        let files = entries.iter().map(|entry| entry.file_path.as_path());
+        locust_core::project::refuse_patched_game(game_root, files)
+            .map_err(|error| PatchedGame(error.to_string()))?;
+    }
+    // Older versions saved the paths as they were typed.
+    if format == "unity" {
+        db.make_paths_absolute(game_root)?;
     }
     let merge = match db.merge_extraction(format, entries, !preserve_missing, force)? {
         GuardedMerge::Merged(merge) => merge,
@@ -124,7 +150,7 @@ fn preview_extract_merge_in(
     };
     match merge(force) {
         // A refused merge writes nothing: show what `--force` would do.
-        Err(error) if error.is::<OtherFormat>() => {
+        Err(error) if error.is::<OtherFormat>() || error.is::<PatchedGame>() => {
             eprintln!("warning: {error} A real extract would stop here.");
             merge(true)
         }
@@ -192,7 +218,8 @@ fn warn_or_refuse_direct_injection(
         "{reason} Keep using the project database that injected it, restore the original \
          first (`locust backups`, then `locust restore-backup <id>`, with `--dry-run` to see what \
          it would replace, saved games included), or pass --force to extract the \
-         translated files anyway."
+         translated files anyway. If this folder holds a new version of the game, move the \
+         whole folder away, put the new version in its place and extract that."
     )
 }
 
@@ -227,6 +254,10 @@ fn cmd_extract_with_registry(
             path.display()
         );
     }
+    let name = locust_core::extraction::game_folder_name(&path);
+    // Rows keep the path of their file, which must not depend on the folder that
+    // the command runs in.
+    let path = locust_core::extraction::whole_path(&path)?;
     let plugin = if let Some(ref fmt) = format {
         registry
             .get(fmt)
@@ -257,10 +288,7 @@ fn cmd_extract_with_registry(
         eprintln!("warning: {kind}{warning}");
     }
 
-    let db_path = output.unwrap_or_else(|| {
-        let name = locust_core::extraction::game_folder_name(&path);
-        PathBuf::from(format!("{name}.locust.db"))
-    });
+    let db_path = output.unwrap_or_else(|| PathBuf::from(format!("{name}.locust.db")));
 
     if total == 0 && extraction.complete && !db_path.exists() {
         anyhow::bail!(
@@ -328,8 +356,12 @@ fn cmd_extract_with_registry(
         &merge.preserved_translations.to_string(),
     ]);
     table.add_row(vec![
+        "Translations kept for review",
+        &(merge.lost_translations - merge.removed_translations).to_string(),
+    ]);
+    table.add_row(vec![
         "Translations lost",
-        &merge.lost_translations.to_string(),
+        &merge.removed_translations.to_string(),
     ]);
     println!("{table}");
     if dry_run {

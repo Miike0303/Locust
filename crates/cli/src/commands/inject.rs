@@ -1,15 +1,17 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use comfy_table::Table;
 use locust_core::backup::BackupManager;
-use locust_core::database::EntryFilter;
+use locust_core::database::{Database, EntryFilter};
+use locust_core::extraction::{FormatPlugin, FormatRegistry};
 use locust_core::models::{OutputMode, StringEntry};
+use locust_core::project::follow_moved_game;
 use locust_core::validation::count_binary_slot_oversize;
 use tokio::sync::mpsc;
 
 pub(crate) use crate::injection_recovery::{recover, status};
-use crate::util::{locust_backup_root, open_existing_project};
+use crate::util::{locust_backup_root, open_existing_project, other_project_language};
 
 /// The restore step shared by every remedy issued from a state where the
 /// ORIGINAL game tree was provably already mutated. Advice without it is a
@@ -31,6 +33,19 @@ fn warn_binary_slot_oversize(entries: &[StringEntry]) {
              Run `locust validate` for entry IDs, or shorten those strings."
         );
     }
+}
+
+/// The label names the output, it does not choose texts.
+fn warn_other_language(db: &Database, languages: &[String]) -> anyhow::Result<()> {
+    for lang in languages {
+        if let Some(held) = other_project_language(db, lang)? {
+            eprintln!(
+                "Warning: this project is translated into {held}, not {lang}. Its texts \
+                 are injected as they are."
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Engines whose `inject` writes into the tree the ENTRIES name instead of the
@@ -177,6 +192,27 @@ fn print_warnings(rep: &locust_core::extraction::InjectionReport) {
     }
 }
 
+/// The format that extracted the project: detection could choose another one,
+/// which knows none of its texts.
+fn project_format<'a>(
+    registry: &'a FormatRegistry,
+    db: &Database,
+    game_path: &Path,
+) -> anyhow::Result<&'a dyn FormatPlugin> {
+    if !game_path.try_exists()? {
+        anyhow::bail!("game folder not found: {}", game_path.display());
+    }
+    let recorded = db.extracted_format()?;
+    let plugin = match recorded.as_deref().and_then(|id| registry.get(id)) {
+        Some(plugin) => plugin,
+        None => registry
+            .detect(game_path)
+            .ok_or_else(|| anyhow::anyhow!("format not detected for: {}", game_path.display()))?,
+    };
+    plugin.validate_source(game_path)?;
+    Ok(plugin)
+}
+
 pub(crate) async fn cmd_inject(
     game_path: PathBuf,
     project: PathBuf,
@@ -238,12 +274,10 @@ pub(crate) async fn cmd_inject(
     }
 
     let registry = Arc::new(locust_formats::default_registry());
-
-    let plugin = registry
-        .detect(&game_path)
-        .ok_or_else(|| anyhow::anyhow!("format not detected"))?;
-    plugin.validate_source(&game_path)?;
     let db = Arc::new(open_existing_project(&project)?);
+    let plugin = project_format(&registry, &db, &game_path)?;
+    follow_moved_game(&db, &game_path)?;
+    warn_other_language(&db, &languages)?;
 
     let format_id = plugin.id().to_string();
 
@@ -363,12 +397,10 @@ pub(crate) async fn cmd_inject_direct(
         );
     }
     let registry = locust_formats::default_registry();
-
-    let plugin = registry
-        .detect(&game_path)
-        .ok_or_else(|| anyhow::anyhow!("format not detected for: {}", game_path.display()))?;
-    plugin.validate_source(&game_path)?;
     let db = open_existing_project(&project)?;
+    let plugin = project_format(&registry, &db, &game_path)?;
+    follow_moved_game(&db, &game_path)?;
+    warn_other_language(&db, &languages)?;
 
     let format_id = plugin.id().to_string();
     let entries = db.get_entries(&EntryFilter::default())?;

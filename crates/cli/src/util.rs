@@ -32,6 +32,67 @@ pub(crate) fn require_existing_project(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The name that the project has for a file typed as a path of its own, from
+/// the current folder.
+pub(crate) fn saved_file_name(db: &Database, file: PathBuf) -> anyhow::Result<PathBuf> {
+    let known = db.get_string_facets()?.file_paths;
+    if known.iter().any(|name| file.as_os_str() == name.as_str()) {
+        return Ok(file);
+    }
+    let absolute = std::path::absolute(&file)?;
+    let same = known.into_iter().find(|name| Path::new(name) == absolute);
+    Ok(same.map_or(file, PathBuf::from))
+}
+
+/// Without the country: `es` and `es-MX` can share a project, the two Chinese
+/// scripts cannot. None for anything but a language code, such as a name.
+fn language_family(code: &str) -> Option<String> {
+    let code = code.trim().to_ascii_lowercase().replace('_', "-");
+    let mut parts = code.split('-');
+    let primary = parts.next()?;
+    if !matches!(primary.len(), 2 | 3) {
+        return None;
+    }
+    let traditional =
+        primary == "zh" && parts.any(|part| matches!(part, "tw" | "hk" | "mo" | "hant"));
+    Some(if traditional { "zh-hant" } else { primary }.to_owned())
+}
+
+/// The language that the project is translated into, when it is not `target`: a
+/// project holds one language, and a run for another one would mix both.
+pub(crate) fn other_project_language(
+    db: &Database,
+    target: &str,
+) -> anyhow::Result<Option<String>> {
+    let stats = db.get_stats()?;
+    if stats.translated + stats.reviewed + stats.approved == 0 {
+        return Ok(None);
+    }
+    let wanted = language_family(target);
+    // By family, the most recent first, with the texts of its runs.
+    let mut held: Vec<(Option<String>, usize, String)> = Vec::new();
+    for run in db.get_translation_runs()?.into_iter().rev() {
+        if run.strings_translated == 0 {
+            continue;
+        }
+        let family = language_family(&run.target_lang);
+        match held.iter_mut().find(|(known, ..)| *known == family) {
+            Some((_, texts, _)) => *texts += run.strings_translated,
+            None => held.push((family, run.strings_translated, run.target_lang)),
+        }
+    }
+    // A short run can be a mistake, and older texts can be gone: the target may
+    // be the language of the last run or of most of the texts.
+    let last = held.first().map(|(family, ..)| family.clone());
+    let main = held.into_iter().rev().max_by_key(|(_, texts, _)| *texts);
+    Ok(main
+        .filter(|(family, ..)| {
+            let known = family.is_some() && wanted.is_some();
+            known && *family != wanted && last.as_ref() != Some(&wanted)
+        })
+        .map(|(.., language)| language))
+}
+
 /// Persistent backup root for inject / direct-inject. A nonempty
 /// `LOCUST_BACKUP_ROOT` isolates tests or selects another volume; otherwise the
 /// root follows `AppConfig::config_dir()`, including `LOCUST_DATA_DIR`.

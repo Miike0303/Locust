@@ -18,6 +18,14 @@ use crate::models::{OutputMode, StringEntry, INJECTION_SOURCE_METADATA_KEY};
 /// injector in another process cannot turn a mixed generation into new source.
 /// A directly selected file uses the same parent lock as single-file injection.
 pub fn lock_game_source(path: &Path) -> Result<crate::patch::GameLock> {
+    let lock = lock_saved_game(path)?;
+    crate::extraction::refuse_unfinished_copy(lock.root())?;
+    crate::backup::refuse_unfinished_restore(lock.root(), None)?;
+    Ok(lock)
+}
+
+/// For a project that is only opened: its translations stay within reach.
+fn lock_saved_game(path: &Path) -> Result<crate::patch::GameLock> {
     let selected = path.canonicalize()?;
     let root = if selected.is_file() {
         selected
@@ -27,7 +35,7 @@ pub fn lock_game_source(path: &Path) -> Result<crate::patch::GameLock> {
         selected.as_path()
     };
     let lock = crate::patch::GameLock::acquire(root)?;
-    crate::injection_transaction::ensure_no_pending_under_lock(&lock)?;
+    crate::injection_transaction::ensure_no_injection_pending(&lock)?;
     Ok(lock)
 }
 
@@ -90,8 +98,8 @@ pub enum ProjectOpenPreflight {
     },
 }
 
-/// Advisory, read-only verification: no extraction, merge, writability probe,
-/// or game lock. SQLite reads include WAL and may create WAL/SHM sidecars.
+/// Advisory, read-only verification: no merge, writability probe or game lock, and
+/// an extraction only for a game with a patch installed. SQLite reads include WAL and may create WAL/SHM sidecars.
 pub fn preflight_project_open(
     registry: &FormatRegistry,
     raw_path: &Path,
@@ -118,6 +126,7 @@ fn preflight_project_open_with(
         }
         let mut recordings = Vec::new();
         let mut translated_files = Vec::new();
+        let mut translated = false;
         if let Some(database_path) = existing.first() {
             probe_locust_project_db(database_path)?;
             let saved = Database::read_project_snapshot(database_path)?;
@@ -135,13 +144,22 @@ fn preflight_project_open_with(
             }
             saved_extraction_warnings(&saved)?;
             translated_files = saved.translated_files()?;
+            let stats = saved.get_stats()?;
+            translated = stats.translated + stats.reviewed + stats.approved > 0;
         }
-        let Some(committed_format) = crate::injection_transaction::verify_saved_direct_recordings(
+        let injected = crate::injection_transaction::verify_saved_direct_recordings(
             &path,
             &recordings,
             &translated_files,
-        )?
-        else {
+        );
+        let store = crate::patch::PatchStore::new(game_folder(&path));
+        if translated && !matches!(injected, Ok(Some(_))) && store.patched_file(|_| true)?.is_some()
+        {
+            // The patch can have files that the game reads before those of the rows.
+            let entries = source_plugin(registry, raw_path, &path, format_id)?.extract(&path)?;
+            refuse_patched_game(&path, entries.iter().map(|entry| entry.file_path.as_path()))?;
+        }
+        let Some(committed_format) = injected? else {
             return Ok(ProjectOpenPreflight::Extract);
         };
         let plugin = registry.get(&committed_format).ok_or_else(|| {
@@ -197,7 +215,7 @@ fn moved_from(recordings: &[crate::database::InjectionRecording], path: &Path) -
 
 /// Recordings and rows name absolute paths: after a move, point them at the
 /// folder the game is in now, so it can be injected and packed again.
-fn follow_moved_game(db: &Database, path: &Path) -> Result<()> {
+pub fn follow_moved_game(db: &Database, path: &Path) -> Result<()> {
     let recordings = saved_recordings(db)?;
     if let Some(from) = moved_from(&recordings, path) {
         db.relocate_game(&from, &std::path::absolute(game_folder(path))?)?;
@@ -1016,10 +1034,49 @@ fn update_project_with(
     updated
 }
 
+/// Extraction would take the texts of an installed patch for those of the game, and
+/// reset the translations of a saved project. `text_files` are those of the extraction:
+/// a patch can also have fonts, or files next to the ones of the game.
+pub fn refuse_patched_game<'a>(
+    path: &Path,
+    text_files: impl IntoIterator<Item = &'a Path>,
+) -> Result<()> {
+    let store = crate::patch::PatchStore::new(game_folder(path));
+    // By name, with the archives that hold them.
+    let mut named: std::collections::HashMap<_, std::collections::HashSet<PathBuf>> =
+        Default::default();
+    for file in text_files {
+        for path in output_key(file).ancestors() {
+            if let Some(name) = path.file_name() {
+                let paths = named.entry(name.to_owned()).or_default();
+                paths.insert(path.to_owned());
+            }
+        }
+    }
+    let has_text = |file: &Path| {
+        let file = output_key(file);
+        let paths = file.file_name().and_then(|name| named.get(name));
+        paths.is_some_and(|paths| paths.iter().any(|path| path.ends_with(&file)))
+    };
+    let Some(file) = store.patched_file(has_text)? else {
+        return Ok(());
+    };
+    Err(LocustError::IoError(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "a Locust patch is installed in this game: \"{file}\" is the file of the patch, not \
+             the original one. Its texts would become the source texts of the project, and the \
+             saved translations would go back to pending. Undo the patch first, or choose a \
+             clean copy of the game"
+        ),
+    )))
+}
+
 /// The text that an injection wrote must not become the text of the game. After an
 /// update in the same folder, some files can still be the translated ones, and a
 /// folder can be a copy of the translated game.
 fn refuse_injected_text(project: &Database, entries: &[StringEntry], path: &Path) -> Result<()> {
+    refuse_patched_game(path, entries.iter().map(|entry| entry.file_path.as_path()))?;
     let folder = game_folder(path);
     let files: std::collections::HashSet<&Path> = entries
         .iter()
@@ -1158,7 +1215,7 @@ pub fn open_project_db(
     // Offline database editing remains available when its game was moved.
     let _source_lock = game_path
         .exists()
-        .then(|| lock_game_source(game_path))
+        .then(|| lock_saved_game(game_path))
         .transpose()?;
     open_project_db_under_lock(
         db,

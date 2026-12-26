@@ -42,6 +42,7 @@ const EXACT: Record<string, MessageKey> = {
 	[INJECT_EMPTY_LANGUAGES_EN]: "api.error.injectEmptyLanguages",
 	"no project open": "api.error.noProjectOpen",
 	"project changed while reading; retry": "api.error.projectChanged",
+	"another project was opened in another window; nothing was changed": "api.error.otherProjectOpened",
 	"path not found": "api.error.pathNotFound",
 	"entry not found": "api.error.entryNotFound",
 	"validation issue not found": "qa.issueNotFound",
@@ -268,6 +269,8 @@ const DATABASE_REASONS: Record<string, MessageKey> = {
 };
 const UPDATE_HAS_PROJECT = /^IO error: the new version already has a Locust project: "([^"\r\n]+)"\. Close Locust, move that file to another folder and update again$/;
 const UPDATE_OTHER_GAME = /^IO error: this is not a version of the same game: ([0-9]+) of the ([1-9][0-9]*) translated texts are in it\. Nothing was changed$/;
+const HALF_RESTORED = /^backup error: the restore of backup (\S+) into this game was stopped halfway; restore that backup again\. If it no longer exists, put a clean copy of the game in this folder, or delete "([^"\r\n]+)" to go on with the files as they are$/;
+const PATCHED_GAME = /^IO error: a Locust patch is installed in this game: "([^"\r\n]+)" is the file of the patch, not the original one\. [^\r\n]+$/;
 const UPDATE_INJECTED = /^IO error: a file of this folder still has the translation that Locust wrote: "([^"\r\n]+)"\. Choose a clean copy of the new version\. Nothing was changed$/;
 
 /** Narrow owned families; IDs/versions are useful, nested diagnostics are not. */
@@ -296,6 +299,10 @@ function mapRecoveryDetails(body: string): string | null {
 	if (hasProject?.[0] === body) return t("api.error.updateHasProject", { path: hasProject[1] });
 	const otherGame = UPDATE_OTHER_GAME.exec(body);
 	if (otherGame?.[0] === body) return t("api.error.updateOtherGame", { found: otherGame[1], count: otherGame[2] });
+	const half = HALF_RESTORED.exec(body);
+	if (half?.[0] === body) return t("api.error.halfRestored", { id: half[1], path: half[2] });
+	const patched = PATCHED_GAME.exec(body);
+	if (patched?.[0] === body) return t("api.error.patchedGame", { file: patched[1] });
 	const injected = UPDATE_INJECTED.exec(body);
 	if (injected?.[0] === body) return t("api.error.updateInjected", { file: injected[1] });
 
@@ -310,7 +317,7 @@ const COPY_EXISTS = /^injection error: output copy already exists: "([^"\r\n]+)"
 const COPY_UNFINISHED = /^injection error: output copy is unfinished: "([^"\r\n]+)"; Locust was stopped while it made this copy; if you played it, keep its saved games, then rename or delete the folder and inject again$/;
 const DISK_SPACE = /^patch error: not enough free disk space for [^"\r\n]+(?:"([^"\r\n]+)")?: ([0-9]+) bytes needed plus a ([0-9]+) byte reserve, but only ([0-9]+) bytes are free on the target volume$/;
 
-const INJECTED_FILE_CHANGED = /^injection error: source_changed: previously injected file "([^"\r\n]+)" no longer matches its recorded hash\/size; refusing to install new output until that file is restored\. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again$/;
+const INJECTED_FILE_CHANGED = /^injection error: source_changed: previously injected file "([^"\r\n]+)" no longer matches its recorded hash\/size; refusing to install new output until that file is restored\. If this folder holds a new version of the game, move the whole folder away, put the new version in its place, open or extract it again and inject$/;
 
 const COPY_OF_INJECTED = /^injection error: Replace copy refused: source file "([^"\r\n]+)" is still owned by a Direct or unknown-mode injection\. [^\r\n]+$/;
 
@@ -451,28 +458,13 @@ export class ApiError extends Error {
 	}
 }
 
-const COPY_REFUSALS: readonly (MessageKey | undefined)[] = [
-	"api.error.binarySlotCapacity", "api.error.copyInsideGame", "api.error.diskSpace", "api.error.replaceOutputContainment",
-	"api.error.copyUnfinished", "api.error.copyOfInjected", "api.error.injectedFileChanged",
-];
-
 /** Refusals before the first write that keep the words of the backend. */
 const EARLY_REFUSAL = /^(\d{3}: )?\w+ error: (game busy: |an installed patch operation is unfinished; recover that patch before injecting|game changed while staging .*; no output installed)/;
-
-/** The backend refused a translated copy before it wrote anything. */
-export function isCopyRefusal(error: unknown): boolean {
-	return error instanceof ApiError && (COPY_REFUSALS.includes(error.key) || EARLY_REFUSAL.test(error.raw));
-}
 
 /** The backend refused an injection into the game itself, which is as it was. */
 export function isGameRefusal(error: unknown): boolean {
 	return error instanceof ApiError &&
 		(error.key === "api.error.diskSpace" || error.key === "api.error.injectedFileChanged" || EARLY_REFUSAL.test(error.raw));
-}
-
-/** The backend refused the originals of a patch before it wrote the patch. */
-export function isPackRefusal(error: unknown): boolean {
-	return error instanceof ApiError && /^(\d{3}: )?backup error: /.test(error.raw);
 }
 
 /** HTTP 200 health responses carry diagnostics rather than translated UI text. */

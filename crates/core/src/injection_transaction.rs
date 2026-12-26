@@ -455,6 +455,11 @@ pub fn ensure_no_pending(game_path: &Path) -> Result<()> {
 }
 
 pub fn ensure_no_pending_under_lock(lock: &GameLock) -> Result<()> {
+    crate::backup::refuse_unfinished_restore(lock.root(), None)?;
+    ensure_no_injection_pending(lock)
+}
+
+pub(crate) fn ensure_no_injection_pending(lock: &GameLock) -> Result<()> {
     if let Some(operation) = load(lock.root())? {
         if operation.phase.pending().is_some() {
             return Err(error(format!("injection {} is unfinished ({:?}); inspect injection status and recover before modifying this game", operation.active.transaction_id, operation.phase)));
@@ -946,7 +951,8 @@ pub(crate) fn verified_reverted_direct_files(
         let Some(identity) = committed_identity(generation, None)? else {
             continue;
         };
-        if identity.mode != Some(InjectionMode::Direct) || identity.language != recording.lang {
+        // Direct or Add: not an injection of an older version, whose mode is unknown.
+        if identity.mode.is_none() || identity.language != recording.lang {
             continue;
         }
         ensure_no_links(&root, &relative)?;
@@ -2078,6 +2084,7 @@ fn run_with_mode_hook<B, T>(
     let lock = GameLock::acquire(&root_for(&selected)?)?;
     ensure_no_pending_under_lock(&lock)?;
     let root = lock.root();
+    crate::extraction::refuse_unfinished_copy(root)?;
     ensure_no_links(root, Path::new(".locust"))?;
     if matches!(
         PatchStore::new(root).status()?,

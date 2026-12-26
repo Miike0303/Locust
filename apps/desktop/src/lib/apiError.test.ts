@@ -1409,7 +1409,7 @@ test("an undo that an update of the game stops says what to do in EN and ES", ()
 });
 
 test("a Direct injection into changed files says what to do in EN and ES", () => {
-	const body = 'injection error: source_changed: previously injected file "www/data/Map001.json" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again';
+	const body = 'injection error: source_changed: previously injected file "www/data/Map001.json" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place, open or extract it again and inject';
 	setLocale("en");
 	assert.equal(
 		localizeApiError(`409: ${body}`),
@@ -1422,6 +1422,25 @@ test("a Direct injection into changed files says what to do in EN and ES", () =>
 	);
 	setLocale("en");
 	assert.notEqual(localizeApiError(`${body}\nmore`), localizeApiError(body));
+});
+
+test("a game with half a backup restored says what to do in EN and ES", () => {
+	const body = 'backup error: the restore of backup 20261225T1200-ab into this game was stopped halfway; restore that backup again. If it no longer exists, put a clean copy of the game in this folder, or delete "C:/game/.locust-unfinished-restore" to go on with the files as they are';
+	for (const [locale, start] of [["en", "The restore of backup 20261225T1200-ab into this game was stopped halfway"], ["es", "La restauración de la copia de seguridad 20261225T1200-ab en este juego se detuvo a la mitad"]] as const) {
+		setLocale(locale);
+		assert.ok(localizeApiError(`500: ${body}`).startsWith(start));
+	}
+	setLocale("en");
+});
+
+test("a patched game says why it is not opened in EN and ES", () => {
+	const body = 'IO error: a Locust patch is installed in this game: "game/script.rpy" is the file of the patch, not the original one. Its texts would become the source texts of the project, and the saved translations would go back to pending. Undo the patch first, or choose a clean copy of the game';
+	for (const [locale, start] of [["en", "A Locust patch is installed in this game: the file game/script.rpy "], ["es", "Hay un parche de Locust instalado en este juego: el archivo game/script.rpy "]] as const) {
+		setLocale(locale);
+		assert.ok(localizeApiError(body).startsWith(start));
+		assert.ok(localizeApiError(`400: ${body}`).startsWith(start));
+	}
+	setLocale("en");
 });
 
 test("an update that is refused says why in EN and ES", () => {

@@ -9,3 +9,7 @@ script is: label start: followed by the dialogue "Hello from the archive."
 It proves Direct injection creates a loose Ren'Py overlay and backup restore
 removes that unchanged overlay without removing unrelated mods. It contains
 no third-party game data. The server restore test uses the same fixture.
+
+textmesh.assets is a synthetic Unity 2019.4 SerializedFile with one TextMesh whose
+text is "Welcome traveler!". It is built like textmesh() in
+crates/formats/tests/unity_identity_refresh.rs and holds no game data.
