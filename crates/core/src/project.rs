@@ -18,6 +18,13 @@ use crate::models::{OutputMode, StringEntry, INJECTION_SOURCE_METADATA_KEY};
 /// injector in another process cannot turn a mixed generation into new source.
 /// A directly selected file uses the same parent lock as single-file injection.
 pub fn lock_game_source(path: &Path) -> Result<crate::patch::GameLock> {
+    let lock = lock_saved_game(path)?;
+    crate::extraction::refuse_unfinished_copy(lock.root())?;
+    Ok(lock)
+}
+
+/// For a project that is only opened: its translations stay within reach.
+fn lock_saved_game(path: &Path) -> Result<crate::patch::GameLock> {
     let selected = path.canonicalize()?;
     let root = if selected.is_file() {
         selected
@@ -1158,7 +1165,7 @@ pub fn open_project_db(
     // Offline database editing remains available when its game was moved.
     let _source_lock = game_path
         .exists()
-        .then(|| lock_game_source(game_path))
+        .then(|| lock_saved_game(game_path))
         .transpose()?;
     open_project_db_under_lock(
         db,

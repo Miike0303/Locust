@@ -2078,6 +2078,7 @@ fn run_with_mode_hook<B, T>(
     let lock = GameLock::acquire(&root_for(&selected)?)?;
     ensure_no_pending_under_lock(&lock)?;
     let root = lock.root();
+    crate::extraction::refuse_unfinished_copy(root)?;
     ensure_no_links(root, Path::new(".locust"))?;
     if matches!(
         PatchStore::new(root).status()?,
