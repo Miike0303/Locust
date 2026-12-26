@@ -46,7 +46,7 @@ const hooks = registerHooks({
         "@tanstack/react-query": `import {queryClient} from ${JSON.stringify(nextResolve("../lib/queryClient", context).url)};export const useQueryClient=()=>queryClient;`,
         "react-router-dom": `export const useNavigate=()=>()=>{};`,
         "../lib/i18n": `export const useT=()=>globalThis.__workflowReview.t;`,
-        "../lib/api": `export * from ${JSON.stringify(actual)};export const getStrings=async filter=>({entries:filter.status==='reviewed'?[]:[${JSON.stringify({id: "review-row", source: "Source", translation: "Before", status: "translated", file_path: "dialogue.json", tags: []})}],total:filter.status==='reviewed'?0:1});export const getSpeakers=async()=>({groups:[]});`,
+        "../lib/api": `export * from ${JSON.stringify(actual)};export const getStrings=async filter=>({entries:filter.status==='reviewed'?[]:[${JSON.stringify({id: "review-row", source: "Source", translation: "Before", status: "translated", file_path: "dialogue.json", tags: []})}],total:filter.status==='reviewed'?0:1});export const getStringNeighbors=async()=>({entries:[],speakers:{}});`,
       };
       if (sources[specifier]) return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(sources[specifier])}` };
     }

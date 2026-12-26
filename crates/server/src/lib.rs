@@ -57,7 +57,7 @@ use routes::project::{
 use routes::speakers::{list_speakers, save_speaker_note};
 use routes::strings::{
     batch_patch_strings, get_file_stats, get_stats, get_string, get_string_facets,
-    get_string_history, get_strings, list_translation_runs, patch_string,
+    get_string_history, get_string_neighbors, get_strings, list_translation_runs, patch_string,
 };
 pub use routes::text_fit::estimate_text_fit;
 use routes::text_fit::text_fit;
@@ -861,6 +861,7 @@ pub fn create_router_with_origins(state: Arc<AppState>, origins: OriginPolicy) -
         .route("/api/strings/facets", get(get_string_facets))
         .route("/api/strings/:id", get(get_string).patch(patch_string))
         .route("/api/strings/:id/history", get(get_string_history))
+        .route("/api/strings/:id/neighbors", get(get_string_neighbors))
         .route("/api/stats", get(get_stats))
         .route("/api/stats/files", get(get_file_stats))
         .route("/api/runs", get(list_translation_runs))

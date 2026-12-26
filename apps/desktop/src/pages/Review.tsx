@@ -3,11 +3,9 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, SkipForward, X } from "lucide-react";
-import { getFileStats, getSpeakers, getString, getStrings, patchString, type FileStats, type StringEntry } from "../lib/api";
-import { speakerOwner } from "../lib/speakers";
+import { getFileStats, getString, getStringNeighbors, getStrings, patchString, type FileStats, type StringEntry, type StringNeighbors } from "../lib/api";
 import { pathBasename } from "../lib/path";
 import { placeholderParts, placeholderCheck } from "../lib/placeholders";
-import { buildReviewContextIndex, type ReviewContextIndex } from "../lib/reviewContext";
 import DiffView from "../components/DiffView";
 import EmptyState from "../components/EmptyState";
 import ProgressBar from "../components/ProgressBar";
@@ -27,7 +25,6 @@ import {
   nextFetchPlan,
   pageMatchesPlan,
   prevCurrent,
-  REVIEW_CONTEXT_PAGE_SIZE,
   REVIEW_PAGE_SIZE,
   reviewProgress,
   shouldLoadMore,
@@ -89,10 +86,7 @@ export default function Review() {
   const [pageError, setPageError] = useState<string | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [approving, setApproving] = useState(false);
-  const [speakers, setSpeakers] = useState<Record<string, string>>({});
-  const [context, setContext] = useState<{ id: string; rows: StringEntry[]; error: boolean } | null>(null);
-  const contextPages = useRef(new Map<string, ReturnType<typeof getStrings>>());
-  const contextIndexes = useRef(new Map<string, ReviewContextIndex<StringEntry>>());
+  const [context, setContext] = useState<(StringNeighbors & { id: string; error: boolean }) | null>(null);
   const approvingRef = useRef(false);
   const fetchingRef = useRef(false);
   const queueRef = useRef(queue);
@@ -121,22 +115,6 @@ export default function Review() {
     return () => { active = false; };
   }, [projectKey, fileStatsRevision]);
 
-  useEffect(() => {
-    let active = true;
-    setSpeakers({});
-    setContext(null);
-    contextPages.current.clear();
-    contextIndexes.current.clear();
-    const owner = speakerOwner(project);
-    if (owner) {
-      void getSpeakers(owner).then(result => {
-        if (active) setSpeakers(Object.fromEntries(result.groups.flatMap(group =>
-          group.entry_ids.map(id => [id, group.name]))));
-      }).catch(() => { /* Unknown speakers remain unlabelled. */ });
-    }
-    return () => { active = false; };
-  }, [projectPath, databasePath, format]);
-
   const resetSession = useCallback(() => {
     loadGenRef.current += 1;
     queueRef.current = createReviewQueue();
@@ -148,8 +126,6 @@ export default function Review() {
     setPageError(null);
     fetchingRef.current = false;
     setContext(null);
-    contextPages.current.clear();
-    contextIndexes.current.clear();
   }, []);
 
   useEffect(() => {
@@ -262,50 +238,14 @@ export default function Review() {
   useEffect(() => {
     if (!entry || !projectPath) return;
     let active = true;
-    const current = entry;
-    const gen = loadGenRef.current;
-    const indexes = contextIndexes.current;
-    const cached = indexes.get(current.file_path);
-    if (cached) {
-      // Map insertion order tracks the four most recently used files.
-      indexes.delete(current.file_path);
-      indexes.set(current.file_path, cached);
-      setContext({ id: current.id, rows: cached.lookup(current), error: false });
-      return;
-    }
-    const pages = contextPages.current;
-    const load = async () => {
-      const rows: StringEntry[] = [];
-      for (let offset = 0; active && gen === loadGenRef.current; offset += REVIEW_CONTEXT_PAGE_SIZE) {
-        const key = JSON.stringify([current.file_path, offset]);
-        let page = pages.get(key);
-        if (!page) {
-          page = getStrings({ file_path: current.file_path, offset, limit: REVIEW_CONTEXT_PAGE_SIZE });
-          pages.set(key, page);
-          void page.catch(() => { pages.delete(key); });
-        }
-        const result = await page;
-        if (!active || gen !== loadGenRef.current) return;
-        // Lexical API pages can split numeric neighbors; collect the entire file.
-        rows.push(...result.entries);
-        const exhausted = !result.entries.length || offset + result.entries.length >= result.total;
-        if (exhausted) {
-          const index = buildReviewContextIndex(rows);
-          indexes.set(current.file_path, index);
-          if (indexes.size > 4) {
-            const oldest = indexes.keys().next().value;
-            if (oldest !== undefined) indexes.delete(oldest);
-          }
-          setContext({ id: current.id, rows: index.lookup(current), error: false });
-          return;
-        }
-      }
-    };
-    void load().catch(() => {
-      if (active && gen === loadGenRef.current) setContext({ id: current.id, rows: [current], error: true });
+    const id = entry.id;
+    void getStringNeighbors(id).then(neighbors => {
+      if (active) setContext({ id, ...neighbors, error: false });
+    }).catch(() => {
+      if (active) setContext({ id, entries: [entry], speakers: {}, error: true });
     });
     return () => { active = false; };
-  }, [entry?.id, entry?.file_path, projectPath, databasePath, format]);
+  }, [entry?.id, projectPath, databasePath, format]);
 
   const renderedGen = loadGenRef.current;
   const handleApprove = useCallback(async (overwrite = false) => {
@@ -559,6 +499,9 @@ export default function Review() {
   const check = placeholderCheck(sourceTokens, placeholderParts(translation, format).filter(part => part.token).map(part => part.text));
   const placeholdersValid = !check.missing.length && !check.extra.length;
   const contextReady = context?.id === entryId;
+  // The next row is one of the lines around this one: they stay until its own arrive.
+  const nearby = context?.entries.some(row => row.id === entryId) ? context : null;
+  const speakers = nearby?.speakers ?? {};
 
   return (
     <div className="flex flex-col h-full bg-surface text-text">
@@ -675,10 +618,10 @@ export default function Review() {
             </section>
             <aside aria-label={t("review.contextTitle")} className="min-w-0 rounded-lg border border-border p-4">
               <h2 className="mb-3 text-body font-semibold">{t("review.contextTitle")}</h2>
-              {!contextReady && <p className="mb-3 text-caption text-text-muted">{t("review.contextLoading")}</p>}
+              {!nearby && <p className="mb-3 text-caption text-text-muted">{t("review.contextLoading")}</p>}
               {contextReady && context?.error && <p className="mb-3 text-caption text-warning">{t("review.contextLoadError")}</p>}
               <ol className="space-y-2">
-                {(contextReady ? context!.rows : [entry]).map(row => {
+                {(nearby?.entries ?? [entry]).map(row => {
                   const current = row.id === entry.id;
                   const latest = byId[row.id] ?? row;
                   return <li key={row.id} data-entry-id={row.id} aria-current={current || undefined}
