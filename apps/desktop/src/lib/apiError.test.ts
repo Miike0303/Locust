@@ -1409,7 +1409,7 @@ test("an undo that an update of the game stops says what to do in EN and ES", ()
 });
 
 test("a Direct injection into changed files says what to do in EN and ES", () => {
-	const body = 'injection error: source_changed: previously injected file "www/data/Map001.json" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place and inject again';
+	const body = 'injection error: source_changed: previously injected file "www/data/Map001.json" no longer matches its recorded hash/size; refusing to install new output until that file is restored. If this folder holds a new version of the game, move the whole folder away, put the new version in its place, open or extract it again and inject';
 	setLocale("en");
 	assert.equal(
 		localizeApiError(`409: ${body}`),

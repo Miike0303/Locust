@@ -196,7 +196,8 @@ fn warn_or_refuse_direct_injection(
         "{reason} Keep using the project database that injected it, restore the original \
          first (`locust backups`, then `locust restore-backup <id>`, with `--dry-run` to see what \
          it would replace, saved games included), or pass --force to extract the \
-         translated files anyway."
+         translated files anyway. If this folder holds a new version of the game, move the \
+         whole folder away, put the new version in its place and extract that."
     )
 }
 
@@ -333,8 +334,12 @@ fn cmd_extract_with_registry(
         &merge.preserved_translations.to_string(),
     ]);
     table.add_row(vec![
+        "Translations kept for review",
+        &(merge.lost_translations - merge.removed_translations).to_string(),
+    ]);
+    table.add_row(vec![
         "Translations lost",
-        &merge.lost_translations.to_string(),
+        &merge.removed_translations.to_string(),
     ]);
     println!("{table}");
     if dry_run {

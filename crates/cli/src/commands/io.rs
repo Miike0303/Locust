@@ -287,6 +287,17 @@ pub(crate) async fn cmd_import(
         source_lang.is_none() || requested_source != requested_target,
         "source and target languages must differ"
     );
+    let assumed_source = source_lang.is_none() && db.get_translation_runs()?.is_empty();
+    let name_the_option = |error: locust_core::error::LocustError| {
+        let error = anyhow::Error::from(error);
+        if assumed_source && error.to_string().contains("catalog source language") {
+            return anyhow::anyhow!(
+                "{error}. The project has no translation run yet, so its source language is the \
+                 one of Settings; if the file is right, pass --source-lang with its language"
+            );
+        }
+        error
+    };
     let project_languages = export::project_import_languages(
         &db,
         source_lang
@@ -304,8 +315,10 @@ pub(crate) async fn cmd_import(
         },
         &project_languages,
     )?;
-    let catalog = export::parse_import_catalog(&format, &content, &project_languages)?;
-    let languages = export::validate_import_languages(&catalog.languages, &project_languages)?;
+    let catalog = export::parse_import_catalog(&format, &content, &project_languages)
+        .map_err(name_the_option)?;
+    let languages = export::validate_import_languages(&catalog.languages, &project_languages)
+        .map_err(name_the_option)?;
     for warning in &languages.warnings {
         eprintln!(
             "Warning: {} {} language: declared {:?}, project {:?}",
