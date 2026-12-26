@@ -745,6 +745,10 @@ impl FormatPlugin for NScripterPlugin {
         })
     }
 
+    fn keeps_cleared_texts(&self) -> bool {
+        true
+    }
+
     fn prepare_revision_entries(
         &self,
         entries: &mut [StringEntry],

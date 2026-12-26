@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -151,6 +151,13 @@ pub trait FormatPlugin: Send + Sync {
         _originals: &HashMap<PathBuf, RevisionOriginal>,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Whether a repeated Direct injection leaves the texts that have no translation
+    /// any more as the previous one wrote them. Core then gives the plugin the
+    /// original of those files.
+    fn keeps_cleared_texts(&self) -> bool {
+        false
     }
 
     /// Inject into a private Direct transaction copy using verified originals.
@@ -311,6 +318,15 @@ pub fn inject_direct(
     plugin.validate_source(game_path)?;
 
     let entries = db.get_entries(&EntryFilter::default())?;
+    let cleared = match plugin.keeps_cleared_texts() {
+        true => db.cleared_entries()?,
+        false => Default::default(),
+    };
+    let mut untranslated = Vec::new();
+    if !cleared.is_empty() {
+        let blank = |e: &&StringEntry| e.translation.as_deref().is_none_or(str::is_empty);
+        untranslated.extend(entries.iter().filter(blank).cloned());
+    }
     let translated: Vec<_> = entries
         .into_iter()
         .filter(|e| e.translation.is_some())
@@ -331,9 +347,14 @@ pub fn inject_direct(
         || prepare_direct_backup(db, backup_manager, game_path, recording_root, languages),
         |work, selected_copy, run| {
             let mut entries = entries_for_copy(translated, game_path, work)?;
+            // Rows without a translation never stopped an injection. When their
+            // files are not known, no file starts again from its original.
+            let untranslated = untranslated_for_copy(untranslated, game_path, work);
+            let untranslated = untranslated.unwrap_or_default();
             inject_direct_revision(
                 plugin,
                 &mut entries,
+                (&untranslated[..], &cleared),
                 backup_manager,
                 recording_root,
                 work,
@@ -502,9 +523,63 @@ struct DirectPriorMerge {
     provenance: Option<RecordedBackup>,
 }
 
+/// Put the original of the files with a cleared text into the private copy and out
+/// of `originals`: the plugin writes the translations that are left into it. A file
+/// stays as it is when its original is not known (`false`) or when one of its rows
+/// was not read from it. Returns the files that changed and the warnings.
+fn start_files_again(
+    plugin: &dyn FormatPlugin,
+    selection: &Path,
+    files: Vec<(PathBuf, bool)>,
+    rows: &[StringEntry],
+    originals: &mut HashMap<PathBuf, crate::backup::RevisionOriginal>,
+) -> Result<(Vec<PathBuf>, Vec<String>)> {
+    const LARGEST: u64 = 256 * 1024 * 1024; // the translated files stay in memory
+    let (mut previous, mut kept, mut total) = (HashMap::new(), Vec::new(), 0);
+    for (file, known) in files {
+        total += std::fs::metadata(&file)?.len();
+        if !known || total > LARGEST {
+            kept.push(file);
+            continue;
+        }
+        let (original, translated) = (originals[&file].read_bytes()?, std::fs::read(&file)?);
+        if original != translated {
+            std::fs::write(&file, original)?;
+            previous.insert(file, translated);
+        }
+    }
+    if !previous.is_empty() {
+        let found = plugin.extract(selection)?;
+        let sources: HashMap<_, _> = found.into_iter().map(|row| (row.id, row.source)).collect();
+        for row in rows {
+            if sources.get(&row.id) != Some(&row.source) {
+                let file = plugin.revision_original_path(&row.file_path);
+                if let Some(translated) = previous.remove(&file) {
+                    std::fs::write(&file, translated)?;
+                    kept.push(file);
+                }
+            }
+        }
+    }
+    let warnings = kept.iter().map(|file| {
+        format!(
+            "{} may still have the text of translations that were removed; to be sure, restore the original game and inject again",
+            file.file_name().unwrap_or_default().to_string_lossy()
+        )
+    });
+    let warnings = warnings.collect();
+    let started: Vec<_> = previous.into_keys().collect();
+    for file in &started {
+        originals.remove(file);
+    }
+    Ok((started, warnings))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn inject_direct_revision(
     plugin: &dyn FormatPlugin,
     entries: &mut [StringEntry],
+    (untranslated, cleared): (&[StringEntry], &HashSet<String>),
     backup_manager: &BackupManager,
     recording_root: &Path,
     work: &Path,
@@ -537,10 +612,19 @@ fn inject_direct_revision(
                 }
             });
             let mut originals = HashMap::new();
-            let entry_files: std::collections::HashSet<_> = entries
+            let file_of = |entry: &StringEntry| plugin.revision_original_path(&entry.file_path);
+            let cleared_files: HashSet<_> = untranslated
                 .iter()
-                .map(|entry| plugin.revision_original_path(&entry.file_path))
+                .filter(|entry| cleared.contains(&entry.id))
+                .map(file_of)
                 .collect();
+            let mut entry_files: HashSet<_> = entries.iter().map(file_of).collect();
+            entry_files.extend(cleared_files.iter().cloned());
+            let before = match cleared_files.is_empty() {
+                true => Default::default(),
+                false => crate::injection_transaction::contents_before_injection(recording_root)?,
+            };
+            let mut restart = Vec::new();
             for file in &prior.files {
                 let relative =
                     crate::database::rel_under_root(file, recording_root).ok_or_else(|| {
@@ -553,12 +637,33 @@ fn inject_direct_revision(
                     continue;
                 }
                 if let Some(original) = pristine.revision_original(Path::new(&relative))? {
+                    if cleared_files.contains(&current) {
+                        // A file that changed after the backup and before its first
+                        // translation has another original.
+                        let key = crate::injection_transaction::output_key(Path::new(&relative));
+                        let known = before.get(&key).map(|(hash, size)| (hash.as_str(), *size));
+                        restart.push((current.clone(), known == Some(original.content())));
+                    }
                     originals.insert(current, original);
                 }
             }
             // Some backup formats materialize a temporary pristine tree, so
             // consume the readers while the verified tree is still alive.
-            plugin.inject_revision(selected_copy, entries, &originals)
+            let rows: Vec<_> = entries.iter().chain(untranslated).cloned().collect();
+            let (started, mut warnings) =
+                start_files_again(plugin, selected_copy, restart, &rows, &mut originals)?;
+            let mut report = plugin.inject_revision(selected_copy, entries, &originals)?;
+            let identity = |file: &PathBuf| file.canonicalize().unwrap_or_else(|_| file.clone());
+            let written: HashSet<_> = report.files_written.iter().map(identity).collect();
+            // Files without any translation left are the original again.
+            for file in started {
+                if !written.contains(&identity(&file)) {
+                    report.files_modified += 1;
+                    report.files_written.push(file);
+                }
+            }
+            report.warnings.append(&mut warnings);
+            Ok(report)
         })
 }
 
@@ -1481,6 +1586,19 @@ impl MultiLangInjector {
             recording_outcomes,
         })
     }
+}
+
+/// Like the translated rows, without the checks of a translation.
+fn untranslated_for_copy(
+    mut entries: Vec<StringEntry>,
+    source: &Path,
+    destination: &Path,
+) -> Result<Vec<StringEntry>> {
+    for entry in &mut entries {
+        let source = entry.injection_source().map(str::to_owned);
+        entry.source = source.map_err(LocustError::InjectionError)?;
+    }
+    entries_for_copy(entries, source, destination)
 }
 
 /// Convert semantic pivot rows to the immutable physical source expected by

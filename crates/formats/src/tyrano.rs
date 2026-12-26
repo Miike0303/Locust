@@ -1797,6 +1797,10 @@ impl FormatPlugin for TyranoPlugin {
             .to_path_buf()
     }
 
+    fn keeps_cleared_texts(&self) -> bool {
+        true
+    }
+
     fn prepare_revision_entries(
         &self,
         entries: &mut [StringEntry],

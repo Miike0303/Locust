@@ -4932,6 +4932,10 @@ impl FormatPlugin for RenPyPlugin {
         })
     }
 
+    fn keeps_cleared_texts(&self) -> bool {
+        true
+    }
+
     fn prepare_revision_entries(
         &self,
         entries: &mut [StringEntry],

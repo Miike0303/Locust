@@ -341,6 +341,10 @@ impl RevisionOriginal {
         Ok(file)
     }
 
+    pub(crate) fn content(&self) -> (&str, u64) {
+        (&self.sha256, self.size)
+    }
+
     pub fn read_text(&self) -> Result<String> {
         let path = checked_absolute(&self.path)?;
         let mut file = fs::File::open(&path)?;
