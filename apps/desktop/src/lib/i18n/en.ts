@@ -1687,6 +1687,7 @@ export const en = {
   "api.error.projectBusy":
     "A project operation is still running. Wait for it to finish before opening another project.",
   "api.error.glossaryConflict": "The glossary entry changed or was deleted while you were editing. Your draft is preserved. Cancel and reopen the entry to review the latest version.",
+  "api.error.otherProjectOpened": "Another project was opened in another window, so nothing was changed. If you were writing a text, copy it. Then open this project again and repeat the change.",
   "api.error.projectChanged": "The project changed while it was being read. Try again.",
   "api.error.noProjectOpen": "No project is open.",
   "api.error.pathNotFound": "Path not found.",

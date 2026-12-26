@@ -768,6 +768,39 @@ fn local_cors(policy: OriginPolicy) -> CorsLayer {
         .allow_headers(Any)
 }
 
+/// Browser tabs share the open project. A change names the project of its tab, so that
+/// it does not go to rows with the same ids in the one that another tab opened.
+async fn guard_project_of_tab(
+    state: Arc<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if let Some(expected) = request.headers().get("x-locust-database") {
+        let open = state.current_project.read().await.is_some();
+        let database = encode_uri_component(&state.db.path().to_string_lossy());
+        if open && expected.as_bytes() != database.as_bytes() {
+            let message = "another project was opened in another window; nothing was changed";
+            return (StatusCode::CONFLICT, message).into_response();
+        }
+    }
+    next.run(request).await
+}
+
+/// As the function of JavaScript.
+fn encode_uri_component(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => encoded.push(byte.into()),
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => {
+                encoded.push(byte.into())
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 async fn guard_local_client(
     policy: OriginPolicy,
     request: axum::extract::Request,
@@ -905,6 +938,10 @@ pub fn create_router_with_origins(state: Arc<AppState>, origins: OriginPolicy) -
         .route("/api/backups", get(list_backups))
         .route("/api/backups/:id/restore", post(restore_backup))
         .route("/api/backups/:id", delete(delete_backup))
+        .layer(middleware::from_fn({
+            let state = state.clone();
+            move |request, next| guard_project_of_tab(state.clone(), request, next)
+        }))
         // CORS is inner so allowed preflights are answered here. The guard is
         // the last layer, so axum runs it first and refuses foreign Origin/Host
         // before a handler (or this CORS layer) can run.
