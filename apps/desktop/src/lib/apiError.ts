@@ -451,28 +451,13 @@ export class ApiError extends Error {
 	}
 }
 
-const COPY_REFUSALS: readonly (MessageKey | undefined)[] = [
-	"api.error.binarySlotCapacity", "api.error.copyInsideGame", "api.error.diskSpace", "api.error.replaceOutputContainment",
-	"api.error.copyUnfinished", "api.error.copyOfInjected", "api.error.injectedFileChanged",
-];
-
 /** Refusals before the first write that keep the words of the backend. */
 const EARLY_REFUSAL = /^(\d{3}: )?\w+ error: (game busy: |an installed patch operation is unfinished; recover that patch before injecting|game changed while staging .*; no output installed)/;
-
-/** The backend refused a translated copy before it wrote anything. */
-export function isCopyRefusal(error: unknown): boolean {
-	return error instanceof ApiError && (COPY_REFUSALS.includes(error.key) || EARLY_REFUSAL.test(error.raw));
-}
 
 /** The backend refused an injection into the game itself, which is as it was. */
 export function isGameRefusal(error: unknown): boolean {
 	return error instanceof ApiError &&
 		(error.key === "api.error.diskSpace" || error.key === "api.error.injectedFileChanged" || EARLY_REFUSAL.test(error.raw));
-}
-
-/** The backend refused the originals of a patch before it wrote the patch. */
-export function isPackRefusal(error: unknown): boolean {
-	return error instanceof ApiError && /^(\d{3}: )?backup error: /.test(error.raw);
 }
 
 /** HTTP 200 health responses carry diagnostics rather than translated UI text. */
