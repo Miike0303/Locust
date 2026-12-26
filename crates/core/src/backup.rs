@@ -1462,10 +1462,12 @@ impl BackupManager {
             backup_dir.clone()
         };
         // The backup and the game are read, and what is different is replaced.
-        progress::step(
-            progress::Step::Restore,
-            summary.size_bytes.saturating_mul(3),
-        );
+        let (step, times) = if dry_run {
+            (progress::Step::Check, 2)
+        } else {
+            (progress::Step::Restore, 3)
+        };
+        progress::step(step, summary.size_bytes.saturating_mul(times));
         let inventory = scan(&payload, v2.is_none())?;
         // Older backups must not resurrect an insertion journal from another
         // point in time. Current backups exclude only recognized recovery data.
@@ -3864,6 +3866,24 @@ mod tests {
         });
         // The game before and after, each linked file, and the finished backup.
         assert_eq!(read, first.size_bytes * 4);
+    }
+
+    #[test]
+    fn a_restore_preview_shows_what_it_reads() {
+        let game = create_game_dir();
+        let root = tempdir();
+        let manager = BackupManager::new(root.path().to_owned());
+        let backup = manager.create_backup(game.path()).unwrap();
+        let progress = std::sync::Arc::new(progress::Progress::default());
+        let read = progress::track(&progress, || {
+            manager.preview_restore(&backup.id).unwrap();
+            progress.now().unwrap()
+        });
+        assert_eq!(read.step, progress::Step::Check);
+        assert_eq!(
+            (read.done, read.total),
+            (backup.size_bytes * 2, backup.size_bytes * 2)
+        );
     }
 
     #[test]
