@@ -66,6 +66,10 @@ fn merge_extracted(
             );
         }
     }
+    // Older versions saved the paths as they were typed.
+    if format == "unity" {
+        db.make_paths_absolute(game_root)?;
+    }
     let merge = match db.merge_extraction(format, entries, !preserve_missing, force)? {
         GuardedMerge::Merged(merge) => merge,
         GuardedMerge::Refused {
@@ -227,6 +231,10 @@ fn cmd_extract_with_registry(
             path.display()
         );
     }
+    let name = locust_core::extraction::game_folder_name(&path);
+    // Rows keep the path of their file, which must not depend on the folder that
+    // the command runs in.
+    let path = locust_core::extraction::whole_path(&path)?;
     let plugin = if let Some(ref fmt) = format {
         registry
             .get(fmt)
@@ -257,10 +265,7 @@ fn cmd_extract_with_registry(
         eprintln!("warning: {kind}{warning}");
     }
 
-    let db_path = output.unwrap_or_else(|| {
-        let name = locust_core::extraction::game_folder_name(&path);
-        PathBuf::from(format!("{name}.locust.db"))
-    });
+    let db_path = output.unwrap_or_else(|| PathBuf::from(format!("{name}.locust.db")));
 
     if total == 0 && extraction.complete && !db_path.exists() {
         anyhow::bail!(

@@ -918,6 +918,18 @@ impl Default for FormatRegistry {
     }
 }
 
+/// `path` from the root of its disk, as extraction saves it. Outside Windows only
+/// the disk can tell where `..` leads.
+pub fn whole_path(path: &Path) -> std::io::Result<PathBuf> {
+    let goes_up = path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir);
+    if goes_up && !cfg!(windows) {
+        return path.canonicalize();
+    }
+    std::path::absolute(path)
+}
+
 /// The name of the game's folder or file, also for paths such as `.` that do not end in it.
 pub fn game_folder_name(path: &Path) -> String {
     let resolved = path.file_name().is_none().then(|| path.canonicalize());
@@ -1380,7 +1392,11 @@ impl MultiLangInjector {
                         lang,
                     )?;
                     let backup = self.backup_manager.create_backup(&selected).map_err(|e| {
-                        without_backup(e, "injection is refused without a backup for recovery")
+                        without_backup(
+                            e,
+                            "injection is refused without a backup for recovery. Close the \
+                             programs that use the game, then re-run.",
+                        )
                     })?;
                     created_backup = Some(backup.id.clone());
                     Ok((backup, prior))
@@ -1671,7 +1687,7 @@ fn check_entries_for_target(
             })
             .ok_or_else(|| {
                 LocustError::InjectionError(format!(
-                    "entry '{}' references a file outside the selected game: {}",
+                    "entry '{}' references a file outside the selected game: {}. Select the folder that the project was extracted from; if the game was moved, extract its new folder into this project (`locust extract`, which names the option that it needs)",
                     entry.id,
                     entry.file_path.display()
                 ))

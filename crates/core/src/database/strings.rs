@@ -29,6 +29,13 @@ use super::{
 const EXTRACTED_FORMAT: &str = "extracted_format";
 
 impl Database {
+    /// The format whose extraction made the saved rows, when it was recorded.
+    pub fn extracted_format(&self) -> Result<Option<String>> {
+        Ok(self
+            .get_project_metadata(EXTRACTED_FORMAT)?
+            .and_then(|value| value.as_str().map(str::to_owned)))
+    }
+
     pub fn save_entries(&self, entries: &[StringEntry]) -> Result<usize> {
         let conn = lock_connection(&self.conn);
         // Single transaction: per-row implicit transactions fsync each insert,
