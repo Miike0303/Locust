@@ -22,7 +22,7 @@
 //! # Reader support
 //! Seek-based v3-v8 classic indexes, non-frozen v9 classic indexes, and v10-v11
 //! compact indexes with a full directory. Primary/secondary index reads share
-//! a 32 MiB cap. Selected LocRes records support uncompressed, Zlib and Gzip
+//! a 256 MiB cap. Selected LocRes records support uncompressed, Zlib and Gzip
 //! payloads with 64 MiB stored/output caps and SHA-1 validation.
 //!
 //! Frozen v9, v8A byte-method entries, path-hash-only archives without a full

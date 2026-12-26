@@ -345,7 +345,7 @@ fn native_duplicate_tuples_error_and_slash_identities_translate_independently() 
 
 #[test]
 fn resource_reads_more_partitions_than_the_bounded_handle_cache() {
-    let mut f = Fixture::build(1, 1, "../../../Game/Content/");
+    let mut f = Fixture::build(1, 1, "../../../Game/Content/", &[]);
     let ucas = fs::read(f.toc.with_extension("ucas")).unwrap();
     set32(&mut f.bytes, 52, 64);
     f.bytes[88..96].copy_from_slice(&1u64.to_le_bytes());

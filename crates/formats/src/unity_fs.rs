@@ -1011,6 +1011,10 @@ fn decompress_blob_into(
             Ok(())
         }
         COMPRESSION_LZ4 | COMPRESSION_LZ4HC => {
+            // LZ4 gives at most 255 bytes for each one that it reads.
+            if uncompressed / 255 > src.len() {
+                return Err(err(label, format!("{what}: LZ4 data is too short")));
+            }
             let start = out.len();
             out.resize(start + uncompressed, 0);
             let written = lz4_flex::decompress_into(src, &mut out[start..])
@@ -1242,9 +1246,19 @@ mod tests {
     #[test]
     fn a_big_bundle_is_not_refused_for_its_size() {
         let mut bytes = build_test_bundle(&[("CAB", &[0; 64])], false, 6, false, true);
-        let info = bytes.len() - 58; // hash, block count, block, node count, node
-        assert_eq!(bytes[info + 20..info + 24], 64u32.to_be_bytes());
-        bytes[info + 20..info + 24].copy_from_slice(&(1025u32 << 20).to_be_bytes());
+        let header = UnityFsArchive::parse(bytes.clone(), "small")
+            .unwrap()
+            .header;
+        let end = bytes.len() - header.compressed_blocks_info_size as usize;
+        let mut info = lz4_flex::decompress(&bytes[end..], 58).unwrap();
+        assert_eq!(info[20..24], 64u32.to_be_bytes()); // after the hash and the count
+        info[20..24].copy_from_slice(&(1025u32 << 20).to_be_bytes());
+        bytes.truncate(end);
+        bytes.extend_from_slice(&info);
+        let size = bytes.len() as u64;
+        bytes[30..38].copy_from_slice(&size.to_be_bytes());
+        bytes[38..42].copy_from_slice(&58u32.to_be_bytes());
+        bytes[46..50].copy_from_slice(&(header.flags & !COMPRESSION_MASK).to_be_bytes());
         let error = UnityFsArchive::parse(bytes, "big.unity3d").unwrap_err();
         assert!(error.message.contains("uncompressed blob"), "{error}");
     }
