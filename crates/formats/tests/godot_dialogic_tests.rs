@@ -523,13 +523,14 @@ async fn godot_dialogic_real_plugin_source_scope_refuses_before_core_writes() {
     let injector = MultiLangInjector::new(registry, db, manager);
     for mode in [OutputMode::Replace, OutputMode::Add] {
         let (tx, _rx) = tokio::sync::mpsc::channel(20);
+        let folder = (mode == OutputMode::Replace).then(|| output.clone());
         let error = injector
             .inject(
                 &category,
                 "godot-dialogic",
                 mode,
                 vec!["es".into()],
-                Some(output.clone()),
+                folder,
                 tx,
             )
             .await
