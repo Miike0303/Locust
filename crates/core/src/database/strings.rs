@@ -1618,7 +1618,31 @@ impl Database {
                 if let Some(old) = existing.get(&id) {
                     let pivoted = old.metadata.contains_key(INJECTION_SOURCE_METADATA_KEY);
                     let source_changed = !pivoted && old.source != entry.source;
-                    let status = if source_changed {
+                    // The game has again the text that was translated: the translation is
+                    // of this text, so it is as good as before.
+                    let returned = old
+                        .metadata
+                        .get(STALE_TRANSLATION_METADATA_KEY)
+                        .filter(|marker| {
+                            !pivoted
+                                && old.status == StringStatus::Pending.to_string()
+                                && has_saved_translation(&old.translation)
+                                && marker["version"] == 1
+                                && marker["translated_source_sha256"] == entry.source_hash()
+                                // Another text was written since, for another source.
+                                && marker.get("translation_sha256").is_none_or(|hash| {
+                                    let text = old.translation.as_deref().unwrap_or_default();
+                                    *hash == sha256_hex(text.as_bytes())
+                                })
+                        })
+                        .map(|marker| {
+                            // Older versions did not keep the status.
+                            let status = marker["translated_status"].as_str().unwrap_or_default();
+                            status.parse().unwrap_or(StringStatus::Translated)
+                        });
+                    let status = if let Some(status) = &returned {
+                        status.to_string()
+                    } else if source_changed {
                         stats.stale_source_reset += 1;
                         if has_saved_translation(&old.translation) {
                             stats.lost_translations += 1;
@@ -1633,7 +1657,10 @@ impl Database {
                         entry.source.as_str()
                     };
                     let mut metadata = persist_original_metadata(&tx, entry, &mut originals)?;
-                    if let Some(marker) = old.metadata.get(STALE_TRANSLATION_METADATA_KEY) {
+                    let marker = old.metadata.get(STALE_TRANSLATION_METADATA_KEY);
+                    if returned.is_some() {
+                        // The marker goes.
+                    } else if let Some(marker) = marker {
                         // Refreshing locators must never silently accept an old
                         // translation. Preserve its first source hash over any
                         // number of edits; corrupt/unknown markers remain errors.
@@ -1655,12 +1682,15 @@ impl Database {
                             .as_deref()
                             .is_some_and(|text| !text.trim().is_empty())
                     {
+                        let text = old.translation.as_deref().unwrap_or_default();
                         metadata.insert(
                             STALE_TRANSLATION_METADATA_KEY.into(),
                             serde_json::json!({
                                 "version": 1,
                                 "translated_source_sha256": sha256_hex(old.source.as_bytes()),
                                 "current_source_sha256": sha256_hex(source.as_bytes()),
+                                "translated_status": old.status,
+                                "translation_sha256": sha256_hex(text.as_bytes()),
                             }),
                         );
                     }

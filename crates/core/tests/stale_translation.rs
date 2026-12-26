@@ -73,13 +73,13 @@ fn saved_result(id: &str, text: &str) -> TranslationResult {
 }
 
 #[tokio::test]
-async fn stale_marker_survives_repeat_merge_reopen_further_edits_and_source_reversion() {
+async fn stale_marker_survives_repeat_merge_reopen_and_further_edits() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("project.db");
     let db = Database::open(&path).unwrap();
     stale(&db).await;
     let first_hash = entry("村へ行く").source_hash();
-    for source in ["海へ行く", "山へ行く", "村へ行く"] {
+    for source in ["海へ行く", "山へ行く", "山へ行く"] {
         db.merge_entries_preserving_missing(&[entry(source)])
             .unwrap();
         db.reopen(&path).unwrap();
@@ -122,6 +122,69 @@ async fn stale_marker_survives_repeat_merge_reopen_further_edits_and_source_reve
         .unwrap()
         .iter()
         .any(|issue| matches!(issue.kind, ValidationKind::StaleTranslation)));
+}
+
+/// As after a wrong version of the game, or one with half a patch.
+#[tokio::test]
+async fn a_translation_is_current_again_when_its_text_returns() {
+    for status in [StringStatus::Translated, StringStatus::Approved] {
+        let db = Database::open_in_memory().unwrap();
+        db.save_entries(&[entry("村へ行く")]).unwrap();
+        let saved = db.save_translation_and_status_if_unchanged(
+            "row",
+            "Go to village",
+            "manual",
+            Some(status.clone()),
+            None,
+        );
+        saved.await.unwrap();
+        for source in ["海へ行く", "山へ行く"] {
+            let stats = db.merge_entries(&[entry(source)]).unwrap();
+            assert_eq!(stats.stale_source_reset, 1);
+            let row = db.get_entry("row").unwrap().unwrap();
+            assert_eq!(row.status, StringStatus::Pending);
+        }
+        let stats = db.merge_entries(&[entry("村へ行く")]).unwrap();
+        assert_eq!((stats.stale_source_reset, stats.lost_translations), (0, 0));
+        let row = db.get_entry("row").unwrap().unwrap();
+        assert_eq!(row.status, status);
+        assert_eq!(row.translation.as_deref(), Some("Go to village"));
+        assert!(!row.metadata.contains_key(STALE_TRANSLATION_METADATA_KEY));
+        row.require_current_translation().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_translation_written_for_the_new_text_is_not_current_for_the_old_one() {
+    let db = Database::open_in_memory().unwrap();
+    stale(&db).await;
+    db.save_translation("row", "Go to sea", "manual")
+        .await
+        .unwrap();
+    db.merge_entries(&[entry("村へ行く")]).unwrap();
+    let row = db.get_entry("row").unwrap().unwrap();
+    assert_eq!(row.status, StringStatus::Pending);
+    assert!(row.require_current_translation().is_err());
+}
+
+#[tokio::test]
+async fn a_text_changed_in_an_outdated_row_does_not_become_current() {
+    let db = Database::open_in_memory().unwrap();
+    stale(&db).await;
+    let update = locust_core::database::TranslationBatchItem {
+        id: "row".into(),
+        translation: "Go to town".into(),
+        expected_translation: Some(Some("Go to village".into())),
+    };
+    let saved = db
+        .save_translations_batch_if_unchanged(vec![update], "manual")
+        .await
+        .unwrap();
+    assert_eq!(saved.applied, 1);
+    db.merge_entries(&[entry("村へ行く")]).unwrap();
+    let row = db.get_entry("row").unwrap().unwrap();
+    assert_eq!(row.status, StringStatus::Pending);
+    assert!(row.require_current_translation().is_err());
 }
 
 #[tokio::test]
