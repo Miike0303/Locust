@@ -238,6 +238,28 @@ pub struct GlossaryEntry {
     pub case_sensitive: bool,
 }
 
+impl GlossaryEntry {
+    /// Empty fields never match, and neither does a pair that is not `<source>-<target>`.
+    pub fn usable(&self) -> std::result::Result<(), String> {
+        for (field, value) in [
+            ("term", &self.term),
+            ("translation", &self.translation),
+            ("lang_pair", &self.lang_pair),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!("empty {field}"));
+            }
+        }
+        match self.lang_pair.split_once('-') {
+            Some((source, target)) if !source.is_empty() && !target.is_empty() => Ok(()),
+            _ => Err(format!(
+                "language pair '{}' must name the source and the target language, for example en-es",
+                self.lang_pair
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlossaryMergeReport {
     pub added: usize,

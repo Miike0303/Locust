@@ -69,6 +69,7 @@ pub(crate) async fn add_glossary(
         .map_err(|e| {
             let status = match &e {
                 GlossarySaveError::Conflict => StatusCode::CONFLICT,
+                GlossarySaveError::Unusable(_) => StatusCode::BAD_REQUEST,
                 GlossarySaveError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             err(status, e)
@@ -1388,6 +1389,42 @@ mod tests {
             state.glossary.lookup_exact("hp", "en", "es").as_deref(),
             Some("PV")
         );
+    }
+
+    /// Such an entry would make rows fail, or never apply.
+    #[tokio::test]
+    async fn an_entry_that_can_never_apply_is_refused() {
+        let (url, _h, state) = setup_with_state().await;
+        mark_project_open(&state).await;
+        for (term, translation, lang_pair, reason) in [
+            ("Guild", " ", "en-es", "empty translation"),
+            ("", "Gremio", "en-es", "empty term"),
+            (
+                "Guild",
+                "Gremio",
+                "es",
+                "must name the source and the target",
+            ),
+            (
+                "Guild",
+                "Gremio",
+                "-es",
+                "must name the source and the target",
+            ),
+        ] {
+            let response = client()
+                .post(format!("{url}/api/glossary"))
+                .json(&serde_json::json!({
+                    "term": term, "translation": translation, "lang_pair": lang_pair
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{reason}");
+            let body = response.text().await.unwrap();
+            assert!(body.contains(reason), "{body}");
+            assert!(state.glossary.get_all(lang_pair).unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
