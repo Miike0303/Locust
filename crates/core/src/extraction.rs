@@ -2303,7 +2303,7 @@ mod tests {
             "no-restore",
             "wrong-output",
             "wrong-language",
-            "add",
+            "unknown-mode",
             "aborted",
             "unknown",
         ] {
@@ -2324,8 +2324,8 @@ mod tests {
                     let path = operation.join("identity.json");
                     let mut identity: serde_json::Value =
                         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-                    if variant == "add" {
-                        identity["mode"] = "add".into();
+                    if variant == "unknown-mode" {
+                        identity["mode"] = serde_json::Value::Null;
                     } else {
                         identity["language"] = "fr".into();
                     }

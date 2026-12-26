@@ -37,6 +37,22 @@ impl std::fmt::Display for OtherFormat {
 
 impl std::error::Error for OtherFormat {}
 
+/// The files of the game are those of an installed patch.
+#[derive(Debug)]
+struct PatchedGame(String);
+
+impl std::fmt::Display for PatchedGame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}. `locust patch-rollback <game>` undoes it; `--force` merges anyway.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for PatchedGame {}
+
 fn merge_extracted(
     db: &Database,
     db_path: &Path,
@@ -65,6 +81,12 @@ fn merge_extracted(
                 game_root.display()
             );
         }
+    }
+    let stats = db.get_stats()?;
+    if !force && stats.translated + stats.reviewed + stats.approved > 0 {
+        let files = entries.iter().map(|entry| entry.file_path.as_path());
+        locust_core::project::refuse_patched_game(game_root, files)
+            .map_err(|error| PatchedGame(error.to_string()))?;
     }
     // Older versions saved the paths as they were typed.
     if format == "unity" {
@@ -128,7 +150,7 @@ fn preview_extract_merge_in(
     };
     match merge(force) {
         // A refused merge writes nothing: show what `--force` would do.
-        Err(error) if error.is::<OtherFormat>() => {
+        Err(error) if error.is::<OtherFormat>() || error.is::<PatchedGame>() => {
             eprintln!("warning: {error} A real extract would stop here.");
             merge(true)
         }

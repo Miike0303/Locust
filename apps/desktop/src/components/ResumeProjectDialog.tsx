@@ -3,6 +3,7 @@ import {
   getProjectOpenChoice, resolveProjectOpenChoice, subscribeProjectOpenChoice,
   type ProjectOpenChoice, type ProjectOpenChoiceRequest,
 } from "../lib/openProjectFlow";
+import { localizeApiError } from "../lib/apiError";
 import { useT } from "../lib/i18n";
 import {
   useModalA11y, MODAL_BACKDROP_CLASS, MODAL_HEADER_CLASS, MODAL_BODY_CLASS, MODAL_FOOTER_CLASS, modalPanelClass,
@@ -44,7 +45,7 @@ export default function ResumeProjectDialog({ request, onChoose }: Props) {
           <p className="break-all font-mono text-caption">{request.gamePath}</p>
           {request.preflight.kind === "needs_attention" && (
             <p className="whitespace-pre-wrap break-words text-warning">
-              {request.preflight.reason}
+              {localizeApiError(request.preflight.reason)}
             </p>
           )}
           <p>{t("resume.refreshWarning")}</p>

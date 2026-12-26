@@ -946,7 +946,8 @@ pub(crate) fn verified_reverted_direct_files(
         let Some(identity) = committed_identity(generation, None)? else {
             continue;
         };
-        if identity.mode != Some(InjectionMode::Direct) || identity.language != recording.lang {
+        // Direct or Add: not an injection of an older version, whose mode is unknown.
+        if identity.mode.is_none() || identity.language != recording.lang {
             continue;
         }
         ensure_no_links(&root, &relative)?;
