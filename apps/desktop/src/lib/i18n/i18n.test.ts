@@ -8,7 +8,7 @@ import ts from "typescript";
 import { en } from "./en.ts";
 import { es } from "./es.ts";
 import { setLocale, t, translate } from "./index.ts";
-import { formatDescriptionKey, KNOWN_FORMAT_IDS } from "../formatDescriptions.ts";
+import { formatDescriptionKey } from "../formatDescriptions.ts";
 import { projectOpenMergeNotice } from "../projectOpenMerge.ts";
 
 const enKeys = Object.keys(en).sort();
@@ -98,10 +98,11 @@ assert.equal(
   "5 items",
 );
 
-// Format cards: translated user-facing descriptions, no developer notes.
-for (const id of KNOWN_FORMAT_IDS) {
+// Format cards: translated user-facing descriptions, no developer notes. A test of
+// crates/formats checks that each registered format has one.
+for (const id of Object.keys(en).filter(key => key.startsWith("format.desc.")).map(key => key.slice("format.desc.".length))) {
   const key = formatDescriptionKey(id);
-  assert.ok(key, `missing format.desc.${id}`);
+  assert.ok(key, id);
   for (const locale of ["en", "es"] as const) {
     const text = translate(locale === "en" ? en : es, locale, key);
     assert.ok(text.length > 0 && text !== key, `${locale} ${id}`);
