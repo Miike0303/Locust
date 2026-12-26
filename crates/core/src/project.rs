@@ -20,6 +20,7 @@ use crate::models::{OutputMode, StringEntry, INJECTION_SOURCE_METADATA_KEY};
 pub fn lock_game_source(path: &Path) -> Result<crate::patch::GameLock> {
     let lock = lock_saved_game(path)?;
     crate::extraction::refuse_unfinished_copy(lock.root())?;
+    crate::backup::refuse_unfinished_restore(lock.root(), None)?;
     Ok(lock)
 }
 
@@ -34,7 +35,7 @@ fn lock_saved_game(path: &Path) -> Result<crate::patch::GameLock> {
         selected.as_path()
     };
     let lock = crate::patch::GameLock::acquire(root)?;
-    crate::injection_transaction::ensure_no_pending_under_lock(&lock)?;
+    crate::injection_transaction::ensure_no_injection_pending(&lock)?;
     Ok(lock)
 }
 

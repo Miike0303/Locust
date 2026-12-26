@@ -455,6 +455,11 @@ pub fn ensure_no_pending(game_path: &Path) -> Result<()> {
 }
 
 pub fn ensure_no_pending_under_lock(lock: &GameLock) -> Result<()> {
+    crate::backup::refuse_unfinished_restore(lock.root(), None)?;
+    ensure_no_injection_pending(lock)
+}
+
+pub(crate) fn ensure_no_injection_pending(lock: &GameLock) -> Result<()> {
     if let Some(operation) = load(lock.root())? {
         if operation.phase.pending().is_some() {
             return Err(error(format!("injection {} is unfinished ({:?}); inspect injection status and recover before modifying this game", operation.active.transaction_id, operation.phase)));
