@@ -431,37 +431,48 @@ pub struct BackupStorageUsage {
 
 type PayloadIndex = BTreeMap<(u64, String), Vec<PathBuf>>;
 
-fn try_link_payload(
-    candidates: &[PathBuf],
-    destination: &Path,
+/// A file of the game, and its place in a new backup.
+struct PayloadFile {
+    source: PathBuf,
+    destination: PathBuf,
     size: u64,
-    sha256: &str,
-    permissions: &fs::Permissions,
-    link_file: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<bool> {
-    let matches = |path: &Path| -> Result<bool> {
-        checked_absolute(path)?;
-        let meta = fs::metadata(path)?;
-        if !meta.is_file() || meta.len() != size || meta.permissions() != *permissions {
-            return Ok(false);
+    sha256: String,
+    permissions: fs::Permissions,
+}
+
+impl PayloadFile {
+    /// Share the payload of another backup that has the same content.
+    fn try_link(
+        &self,
+        candidates: &PayloadIndex,
+        link_file: &impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<bool> {
+        let usable = |path: &Path| -> Result<bool> {
+            checked_absolute(path)?;
+            let meta = fs::metadata(path)?;
+            Ok(meta.is_file() && meta.len() == self.size && meta.permissions() == self.permissions)
+        };
+        let key = (self.size, self.sha256.clone());
+        for candidate in candidates.get(&key).into_iter().flatten() {
+            // Manifests are only an index: missing, damaged, or unsafe payloads are
+            // never trusted. A different permission set also needs its own copy.
+            if !usable(candidate).unwrap_or(false)
+                || link_file(candidate, &self.destination).is_err()
+            {
+                continue;
+            }
+            // Only the linked name is hashed: the candidate can change until then.
+            // Unlink before copying; never truncate a shared inode.
+            let linked = usable(&self.destination).and_then(|usable| {
+                Ok(usable && sha256_file(&self.destination)? == (self.sha256.clone(), self.size))
+            });
+            if linked.unwrap_or(false) {
+                return Ok(true);
+            }
+            fs::remove_file(&self.destination)?;
         }
-        let (digest, actual_size) = sha256_file(path)?;
-        Ok(actual_size == size && digest == sha256)
-    };
-    for candidate in candidates {
-        // Manifests are only an index: missing, damaged, or unsafe payloads are
-        // never trusted. A different permission set also needs its own copy.
-        if !matches(candidate).unwrap_or(false) || link_file(candidate, destination).is_err() {
-            continue;
-        }
-        // Recheck the linked name in case the candidate changed between hashing
-        // and linking. Unlink before copying; never truncate a shared inode.
-        if matches(destination).unwrap_or(false) {
-            return Ok(true);
-        }
-        fs::remove_file(destination)?;
+        Ok(false)
     }
-    Ok(false)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1051,7 +1062,7 @@ impl BackupManager {
     fn create_backup_with_linker(
         &self,
         game_path: &Path,
-        mut link_file: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+        link_file: impl Fn(&Path, &Path) -> std::io::Result<()> + Sync,
     ) -> Result<BackupEntry> {
         let source = checked_absolute(game_path)?.canonicalize()?;
         let kind = if source.is_dir() {
@@ -1102,8 +1113,7 @@ impl BackupManager {
         let unfinished = UnfinishedBackup(Some(path.clone()));
         let payload = path.join("payload");
         fs::create_dir(&payload)?;
-        let mut copies = Vec::new();
-        let mut copy_bytes = 0u64;
+        let mut files = Vec::new();
         for (rel, entry) in &inventory {
             let dest = payload.join(rel);
             match entry {
@@ -1118,33 +1128,36 @@ impl BackupManager {
                         source.join(rel)
                     };
                     checked_absolute(&src)?;
-                    let permissions = fs::metadata(&src)?.permissions();
-                    if let Some(paths) = candidates.get(&(*size, sha256.clone())) {
-                        if try_link_payload(
-                            paths,
-                            &dest,
-                            *size,
-                            sha256,
-                            &permissions,
-                            &mut link_file,
-                        )? {
-                            continue;
-                        }
-                    }
-                    copy_bytes = copy_bytes.saturating_add(*size);
-                    copies.push((src, dest));
+                    files.push(PayloadFile {
+                        permissions: fs::metadata(&src)?.permissions(),
+                        source: src,
+                        destination: dest,
+                        size: *size,
+                        sha256: sha256.clone(),
+                    });
                 }
             }
         }
+        let workers = file_worker_count(files.len(), size_bytes);
+        let linked = bounded_file_work(&files, workers, |file| {
+            file.try_link(&candidates, &link_file)
+        })?;
+        let copies: Vec<_> = files
+            .iter()
+            .zip(linked)
+            .filter_map(|(file, linked)| (!linked).then_some(file))
+            .collect();
+        let copy_bytes = copies.iter().map(|file| file.size).sum();
         let place = format!(
             "the backup of the game in \"{}\"",
             self.backup_root.display()
         );
         crate::patch::diskspace::ensure_room(&payload, copy_bytes, &place)?;
         let workers = file_worker_count(copies.len(), copy_bytes);
-        bounded_file_work(&copies, workers, |(src, dest)| {
-            checked_absolute(src)?;
-            let mut input = fs::File::open(src)?;
+        bounded_file_work(&copies, workers, |file| {
+            let dest = &file.destination;
+            checked_absolute(&file.source)?;
+            let mut input = fs::File::open(&file.source)?;
             let permissions = input.metadata()?.permissions();
             // Payloads are immutable once published. In particular,
             // create_new must never open an existing hard link to write.
@@ -1930,6 +1943,7 @@ impl BackupManager {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     thread_local! {
         pub(super) static REFERENCE_PROFILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
@@ -3776,9 +3790,9 @@ mod tests {
         let manager = BackupManager::new(root.path().to_owned());
         let first = manager.create_backup(game.path()).unwrap();
         let before = fs::metadata(&source).unwrap();
-        let mut attempts = 0;
+        let attempts = AtomicUsize::new(0);
         let result = manager.create_backup_with_linker(game.path(), |_, _| {
-            attempts += 1;
+            attempts.fetch_add(1, Ordering::SeqCst);
             fs::write(&source, b"modified")?;
             fs::File::options()
                 .write(true)
@@ -3789,7 +3803,7 @@ mod tests {
                 "force independent copy after source drift",
             ))
         });
-        assert!(attempts >= 1);
+        assert!(attempts.into_inner() >= 1);
         assert!(result.is_err());
         assert_eq!(fs::metadata(&source).unwrap().len(), before.len());
         assert_eq!(
@@ -3838,22 +3852,37 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_backup_reads_the_game_four_times() {
+        let game = create_game_dir();
+        let root = tempdir();
+        let manager = BackupManager::new(root.path().to_owned());
+        let first = manager.create_backup(game.path()).unwrap();
+        let progress = std::sync::Arc::new(progress::Progress::default());
+        let read = progress::track(&progress, || {
+            manager.create_backup(game.path()).unwrap();
+            progress.now().unwrap().done
+        });
+        // The game before and after, each linked file, and the finished backup.
+        assert_eq!(read, first.size_bytes * 4);
+    }
+
+    #[test]
     fn backup_dedupe_link_failure_falls_back_to_copy() {
         let game = create_game_dir();
         let root = tempdir();
         let manager = BackupManager::new(root.path().to_owned());
         let first = manager.create_backup(game.path()).unwrap();
-        let mut attempts = 0;
+        let attempts = AtomicUsize::new(0);
         let second = manager
             .create_backup_with_linker(game.path(), |_, _| {
-                attempts += 1;
+                attempts.fetch_add(1, Ordering::SeqCst);
                 Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "injected hard-link failure",
                 ))
             })
             .unwrap();
-        assert_eq!(attempts, first.file_count);
+        assert_eq!(attempts.into_inner(), first.file_count);
         for (rel, entry) in scan_source(game.path()).unwrap() {
             if matches!(entry, InventoryEntry::File { .. }) {
                 assert_payload_sharing(&first, &second, &rel, false);
@@ -3878,15 +3907,15 @@ mod tests {
         fs::write(game.path().join("a"), b"original").unwrap();
         let manager = BackupManager::new(root.path().to_owned());
         let first = manager.create_backup(game.path()).unwrap();
-        let mut attempts = 0;
+        let attempts = AtomicUsize::new(0);
         let second = manager
             .create_backup_with_linker(game.path(), |from, to| {
-                attempts += 1;
+                attempts.fetch_add(1, Ordering::SeqCst);
                 fs::write(from, b"corrupt!")?;
                 fs::hard_link(from, to)
             })
             .unwrap();
-        assert_eq!(attempts, 1);
+        assert_eq!(attempts.into_inner(), 1);
         assert_payload_sharing(&first, &second, Path::new("a"), false);
         assert_eq!(fs::read(first.path.join("payload/a")).unwrap(), b"corrupt!");
         assert_eq!(
