@@ -71,7 +71,16 @@ const GENERATED: [&str; 2] = ["locust_languages.rpyc", "zzz_locust_translate.rpy
 /// patch itself replaced the compiled script, the undo puts the original back.
 fn compiled_scripts(game_root: &Path) -> Vec<(std::path::PathBuf, bool)> {
     use md5::{Digest, Md5};
-    let Ok(PatchStatus::Patched(receipt)) = PatchStore::new(game_root).status() else {
+    let store = PatchStore::new(game_root);
+    let Ok(mut status) = store.status() else {
+        return Vec::new();
+    };
+    if let Ok(Some(backup)) = store.read_backup_manifest() {
+        if absent_before(&store, &mut status, &backup).is_err() {
+            return Vec::new(); // the undo refuses it and says why
+        }
+    }
+    let PatchStatus::Patched(receipt) = status else {
         return Vec::new();
     };
     let added = receipt.added.iter().filter_map(|file| {
@@ -214,10 +223,13 @@ fn rollback_under_lock_impl(
     let game_root = game_lock.root();
     super::zipsec::ensure_safe_store(game_root)?;
     let store = PatchStore::new(game_root);
-    let status = store.status()?;
+    let mut status = store.status()?;
     // One immutable restore plan, validated in every state before the first
     // added-file deletion, restored destination, or rolling-back marker.
     let backup_manifest = store.read_backup_manifest()?;
+    if let Some(backup) = &backup_manifest {
+        absent_before(&store, &mut status, backup)?;
+    }
     if let Some(backup) = &backup_manifest {
         let replaced = match &status {
             PatchStatus::Patched(receipt) => &receipt.replaced[..],
@@ -639,6 +651,66 @@ fn remove_empty_dirs(game_root: &Path, created: &[String]) {
             let _ = fs::remove_dir(&path); // only if empty
         }
     }
+}
+
+/// A forced install writes a file that the game should have but lacks. It is recorded
+/// as replaced, with nothing in the backup: undoing it is deleting it, as an added one.
+/// A copy that the backup has but does not list is an original that a later install
+/// found there: that file stays as it is, for the check that refuses the undo.
+fn absent_before(
+    store: &PatchStore,
+    status: &mut PatchStatus,
+    backup: &BackupManifest,
+) -> Result<()> {
+    let (replaced, added) = match status {
+        PatchStatus::Patched(receipt) if receipt.forced => {
+            (&mut receipt.replaced, &mut receipt.added)
+        }
+        PatchStatus::Interrupted(journal) if journal.plan.forced => {
+            (&mut journal.plan.replaced, &mut journal.plan.added)
+        }
+        _ => return Ok(()),
+    };
+    let mut saved = HashSet::new();
+    for file in &backup.files {
+        saved.insert(case_fold_key(&safe_stored_rel(&file.path)?));
+    }
+    for file in std::mem::take(replaced) {
+        let relative = safe_stored_rel(&file.path)?;
+        let copy = store.backup_files_dir().join(&relative);
+        // Installing twice saves the file of the patch itself: that is no original.
+        let no_copy = match fs::symlink_metadata(&copy) {
+            Ok(meta) => {
+                meta.is_file() && sha256_path(&copy).is_ok_and(|hash| hash == file.patched_sha256)
+            }
+            Err(error) => {
+                error.kind() == std::io::ErrorKind::NotFound || nothing_can_be_there(&error)
+            }
+        };
+        if saved.contains(&case_fold_key(&relative)) || !no_copy {
+            replaced.push(file);
+            continue;
+        }
+        // The user put the original there since: it is not a file of the patch.
+        let target = store.game_root().join(&relative);
+        if file.original_sha256.is_some() && target.is_file() {
+            // Another program may hold it: it could be that original.
+            let hash = sha256_path(&target).map_err(|error| {
+                let path = &file.path;
+                LocustError::PatchError(format!(
+                    "cannot read {path}: {error} — nothing was changed"
+                ))
+            })?;
+            if file.original_sha256 == Some(hash) {
+                continue;
+            }
+        }
+        added.push(ReceiptAdded {
+            path: file.path,
+            patched_sha256: file.patched_sha256,
+        });
+    }
+    Ok(())
 }
 
 /// The manifest remains the restore authority, but cannot silently omit an
