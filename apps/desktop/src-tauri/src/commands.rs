@@ -1998,7 +1998,7 @@ mod tests {
                     serde_json::json!({"provider_id": provider, "options": options}),
                 )
                 .unwrap();
-                let resolved = params.options.resolve(&params.provider_id, None);
+                let resolved = params.options.resolve(&params.provider_id, None, None);
                 assert_eq!(
                     (
                         resolved.batch_size,

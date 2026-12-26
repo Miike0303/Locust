@@ -9,7 +9,10 @@ use locust_core::config::AppConfig;
 use locust_core::database::Database;
 use locust_core::glossary::Glossary;
 use locust_core::models::ProgressEvent;
-use locust_core::translation::{run_fallback_chain, TranslationOptions, TranslationProvider};
+use locust_core::translation::{
+    bills_per_request, run_fallback_chain, settings_cost_limit, TranslationOptions,
+    TranslationProvider,
+};
 
 use crate::util::{format_duration, format_observed_cost, open_existing_project};
 
@@ -31,18 +34,11 @@ fn cli_translation_options(
     }
 }
 
-/// Whether each request costs money. A subscription does not, and has no price
-/// that a limit could be checked against.
-fn bills_per_request(provider: &dyn TranslationProvider) -> bool {
-    !provider.is_free() && !matches!(provider.id(), "grok-sub" | "antigravity")
-}
-
-/// The limit of Settings bounds a run with a paid provider that has none of its
-/// own. `--cost-limit inf` lifts it.
-fn effective_cost_limit(option: Option<f64>, settings: Option<f64>, paid: bool) -> Option<f64> {
+/// `--cost-limit inf` lifts the limit of Settings.
+fn effective_cost_limit(option: Option<f64>, settings: Option<f64>) -> Option<f64> {
     match option {
         Some(limit) => (limit != f64::INFINITY).then_some(limit),
-        None => settings.filter(|_| paid),
+        None => settings,
     }
 }
 
@@ -73,19 +69,17 @@ pub(crate) async fn cmd_translate(
     let chain: Vec<String> = std::iter::once(provider_id.clone())
         .chain(fallback)
         .collect();
-    let providers = || chain.iter().filter_map(|id| provider_reg.get(id));
-    let paid = providers().any(|p| bills_per_request(&*p));
-    // One limit covers the whole chain, and it would stop a subscription.
-    let subscription = providers().any(|p| !p.is_free() && !bills_per_request(&*p));
-    if let (true, true, None, Some(limit)) =
-        (paid, subscription, cost_limit, config.default_cost_limit)
+    let providers: Vec<_> = chain.iter().filter_map(|id| provider_reg.get(id)).collect();
+    let from_settings = settings_cost_limit(&providers, config.default_cost_limit);
+    let paid = providers.iter().any(|p| bills_per_request(&**p));
+    if let (true, None, None, Some(limit)) =
+        (paid, from_settings, cost_limit, config.default_cost_limit)
     {
         eprintln!(
             "Cost limit from Settings (${limit}) not applied: this chain has a subscription, which has no price per request"
         );
     }
-    let paid = paid && !subscription;
-    let cost_limit_usd = effective_cost_limit(cost_limit, config.default_cost_limit, paid);
+    let cost_limit_usd = effective_cost_limit(cost_limit, from_settings);
     if let (None, Some(limit)) = (cost_limit, cost_limit_usd) {
         eprintln!(
             "Cost limit from Settings: ${limit} (--cost-limit <USD> sets another one, --cost-limit inf lifts it)"
@@ -517,14 +511,13 @@ mod tests {
 
     #[test]
     fn the_cost_limit_of_settings_bounds_paid_runs_without_their_own() {
-        for (option, settings, paid, expected) in [
-            ("", Some(5.0), true, Some(5.0)),
-            ("", Some(5.0), false, None),
-            ("", None, true, None),
-            ("--cost-limit=2", Some(5.0), true, Some(2.0)),
-            ("--cost-limit=0", Some(5.0), true, Some(0.0)),
-            ("--cost-limit=2", Some(5.0), false, Some(2.0)),
-            ("--cost-limit=inf", Some(5.0), true, None),
+        for (option, settings, expected) in [
+            ("", Some(5.0), Some(5.0)),
+            ("", None, None),
+            ("--cost-limit=2", Some(5.0), Some(2.0)),
+            ("--cost-limit=0", Some(5.0), Some(0.0)),
+            ("--cost-limit=2", None, Some(2.0)),
+            ("--cost-limit=inf", Some(5.0), None),
         ] {
             let args = ["locust", "translate", "project.db", "-p", "claude"]
                 .into_iter()
@@ -534,9 +527,9 @@ mod tests {
                 panic!("expected translate")
             };
             assert_eq!(
-                effective_cost_limit(cost_limit, settings, paid),
+                effective_cost_limit(cost_limit, settings),
                 expected,
-                "{option} {settings:?} {paid}"
+                "{option} {settings:?}"
             );
         }
     }

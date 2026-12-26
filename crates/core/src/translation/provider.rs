@@ -219,7 +219,9 @@ pub struct TranslationOptionsRequest {
     pub target_lang: String,
     pub batch_size: Option<usize>,
     pub max_concurrent: Option<usize>,
-    pub cost_limit_usd: Option<f64>,
+    /// Missing uses the limit of Settings; explicit null runs without one.
+    #[serde(default, deserialize_with = "keep_explicit_null")]
+    pub cost_limit_usd: Option<Option<f64>>,
     pub game_context: Option<String>,
     pub use_glossary: bool,
     pub use_memory: bool,
@@ -231,7 +233,7 @@ pub struct TranslationOptionsRequest {
     #[serde(default)]
     pub file_priority: Vec<PathBuf>,
     /// Missing uses the provider budget; explicit null still disables the cap.
-    #[serde(default, deserialize_with = "deserialize_batch_token_override")]
+    #[serde(default, deserialize_with = "keep_explicit_null")]
     pub max_batch_tokens: Option<Option<usize>>,
     #[serde(default)]
     pub allow_lossy_binary_fit: bool,
@@ -240,13 +242,33 @@ pub struct TranslationOptionsRequest {
     pub dialogue_window: Option<usize>,
 }
 
-fn deserialize_batch_token_override<'de, D>(
+fn keep_explicit_null<'de, D, T>(
     deserializer: D,
-) -> std::result::Result<Option<Option<usize>>, D::Error>
+) -> std::result::Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Option::<usize>::deserialize(deserializer).map(Some)
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Whether each request costs money. A subscription does not, and has no price
+/// that a limit could be checked against.
+pub fn bills_per_request(provider: &dyn TranslationProvider) -> bool {
+    !provider.is_free() && !matches!(provider.id(), "grok-sub" | "antigravity")
+}
+
+/// The limit of Settings bounds a run that names none, when its chain has a paid
+/// provider. One limit covers the whole chain, and it would stop a subscription.
+pub fn settings_cost_limit(
+    chain: &[Arc<dyn TranslationProvider>],
+    settings: Option<f64>,
+) -> Option<f64> {
+    let paid = chain.iter().any(|p| bills_per_request(&**p));
+    let subscription = chain
+        .iter()
+        .any(|p| !p.is_free() && !bills_per_request(&**p));
+    settings.filter(|_| paid && !subscription)
 }
 
 impl TranslationOptionsRequest {
@@ -254,6 +276,7 @@ impl TranslationOptionsRequest {
         self,
         provider_id: &str,
         configured_batch_size: Option<usize>,
+        settings_cost_limit: Option<f64>,
     ) -> TranslationOptions {
         let defaults = TranslationOptions::defaults_for_provider(provider_id);
         TranslationOptions {
@@ -265,7 +288,7 @@ impl TranslationOptionsRequest {
                 .unwrap_or(defaults.batch_size),
             max_concurrent: self.max_concurrent.unwrap_or(defaults.max_concurrent),
             max_batch_tokens: self.max_batch_tokens.unwrap_or(defaults.max_batch_tokens),
-            cost_limit_usd: self.cost_limit_usd,
+            cost_limit_usd: self.cost_limit_usd.unwrap_or(settings_cost_limit),
             game_context: self.game_context,
             use_glossary: self.use_glossary,
             use_memory: self.use_memory,
@@ -287,7 +310,7 @@ impl From<TranslationOptions> for TranslationOptionsRequest {
             batch_size: Some(options.batch_size),
             max_concurrent: Some(options.max_concurrent),
             max_batch_tokens: Some(options.max_batch_tokens),
-            cost_limit_usd: options.cost_limit_usd,
+            cost_limit_usd: Some(options.cost_limit_usd),
             game_context: options.game_context,
             use_glossary: options.use_glossary,
             use_memory: options.use_memory,
@@ -397,7 +420,7 @@ mod tests {
                     .unwrap()
                     .extend(patch.as_object().unwrap().clone());
                 assert_eq!(
-                    serde_json::to_value(request.resolve(provider, setting)).unwrap(),
+                    serde_json::to_value(request.resolve(provider, setting, None)).unwrap(),
                     expected,
                     "{provider}, {patch}"
                 );
@@ -413,9 +436,30 @@ mod tests {
         };
         let request = TranslationOptionsRequest::from(options.clone());
         assert_eq!(
-            serde_json::to_value(request.resolve("google", Some(123))).unwrap(),
+            serde_json::to_value(request.resolve("google", Some(123), Some(1.0))).unwrap(),
             serde_json::to_value(options).unwrap()
         );
+    }
+
+    #[test]
+    fn a_missing_cost_limit_is_the_one_of_settings_and_null_is_none() {
+        for (limit, expected) in [
+            (serde_json::json!({}), Some(2.0)),
+            (serde_json::json!({"cost_limit_usd": null}), None),
+            (serde_json::json!({"cost_limit_usd": 5.0}), Some(5.0)),
+        ] {
+            let mut input = serde_json::json!({
+                "source_lang": "ja", "target_lang": "es",
+                "use_glossary": false, "use_memory": false, "skip_approved": true
+            });
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(limit.as_object().unwrap().clone());
+            let request: TranslationOptionsRequest = serde_json::from_value(input).unwrap();
+            let options = request.resolve("openai", None, Some(2.0));
+            assert_eq!(options.cost_limit_usd, expected, "{limit}");
+        }
     }
 
     #[test]

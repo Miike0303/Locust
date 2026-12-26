@@ -11,8 +11,8 @@ pub use cost_limit::run_fallback_chain;
 pub use manager::{load_pending_entries, unique_provider_chain, TranslationManager};
 pub use protection::collapse_runaway_letters;
 pub use provider::{
-    LangPair, ProviderInfo, ProviderRegistry, TranslationOptions, TranslationOptionsRequest,
-    TranslationProvider,
+    bills_per_request, settings_cost_limit, LangPair, ProviderInfo, ProviderRegistry,
+    TranslationOptions, TranslationOptionsRequest, TranslationProvider,
 };
 pub use rate_limit::{
     default_requests_per_minute, parse_retry_after, rate_limiter_for, requests_per_minute_for,
