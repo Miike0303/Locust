@@ -14,7 +14,7 @@ use crate::models::{
 
 use super::html_ids::{saved_html_ids, SavedRow, MARKER};
 use super::memory::correct_memory;
-use super::moved_rows::{moved_rows, MovedRows};
+use super::moved_rows::{find_rows, moved_rows, MovedRows};
 use super::{
     lock_connection, sha256_hex, write_transaction, Database, EntryFilter, FileStats, GuardedMerge,
     ImportApplyReport, ImportChange, ImportPreview, MergeStats, PivotResult, ProjectStats,
@@ -840,7 +840,15 @@ impl Database {
     ) -> Result<String> {
         validate_import_ids(updates)?;
         let conn = lock_connection(&self.conn);
-        let (updates, _) = locate_import_rows(&conn, updates)?;
+        let catalog = updates;
+        let (updates, _) = locate_import_rows(&conn, catalog)?;
+        // Which entry goes to which row is a part of what the user accepted.
+        let moved: BTreeMap<&str, &str> = catalog
+            .iter()
+            .zip(updates.iter())
+            .filter(|(entry, located)| entry.id != located.id)
+            .map(|(entry, located)| (entry.id.as_str(), located.id.as_str()))
+            .collect();
         let mut current = BTreeMap::new();
         for entry in updates.iter() {
             current.insert(entry.id.clone(), None);
@@ -865,7 +873,7 @@ impl Database {
                 current.insert(id, Some(fields));
             }
         }
-        Ok(sha256_hex(&serde_json::to_vec(&current)?))
+        Ok(sha256_hex(&serde_json::to_vec(&(current, moved))?))
     }
 
     /// Commit a provider batch atomically. Unlike an import, a missing entry is
@@ -1953,7 +1961,8 @@ fn validate_import_ids(updates: &[crate::export::ImportedTranslation]) -> Result
 }
 
 /// Source, translation, status, and whether the translation is of an older source.
-type ImportRow = (String, Option<String>, String, bool);
+pub(super) type ImportRow = (String, Option<String>, String, bool);
+pub(super) type ImportRows = HashMap<String, ImportRow>;
 
 /// The text of a pivot is a translation, which only the first project can update.
 const PIVOT_AFTER_UPDATE: &str = "if the game was updated, update the project that this pivot \
@@ -1964,7 +1973,7 @@ const PIVOT_AFTER_UPDATE: &str = "if the game was updated, update the project th
 fn read_import_rows(
     conn: &Connection,
     updates: &[crate::export::ImportedTranslation],
-) -> Result<HashMap<String, ImportRow>> {
+) -> Result<ImportRows> {
     let mut current = HashMap::with_capacity(updates.len());
     for chunk in updates.chunks(500) {
         let placeholders = vec!["?"; chunk.len()].join(",");
@@ -1996,11 +2005,8 @@ fn read_import_rows(
 fn locate_import_rows<'a>(
     conn: &Connection,
     updates: &'a [crate::export::ImportedTranslation],
-) -> Result<(
-    Cow<'a, [crate::export::ImportedTranslation]>,
-    HashMap<String, ImportRow>,
-)> {
-    let mut current = read_import_rows(conn, updates)?;
+) -> Result<(Cow<'a, [crate::export::ImportedTranslation]>, ImportRows)> {
+    let current = read_import_rows(conn, updates)?;
     let in_place = |entry: &crate::export::ImportedTranslation| {
         let row = current.get(&entry.id);
         row.is_some_and(|(source, ..)| *source == entry.source)
@@ -2018,33 +2024,24 @@ fn locate_import_rows<'a>(
     if unity {
         return Ok((Cow::Borrowed(updates), current));
     }
-    let mut statement = conn.prepare("SELECT id, source FROM strings")?;
-    let sources = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<HashMap<String, String>>>()?;
-    let pages = HashMap::new();
-    let moved = moved_rows(
-        updates
-            .iter()
-            .map(|entry| (entry.id.as_str(), entry.source.as_str())),
-        sources
-            .iter()
-            .map(|(id, source)| (id.as_str(), source.as_str())),
-        &pages,
-        false,
-    );
-    let new_ids: HashMap<String, String> = moved.renamed.into_iter().collect();
+    let mut statement = conn.prepare(
+        "SELECT id, source, translation, status,
+             json_type(metadata, '$.locust_stale_translation') IS NOT NULL
+         FROM strings",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            let state = (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+            Ok((row.get(0)?, state))
+        })?
+        .collect::<rusqlite::Result<ImportRows>>()?;
     let mut located = updates.to_vec();
-    let mut found = Vec::new();
-    for entry in &mut located {
-        let new_id = new_ids.get(&entry.id);
-        if let Some(id) = new_id.filter(|id| sources.get(*id) == Some(&entry.source)) {
-            entry.id.clone_from(id);
-            found.push(entry.clone());
+    for (entry, id) in located.iter_mut().zip(find_rows(updates, &rows)) {
+        if let Some(id) = id {
+            entry.id = id;
         }
     }
-    current.extend(read_import_rows(conn, &found)?);
-    Ok((Cow::Owned(located), current))
+    Ok((Cow::Owned(located), rows))
 }
 
 fn classify_import(

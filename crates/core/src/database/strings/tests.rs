@@ -2711,6 +2711,98 @@ async fn a_catalog_from_before_a_game_update_finds_its_rows() {
     assert_eq!((report.unchanged, report.stale_sources), (4, 1));
 }
 
+/// A catalog can lack rows, and a game has many equal lines.
+#[tokio::test]
+async fn a_partial_catalog_does_not_take_another_row_with_the_same_text() {
+    type Rows<'a> = &'a [(&'a str, &'a str)];
+    type Case<'a> = (Rows<'a>, &'a [(usize, &'a str, &'a str)], &'a [&'a str]);
+    let cases: [Case; 6] = [
+        // The second one is at its place; only the line after it was edited.
+        (
+            &[("Yes.", "Mine"), ("Hi.", ""), ("Yes.", ""), ("Hello", "")],
+            &[(2, "Yes.", "Sí."), (3, "Helo", "Hola")],
+            &["Mine", "", "Sí.", ""],
+        ),
+        // It is not known which of the three the first and the second one are.
+        (
+            &[
+                ("New.", ""),
+                ("Karen", ""),
+                ("Go.", ""),
+                ("Karen", ""),
+                ("Karen", ""),
+            ],
+            &[(0, "Karen", "A"), (1, "Go.", "Ve."), (2, "Karen", "B")],
+            &["", "", "Ve.", "", ""],
+        ),
+        // It does not matter when all of them say the same.
+        (
+            &[
+                ("New.", ""),
+                ("Karen", ""),
+                ("Go.", ""),
+                ("Karen", ""),
+                ("Karen", ""),
+            ],
+            &[(0, "Karen", "A"), (1, "Go.", "Ve."), (2, "Karen", "A")],
+            &["", "A", "Ve.", "", "A"],
+        ),
+        // The work in the project stays.
+        (
+            &[
+                ("New.", ""),
+                ("Karen", "Mine"),
+                ("Go.", ""),
+                ("Karen", ""),
+                ("Karen", ""),
+            ],
+            &[(0, "Karen", "A"), (1, "Go.", "Ve."), (2, "Karen", "A")],
+            &["", "Mine", "Ve.", "", "A"],
+        ),
+        // The only equal row now, but someone reviewed its text.
+        (
+            &[("Yes.", "Reviewed"), ("It is late.", ""), ("No.", "")],
+            &[(2, "Yes.", "Claro.")],
+            &["Reviewed", "", ""],
+        ),
+        (
+            &[("Yes.", "Mine"), ("It is late.", ""), ("No.", "")],
+            &[(2, "Yes.", "Claro.")],
+            &["Claro.", "", ""],
+        ),
+    ];
+    for (case, (rows, catalog, expected)) in cases.into_iter().enumerate() {
+        let db = Database::open_in_memory().unwrap();
+        let id = |n: usize| format!("script.rpy#{n}");
+        for (n, (source, translation)) in rows.iter().enumerate() {
+            db.save_entries(&[make_entry(&id(n), source)]).unwrap();
+            if !translation.is_empty() {
+                let saved = db.save_translation(&id(n), translation, "manual").await;
+                assert!(saved.unwrap());
+            }
+            if *translation == "Reviewed" {
+                db.update_entry_status_guarded(&id(n), StringStatus::Reviewed, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        let catalog = catalog
+            .iter()
+            .map(|&(n, source, text)| crate::export::ImportedTranslation {
+                id: id(n),
+                source: source.into(),
+                translation: text.into(),
+            })
+            .collect();
+        db.save_imported_translations_batch(catalog).await.unwrap();
+        let saved: Vec<_> = (0..rows.len())
+            .map(|n| db.get_entry(&id(n)).unwrap().unwrap().translation)
+            .map(Option::unwrap_or_default)
+            .collect();
+        assert_eq!(saved, expected, "case {case}");
+    }
+}
+
 /// The way out that the error of a pivot names after an update of the game.
 #[tokio::test]
 async fn the_translations_of_a_pivot_go_to_a_new_one_after_a_game_update() {
