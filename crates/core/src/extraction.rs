@@ -188,6 +188,26 @@ pub trait FormatPlugin: Send + Sync {
         self.inject(path, entries)
     }
 
+    /// Whether a Direct injection creates files that the game did not have, and leaves
+    /// texts in them that have no translation any more.
+    fn keeps_generated_texts(&self) -> bool {
+        false
+    }
+
+    /// Called after `inject_revision` when `keeps_generated_texts`. The files in
+    /// `generated` came from Direct injections, not with the game. Take the
+    /// translations out that `rows`, all rows of the project, no longer has. A
+    /// transaction cannot remove a file, so it has to say what the game says without
+    /// it. Returns the files that changed.
+    fn reset_generated_files(
+        &self,
+        _path: &Path,
+        _rows: &[StringEntry],
+        _generated: &[PathBuf],
+    ) -> Result<Vec<PathBuf>> {
+        Ok(Vec::new())
+    }
+
     /// Whether the added language finds its lines by the text or the code that the
     /// game had when it was extracted. A Direct injection changes those.
     fn add_needs_original_scripts(&self) -> bool {
@@ -204,6 +224,20 @@ pub trait FormatPlugin: Send + Sync {
             "{} does not support Add mode",
             self.name()
         )))
+    }
+
+    /// Like `inject_add`, with the ids of the texts that had a translation once and
+    /// have none now. An earlier injection of the language may have written them. The
+    /// files in `created` came from such injections, not with the game.
+    fn inject_add_again(
+        &self,
+        path: &Path,
+        lang: &str,
+        entries: &[StringEntry],
+        _cleared: &HashSet<String>,
+        _created: &HashSet<PathBuf>,
+    ) -> Result<InjectionReport> {
+        self.inject_add(path, lang, entries)
     }
 }
 
@@ -329,7 +363,7 @@ pub fn inject_direct(
         false => Default::default(),
     };
     let mut untranslated = Vec::new();
-    if !cleared.is_empty() {
+    if plugin.keeps_cleared_texts() || plugin.keeps_generated_texts() {
         let blank = |e: &&StringEntry| e.translation.as_deref().is_none_or(str::is_empty);
         untranslated.extend(entries.iter().filter(blank).cloned());
     }
@@ -355,12 +389,11 @@ pub fn inject_direct(
             let mut entries = entries_for_copy(translated, game_path, work)?;
             // Rows without a translation never stopped an injection. When their
             // files are not known, no file starts again from its original.
-            let untranslated = untranslated_for_copy(untranslated, game_path, work);
-            let untranslated = untranslated.unwrap_or_default();
+            let untranslated = untranslated_for_copy(untranslated, game_path, work).ok();
             inject_direct_revision(
                 plugin,
                 &mut entries,
-                (&untranslated[..], &cleared),
+                (untranslated.as_deref(), &cleared),
                 backup_manager,
                 recording_root,
                 work,
@@ -599,7 +632,7 @@ fn start_files_again(
 fn inject_direct_revision(
     plugin: &dyn FormatPlugin,
     entries: &mut [StringEntry],
-    (untranslated, cleared): (&[StringEntry], &HashSet<String>),
+    (untranslated, cleared): (Option<&[StringEntry]>, &HashSet<String>),
     backup_manager: &BackupManager,
     recording_root: &Path,
     work: &Path,
@@ -631,6 +664,8 @@ fn inject_direct_revision(
                     hook(pristine.root());
                 }
             });
+            let every_row_is_known = untranslated.is_some();
+            let untranslated = untranslated.unwrap_or_default();
             let mut originals = HashMap::new();
             let file_of = |entry: &StringEntry| plugin.revision_original_path(&entry.file_path);
             let cleared_files: HashSet<_> = untranslated
@@ -645,6 +680,7 @@ fn inject_direct_revision(
                 false => crate::injection_transaction::contents_before_injection(recording_root)?,
             };
             let mut restart = Vec::new();
+            let mut generated = Vec::new();
             for file in &prior.files {
                 let relative =
                     crate::database::rel_under_root(file, recording_root).ok_or_else(|| {
@@ -654,6 +690,9 @@ fn inject_direct_revision(
                 // Generated overlays have no original counterpart. Never use
                 // another file as a guessed baseline for those outputs.
                 if !entry_files.contains(&current) {
+                    if let Ok(None) = pristine.revision_original(Path::new(&relative)) {
+                        generated.push(current);
+                    }
                     continue;
                 }
                 if let Some(original) = pristine.revision_original(Path::new(&relative))? {
@@ -681,6 +720,15 @@ fn inject_direct_revision(
                     report.files_modified += 1;
                     report.files_written.push(file);
                 }
+            }
+            // A file that the project reads its rows from is not a generated one.
+            let row_files: HashSet<_> = rows.iter().map(file_of).collect();
+            generated.retain(|file| file.is_file() && !row_files.contains(file));
+            if every_row_is_known && plugin.keeps_generated_texts() && !generated.is_empty() {
+                let mut reset = plugin.reset_generated_files(selected_copy, &rows, &generated)?;
+                reset.retain(|file| !written.contains(&identity(file)));
+                report.files_modified += reset.len();
+                report.files_written.extend(reset);
             }
             report.warnings.append(&mut warnings);
             Ok(report)
@@ -1500,6 +1548,7 @@ impl MultiLangInjector {
         for (idx, (lang, entries)) in languages.iter().zip([entries]).enumerate() {
             let selected = project_path.canonicalize()?;
             emit_binary_slot_preflight(&entries, &tx).await;
+            let cleared = self.db.cleared_entries()?;
 
             let recording_root = if selected.is_file() {
                 selected.parent().unwrap()
@@ -1532,7 +1581,13 @@ impl MultiLangInjector {
                 },
                 |work, selected_copy| {
                     let entries = entries_for_copy(entries, &selected, work)?;
-                    plugin.inject_add(selected_copy, lang, &entries)
+                    let mut created = HashSet::new();
+                    for file in crate::injection_transaction::added_language_files(&selected)? {
+                        if let Some(rel) = crate::database::rel_under_root(&file, recording_root) {
+                            created.extend(work.join(rel).canonicalize().ok());
+                        }
+                    }
+                    plugin.inject_add_again(selected_copy, lang, &entries, &cleared, &created)
                 },
                 |report, (backup, prior)| {
                     if let Some((prior, changed)) = prior {

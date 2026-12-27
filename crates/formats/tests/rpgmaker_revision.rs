@@ -453,6 +453,107 @@ fn direct_revision_selected_file() {
     }
 }
 
+/// A pack that Add makes starts from the pack in the game, which a Direct injection
+/// may have changed, or is the one of the last Add.
+#[tokio::test]
+async fn an_added_pack_has_the_original_of_the_texts_without_a_translation() {
+    let f = Fixture::new(false, false);
+    let data = f.game.join("data");
+    let pack = r#"{"yes":"Yes","no":"No","bye":"Good night","blank":""}"#;
+    fs::write(data.join("lang_g_en.json"), pack).unwrap();
+    // A language that came with the game.
+    let shipped = r#"{"yes":"Ja","no":"Nein","bye":"Gute Nacht"}"#;
+    fs::write(data.join("lang_g_de.json"), shipped).unwrap();
+    let mut rows = RpgMakerMvPlugin::new().extract(&f.game).unwrap();
+    rows.retain(|row| row.id.starts_with("lang_g_en"));
+    assert_eq!(rows.len(), 3);
+    let project = |texts: &[(&str, &str)]| {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.save_entries(&rows).unwrap();
+        (db, texts.to_vec())
+    };
+    let save = |db: Arc<Database>, texts: Vec<(&'static str, &'static str)>| async move {
+        for (key, text) in texts {
+            let id = format!("lang_g_en.json#{key}");
+            assert!(db.save_translation(&id, text, "manual").await.unwrap());
+        }
+    };
+    let (registry, store) = (Arc::new(f.registry), Arc::new(f.store));
+    let add = |db: &Arc<Database>, language: &str| {
+        let injector = MultiLangInjector::new(registry.clone(), db.clone(), store.clone());
+        let (game, languages) = (f.game.clone(), vec![language.to_string()]);
+        async move {
+            let (sender, _receiver) = tokio::sync::mpsc::channel(100);
+            let report = injector
+                .inject(
+                    &game,
+                    "rpgmaker-mv",
+                    OutputMode::Add,
+                    languages,
+                    None,
+                    sender,
+                )
+                .await
+                .unwrap();
+            assert_eq!(report.languages_failed, []);
+            report.reports[&report.languages_processed[0]]
+                .warnings
+                .clone()
+        }
+    };
+    let written = |language: &str| -> serde_json::Value {
+        let file = data.join(format!("lang_g_{language}.json"));
+        serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+    };
+
+    let (spanish, texts) = project(&[("yes", "Sí"), ("bye", "Buenas noches")]);
+    save(spanish.clone(), texts).await;
+    let languages = ["es".to_string()];
+    inject_direct(
+        &registry,
+        &spanish,
+        &store,
+        &f.game,
+        "rpgmaker-mv",
+        &languages,
+    )
+    .unwrap();
+    assert_eq!(written("en")["bye"], "Buenas noches");
+
+    let (french, texts) = project(&[("yes", "Oui"), ("no", "Non")]);
+    save(french.clone(), texts).await;
+    assert_eq!(add(&french, "fr").await, Vec::<String>::new());
+    let expected = json!({"yes":"Oui","no":"Non","bye":"Good night","blank":""});
+    assert_eq!(written("fr"), expected);
+
+    save(french.clone(), vec![("yes", "")]).await;
+    assert_eq!(add(&french, "fr").await, Vec::<String>::new());
+    let expected = json!({"yes":"Yes","no":"Non","bye":"Good night","blank":""});
+    assert_eq!(written("fr"), expected);
+    // The project can give every text back.
+    save(french.clone(), vec![("no", "")]).await;
+    add(&french, "fr").await;
+    assert_eq!(
+        written("fr"),
+        serde_json::from_str::<serde_json::Value>(pack).unwrap()
+    );
+
+    // The texts of the game stay where the project never had a translation.
+    let (german, texts) = project(&[("yes", "Jawohl")]);
+    save(german.clone(), texts).await;
+    add(&german, "de").await;
+    let expected = json!({"yes":"Jawohl","no":"Nein","bye":"Gute Nacht"});
+    assert_eq!(written("de"), expected);
+    // Its own text is not known any more.
+    save(german.clone(), vec![("yes", "")]).await;
+    let warnings = add(&german, "de").await;
+    assert_eq!(written("de"), expected);
+    assert!(
+        warnings[0].starts_with("1 texts without a translation"),
+        "{warnings:?}"
+    );
+}
+
 /// `en` goes before `jp` when both came with the game.
 #[tokio::test]
 async fn an_added_language_does_not_become_the_source_of_the_language_packs() {

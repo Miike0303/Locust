@@ -2806,6 +2806,17 @@ impl FormatPlugin for RpgMakerMvPlugin {
         lang: &str,
         entries: &[StringEntry],
     ) -> Result<InjectionReport> {
+        self.inject_add_again(path, lang, entries, &HashSet::new(), &HashSet::new())
+    }
+
+    fn inject_add_again(
+        &self,
+        path: &Path,
+        lang: &str,
+        entries: &[StringEntry],
+        cleared: &HashSet<String>,
+        created: &HashSet<PathBuf>,
+    ) -> Result<InjectionReport> {
         let game_root = if path.is_dir() {
             path
         } else {
@@ -2823,7 +2834,7 @@ impl FormatPlugin for RpgMakerMvPlugin {
         }) || Self::dir_has_iavra_lang_pack(&data_dir);
 
         if has_iavra {
-            return Self::inject_add_iavra_packs(game_root, &data_dir, lang, entries);
+            return Self::inject_add_iavra_packs(&data_dir, lang, entries, (cleared, created));
         }
 
         // No language plugin reads the parameters of the other plugins.
@@ -3365,11 +3376,13 @@ impl RpgMakerMvPlugin {
 
     /// Write/merge Iavra multi-packs for `target_lang` from extracted source-pack entries.
     fn inject_add_iavra_packs(
-        _game_root: &Path,
         data_dir: &Path,
         target_lang: &str,
         entries: &[StringEntry],
+        (cleared, created): (&HashSet<String>, &HashSet<PathBuf>),
     ) -> Result<InjectionReport> {
+        let mut kept = 0;
+        let mut originals: HashMap<String, Vec<(String, &StringEntry)>> = HashMap::new();
         let mut by_pack: HashMap<String, HashMap<String, String>> = HashMap::new();
         let mut pack_source_file: HashMap<String, String> = HashMap::new();
         let mut strings_written = 0usize;
@@ -3409,6 +3422,12 @@ impl RpgMakerMvPlugin {
                 strings_written += 1;
             } else {
                 untranslated += 1;
+                let rows = originals.entry(pack.to_string()).or_default();
+                rows.push((key.to_string(), entry));
+                // A pack without any translation left is not new.
+                if cleared.contains(&entry.id) {
+                    by_pack.entry(pack.to_string()).or_default();
+                }
             }
         }
 
@@ -3425,8 +3444,12 @@ impl RpgMakerMvPlugin {
             };
             let target_path = data_dir.join(&target_name);
             let src_path = data_dir.join(&src_name);
+            let added_before = target_path.exists();
+            if translations.is_empty() && !added_before {
+                continue;
+            }
 
-            let mut obj: serde_json::Map<String, serde_json::Value> = if target_path.exists() {
+            let mut obj: serde_json::Map<String, serde_json::Value> = if added_before {
                 Self::read_data_json(&target_path)?
                     .as_object()
                     .cloned()
@@ -3440,6 +3463,18 @@ impl RpgMakerMvPlugin {
                 serde_json::Map::new()
             };
 
+            // The pack of the game may have the texts of a Direct injection, and the
+            // added one those of translations that the project has no more.
+            let ours = target_path
+                .canonicalize()
+                .is_ok_and(|path| created.contains(&path));
+            for (key, entry) in originals.remove(&pack).unwrap_or_default() {
+                if !added_before || (ours && cleared.contains(&entry.id)) {
+                    obj.insert(key, serde_json::Value::String(entry.source.clone()));
+                } else if cleared.contains(&entry.id) {
+                    kept += 1;
+                }
+            }
             for (k, v) in translations {
                 obj.insert(k, serde_json::Value::String(v));
             }
@@ -3450,6 +3485,13 @@ impl RpgMakerMvPlugin {
         }
 
         let mut warnings = Vec::new();
+        if kept > 0 {
+            warnings.push(format!(
+                "{kept} texts without a translation in this project keep what the language packs \
+                 of the game say, which can be a translation that was removed. To be sure, \
+                 restore the original game and inject again."
+            ));
+        }
         if lost > 0 {
             warnings.push(format!(
                 "{lost} translations are not in the added language, because the language packs of \

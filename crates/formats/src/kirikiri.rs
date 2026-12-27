@@ -2079,6 +2079,84 @@ impl FormatPlugin for KirikiriPlugin {
         crate::revision::inject_into_originals(self, path, entries, originals)
     }
 
+    fn keeps_generated_texts(&self) -> bool {
+        true
+    }
+
+    /// `inject` keeps the scripts of the patch that it does not write again.
+    fn reset_generated_files(
+        &self,
+        path: &Path,
+        rows: &[StringEntry],
+        generated: &[PathBuf],
+    ) -> Result<Vec<PathBuf>> {
+        let root = Self::root_dir(path);
+        let translated =
+            |row: &StringEntry| (row.translation.as_ref()).is_some_and(|text| *text != row.source);
+        let mut members: BTreeMap<(String, String), bool> = BTreeMap::new();
+        for row in rows {
+            if let Some((archive, inner)) = split_xp3_virtual_path(&row.file_path) {
+                *members
+                    .entry((archive, inner.replace('\\', "/")))
+                    .or_default() |= translated(row);
+            }
+        }
+        let invalid = |e: String| parse_err("Locust patch", e);
+        let mut changed = Vec::new();
+        for file in generated {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            if patch_number(&name).is_none() {
+                continue;
+            }
+            let (scripts, patched) = (base_scripts(&root), game_patch_members(&root, Some(file)));
+            // The script is there by its name, or with its folder.
+            let names = |archive: &str, inner: &str| {
+                let name = patch_member_name(archive, inner, &scripts, &patched);
+                [name.to_string(), inner.to_string()]
+            };
+            let in_use: std::collections::HashSet<_> = members
+                .iter()
+                .filter(|((archive, _), translated)| **translated || *archive == name)
+                .flat_map(|((archive, inner), _)| names(archive, inner))
+                .collect();
+            let archive = Xp3Archive::open(file).map_err(|e| invalid(e.to_string()))?;
+            let mut contents = Vec::new();
+            for entry in &archive.entries {
+                let data = archive.read_entry(entry);
+                contents.push((
+                    entry.name.clone(),
+                    data.map_err(|e| invalid(e.to_string()))?,
+                ));
+            }
+            drop(archive);
+            let mut reset = false;
+            for ((base, inner), _) in members.iter().filter(|(_, translated)| !**translated) {
+                let names = names(base, inner);
+                let left = |name: &String| names.contains(name) && !in_use.contains(name);
+                if !contents.iter().any(|(name, _)| left(name)) {
+                    continue;
+                }
+                let base =
+                    Xp3Archive::open(&root.join(base)).map_err(|e| invalid(e.to_string()))?;
+                let Some(&index) = index_xp3_names(&base.entries).get(inner) else {
+                    continue;
+                };
+                let original = base.read_entry(&base.entries[index]);
+                let original = original.map_err(|e| invalid(e.to_string()))?;
+                for (_, data) in contents.iter_mut().filter(|(name, _)| left(name)) {
+                    reset |= *data != original;
+                    data.clone_from(&original);
+                }
+            }
+            if reset {
+                let bytes = kirikiri_xp3::write_xp3(&contents);
+                std::fs::write(file, bytes.map_err(|e| invalid(e.to_string()))?)?;
+                changed.push(file.clone());
+            }
+        }
+        Ok(changed)
+    }
+
     fn inject(&self, path: &Path, entries: &[StringEntry]) -> Result<InjectionReport> {
         let mut report = InjectionReport {
             skip_reasons: Default::default(),
@@ -2424,6 +2502,75 @@ for(var i = 2; ; i++) {
             let extracted = KirikiriPlugin::new().extract(&game).unwrap();
             assert_eq!(extracted[0].source, format!("R{n} TL Hello."));
         }
+    }
+
+    /// The patch keeps the scripts that an injection does not write again.
+    #[tokio::test]
+    async fn the_patch_gives_the_original_texts_back() {
+        use locust_core::{backup::BackupManager, database::Database, extraction::inject_direct};
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        // Two scripts with the same name keep their folders in the patch.
+        let scripts = [
+            ("scenario/one.ks", "Good morning.\n"),
+            ("scenario/two.ks", "It is late.\nGood night.\n"),
+            ("scenario/day/end.ks", "The day ends.\n"),
+            ("scenario/night/end.ks", "The night ends.\n"),
+        ];
+        let members = scripts.map(|(name, text)| (name.to_string(), text.as_bytes().to_vec()));
+        let base = kirikiri_xp3::write_xp3(&members).unwrap();
+        fs::write(game.join("data.xp3"), &base).unwrap();
+        let rows = KirikiriPlugin::new().extract(&game).unwrap();
+        assert_eq!(rows.len(), 5);
+        let db = Database::open_in_memory().unwrap();
+        db.save_entries(&rows).unwrap();
+        let backups = BackupManager::new(dir.path().join("backups"));
+        let registry = crate::default_registry();
+        let inject =
+            || inject_direct(&registry, &db, &backups, &game, "kirikiri", &["es".into()]).unwrap();
+        let read = || -> BTreeMap<String, String> {
+            let patch = Xp3Archive::open(&game.join("patch.xp3")).unwrap();
+            let text = |entry| String::from_utf8(patch.read_entry(entry).unwrap()).unwrap();
+            let members = patch.entries.iter();
+            members
+                .map(|entry| (entry.name.clone(), text(entry)))
+                .collect()
+        };
+        for row in &rows {
+            let text = format!("ES {}", row.source);
+            db.save_translation(&row.id, &text, "manual").await.unwrap();
+        }
+        inject();
+        let first = read();
+        assert_eq!(first.len(), 4);
+        assert!(
+            first.values().all(|text| text.starts_with("ES ")),
+            "{first:?}"
+        );
+
+        for row in &rows {
+            if ["Good morning.", "It is late.", "The day ends."].contains(&row.source.as_str()) {
+                db.save_translation(&row.id, "", "manual").await.unwrap();
+            }
+        }
+        let report = inject();
+        assert_eq!(report.files_written.len(), 1, "{report:?}");
+        let second = read();
+        assert_eq!(second["one.ks"], scripts[0].1);
+        assert_eq!(second["two.ks"], "It is late.\nES Good night.\n");
+        assert_eq!(second["scenario/day/end.ks"], scripts[2].1);
+        assert_eq!(second["scenario/night/end.ks"], "ES The night ends.\n");
+
+        for row in &rows {
+            db.save_translation(&row.id, "", "manual").await.unwrap();
+        }
+        assert_eq!(inject().files_written.len(), 1);
+        let last = read();
+        assert_eq!(last["two.ks"], scripts[1].1);
+        assert_eq!(last["scenario/night/end.ks"], scripts[3].1);
+        assert!(inject().files_written.is_empty());
+        assert_eq!(fs::read(game.join("data.xp3")).unwrap(), base);
     }
 
     #[test]
