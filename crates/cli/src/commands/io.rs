@@ -287,7 +287,11 @@ pub(crate) async fn cmd_import(
         source_lang.is_none() || requested_source != requested_target,
         "source and target languages must differ"
     );
-    let assumed_source = source_lang.is_none() && db.get_translation_runs()?.is_empty();
+    let assumed_source = source_lang.is_none()
+        && !db
+            .get_translation_runs()?
+            .iter()
+            .any(|run| run.strings_translated > 0);
     let name_the_option = |error: locust_core::error::LocustError| {
         let error = anyhow::Error::from(error);
         if assumed_source && error.to_string().contains("catalog source language") {
