@@ -934,6 +934,19 @@ fn output_chains(
     Ok(chains)
 }
 
+/// The content that each file had before the first of the injections that were
+/// written one on top of the other, by `output_key`. New files are not in it.
+pub(crate) fn contents_before_injection(root: &Path) -> Result<BTreeMap<PathBuf, (String, u64)>> {
+    let generations = committed_generations(&root.canonicalize()?)?;
+    let first = output_chains(&generations)?
+        .into_iter()
+        .filter_map(|(key, chain)| {
+            let original = chain.first()?.1.original.as_ref()?;
+            Some((key, (original.sha256.clone(), original.size)))
+        });
+    Ok(first.collect())
+}
+
 /// Undoing the last of several Direct injections puts back the result of an
 /// earlier one, with the same original game behind it. Returns the recording with
 /// the state of those files, and whether there are any. Any other content keeps
