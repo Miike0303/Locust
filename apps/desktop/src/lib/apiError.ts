@@ -105,7 +105,7 @@ const SINGLE_LINE_EXACT: Record<string, MessageKey> = {
 		"api.error.replaceOutputContainment",
 	"injection error: the output folder is inside the game; choose a folder outside it": "api.error.copyInsideGame",
 	"provider error: xAI session expired — run `locust auth grok` to log in again": "api.error.grokSessionExpired",
-	"provider error: provider request timeout: retry deadline exceeded": "api.error.providerConnection",
+	"provider error: provider request timeout: retry deadline exceeded": "api.error.providerTooSlow",
 	"provider error: the model declined to translate this batch": "api.error.providerDeclined",
 	"provider error: the answer was too long and was cut off; use a smaller batch size": "api.error.providerAnswerCut",
 	"provider error: cannot enforce a cost limit: this provider has no cost estimate": "api.error.unknownProviderCost",
@@ -358,9 +358,9 @@ function mapProviderFailure(body: string): string | null {
 	if (status === "402" || status === "456" || CREDIT_CODES.test(detail) || (name === "OpenAI" && detail.includes("insufficient_quota"))) {
 		return t("api.error.providerOutOfCredit");
 	}
-	if (RATE_LIMITED.test(body) || GOOGLE_LIMITED.test(body)) {
-		return t("api.error.providerRateLimited");
-	}
+	if (RATE_LIMITED.test(body)) return t("api.error.providerRateLimited");
+	// A smaller batch would mean more requests.
+	if (GOOGLE_LIMITED.test(body)) return t("api.error.googleBlocked");
 
 	const budget = /^cost limit exceeded: estimated \$([0-9]+(?:\.[0-9]+)?) exceeds limit \$([0-9]+(?:\.[0-9]+)?)$/.exec(body);
 	if (budget) return t("api.error.costLimitExceeded", { estimated: budget[1], limit: budget[2] });

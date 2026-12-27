@@ -741,6 +741,14 @@ const providerGuidance = {
 		en: "Could not reach the provider. Check your connection. For Ollama, Argos or LM Studio, make sure the local server is running.",
 		es: "No se pudo conectar con el proveedor. Compruebe su conexión. Si usa Ollama, Argos o LM Studio, compruebe que el servidor local esté en funcionamiento.",
 	},
+	blocked: {
+		en: "Google is refusing requests from this connection for now. Wait an hour or more and retry, or choose another provider.",
+		es: "Google rechaza por ahora las solicitudes de esta conexión. Espere una hora o más y vuelva a intentarlo, o elija otro proveedor.",
+	},
+	slow: {
+		en: "The provider did not answer in time. Retry, or lower the batch size in Settings → Translation Defaults.",
+		es: "El proveedor no respondió a tiempo. Vuelva a intentarlo o reduzca el tamaño del lote en Ajustes → Valores predeterminados de traducción.",
+	},
 	malformed: {
 		en: "The provider returned an unusable answer. Retry, lower the batch size, or try another model or provider.",
 		es: "El proveedor devolvió una respuesta que no se puede utilizar. Vuelva a intentarlo, reduzca el tamaño del lote o pruebe otro modelo o proveedor.",
@@ -816,7 +824,7 @@ for (const locale of ["en", "es"] as const) {
 			"Claude returned status 429 Too Many Requests: retry after 9 s: enforced_spend_limit_reached",
 		]) check(`provider error: ${raw}`, expected);
 		for (const status of ["429 Too Many Requests", "503 Service Unavailable", "traffic challenge"]) {
-			check(`provider error: Google Translate rate limit (429/503 or traffic challenge; status ${status})`, providerGuidance.rate[locale]);
+			check(`provider error: Google Translate rate limit (429/503 or traffic challenge; status ${status})`, providerGuidance.blocked[locale]);
 		}
 		check("provider error: Custom endpoint returned status 429 Too Many Requests: insufficient_quota", providerGuidance.rate[locale]);
 	});
@@ -841,7 +849,7 @@ for (const locale of ["en", "es"] as const) {
 	});
 	test(`provider timeout and connections give local-server guidance in ${locale}`, () => {
 		setLocale(locale);
-		check(providerTimeout, providerGuidance.network[locale]);
+		check(providerTimeout, providerGuidance.slow[locale]);
 		for (const prefix of connectionProviderPrefixes) {
 			for (const detail of opaqueProviderDetails) check(prefix + detail, providerGuidance.network[locale]);
 		}

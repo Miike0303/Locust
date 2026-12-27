@@ -1806,6 +1806,8 @@ export const en = {
   "api.error.grokSessionExpired": "Your Grok session expired. Sign in again in Settings → Providers.",
   "api.error.providerRateLimited": "The provider is limiting requests. Wait and retry, or lower the batch size in Settings → Translation Defaults.",
   "api.error.providerOutOfCredit": "The provider says that the account has no credit left or reached its spending limit. Check the account on the provider's website.",
+  "api.error.googleBlocked": "Google is refusing requests from this connection for now. Wait an hour or more and retry, or choose another provider.",
+  "api.error.providerTooSlow": "The provider did not answer in time. Retry, or lower the batch size in Settings → Translation Defaults.",
   "api.error.providerConnection": "Could not reach the provider. Check your connection. For Ollama, Argos or LM Studio, make sure the local server is running.",
   "api.error.costLimitExceeded": "Estimated cost (${estimated}) exceeds the cost limit (${limit}). Raise or remove the cost limit, or choose a provider with cost estimates.",
   "api.error.costLimitUnavailable": "The cost limit cannot be enforced because cost information is unavailable. Remove the cost limit or choose a provider with cost estimates.",
