@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -17,6 +17,54 @@ pub struct RetryConfig {
     pub backoff_multiplier: f64,
     pub overall_deadline: Option<Duration>,
     pub cancel: Option<CancellationToken>,
+    /// Shared by the copies of this configuration: one run with one provider.
+    pub silence: Silence,
+}
+
+/// The calls of a run since the provider last answered.
+#[derive(Clone, Debug, Default)]
+pub struct Silence(Arc<Mutex<Option<Unanswered>>>);
+
+#[derive(Debug)]
+struct Unanswered {
+    since: tokio::time::Instant,
+    calls: u32,
+    reason: String,
+}
+
+/// A run stops asking a service that gave no answer for this long. A shorter
+/// interruption only costs the batches that were sent during it.
+const SILENCE_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// A single call to a slow local model can take longer than that.
+const SILENT_CALLS: u32 = 3;
+
+impl Silence {
+    /// Why the service is given up, without another request.
+    fn given_up(&self) -> Option<LocustError> {
+        let silence = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let silence = silence.as_ref()?;
+        (silence.calls >= SILENT_CALLS && silence.since.elapsed() >= SILENCE_LIMIT)
+            .then(|| LocustError::ProviderError(silence.reason.clone()))
+    }
+
+    fn record(&self, outcome: &Result<ProviderCall>) {
+        let mut silence = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(error) = outcome.as_ref().err().filter(|error| is_retryable(error)) else {
+            *silence = None;
+            return;
+        };
+        let silence = silence.get_or_insert_with(|| Unanswered {
+            // Not the start of the call: a slow model was at work until now.
+            since: tokio::time::Instant::now(),
+            calls: 0,
+            reason: String::new(),
+        });
+        silence.calls += 1;
+        silence.reason = match error {
+            LocustError::ProviderError(reason) => reason.clone(),
+            other => other.to_string(),
+        };
+    }
 }
 
 impl Default for RetryConfig {
@@ -26,10 +74,10 @@ impl Default for RetryConfig {
             initial_delay_ms: 1000,
             max_delay_ms: 30000,
             backoff_multiplier: 2.0,
-            // Reasoning models, and local models on a slow machine, can
-            // legitimately need minutes for one batch.
+            // Reasoning models can legitimately need minutes for one batch.
             overall_deadline: Some(Duration::from_secs(180)),
             cancel: None,
+            silence: Silence::default(),
         }
     }
 }
@@ -73,7 +121,10 @@ where
                     Some(dl) => tokio::time::sleep_until(dl).await,
                     None => std::future::pending().await,
                 }
-            } => return Err(LocustError::ProviderError("provider request timeout: retry deadline exceeded".into())),
+            } => return Err(last_err.unwrap_or_else(|| {
+                // The first error says more: a retry can wait for the end of a block.
+                LocustError::ProviderError("provider request timeout: retry deadline exceeded".into())
+            })),
             outcome = operation() => outcome,
         };
         match outcome {
@@ -232,6 +283,8 @@ pub fn is_retryable(e: &LocustError) -> bool {
                 || lower.contains("timeout")
                 || lower.contains("timed out")
                 || lower.contains("connection")
+                || lower.starts_with("google translate request failed")
+                || lower.starts_with("google translate response read failed")
                 || lower.contains("network")
                 || lower.contains("dns")
         }
@@ -293,6 +346,12 @@ async fn call_provider_with_limiter(
     if cancel.is_cancelled() {
         return Err(LocustError::ProviderError("cancelled".into()));
     }
+    // The manager takes the cost of a call without a request as unknown, which would
+    // end a paid run with a cost limit for the wrong reason.
+    let watched = provider.is_free();
+    if let Some(error) = retry.silence.given_up().filter(|_| watched) {
+        return Err(error);
+    }
     // Queueing for the first allowance is not HTTP latency. Slow provider
     // quotas may legitimately require more than the request deadline.
     tokio::select! {
@@ -300,8 +359,29 @@ async fn call_provider_with_limiter(
         _ = cancel.cancelled() => return Err(LocustError::ProviderError("cancelled".into())),
         _ = limiter.acquire() => {}
     }
+    let outcome = request_with_retry(provider, requests, retry, cancel, limiter).await;
+    if watched {
+        retry.silence.record(&outcome);
+    }
+    outcome
+}
+
+/// A model on the user's machine can need this long for one batch and its halves.
+const LOCAL_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+async fn request_with_retry(
+    provider: Arc<dyn TranslationProvider>,
+    requests: &[TranslationRequest],
+    retry: &RetryConfig,
+    cancel: &CancellationToken,
+    limiter: Arc<RateLimiter>,
+) -> Result<ProviderCall> {
     let mut cfg = retry.clone();
     cfg.cancel = Some(cancel.clone());
+    if matches!(provider.id(), "ollama" | "lmstudio" | "argos") {
+        let longer = |deadline: Duration| deadline.max(LOCAL_DEADLINE);
+        cfg.overall_deadline = cfg.overall_deadline.map(longer);
+    }
     #[derive(Default)]
     struct State {
         pending: Vec<TranslationRequest>,
@@ -588,6 +668,15 @@ mod tests {
             ("request TIMEOUT", true),
             ("request timed out", true),
             ("connection reset", true),
+            (
+                "Google Translate request failed: error sending request",
+                true,
+            ),
+            (
+                "Google Translate response read failed: error decoding response body",
+                true,
+            ),
+            ("Google Translate returned invalid JSON: eof", false),
             ("network unavailable", true),
             ("DNS lookup failed", true),
             ("rate limit exceeded", true),
@@ -734,6 +823,152 @@ mod tests {
         async fn health_check(&self) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// Answers each call as `answer` says for its number: after some seconds, with an error or not.
+    struct Service {
+        id: &'static str,
+        calls: std::sync::atomic::AtomicU32,
+        answer: fn(u32) -> (u64, Option<&'static str>),
+    }
+
+    #[async_trait::async_trait]
+    impl TranslationProvider for Service {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn name(&self) -> &str {
+            self.id
+        }
+        fn is_free(&self) -> bool {
+            true
+        }
+        fn requires_api_key(&self) -> bool {
+            false
+        }
+        async fn translate(
+            &self,
+            requests: &[TranslationRequest],
+        ) -> Result<Vec<TranslationResult>> {
+            let (seconds, error) = (self.answer)(self.calls.fetch_add(1, Ordering::SeqCst));
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            match error {
+                Some(error) => Err(LocustError::ProviderError(error.into())),
+                None => Ok(requests
+                    .iter()
+                    .map(|request| TranslationResult {
+                        entry_id: request.entry_id.clone(),
+                        translation: "ok".into(),
+                        detected_source_lang: None,
+                        provider: self.id.into(),
+                        tokens_used: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cost_usd: None,
+                    })
+                    .collect()),
+            }
+        }
+        async fn estimate_cost(&self, _: usize, _: &str) -> Option<f64> {
+            None
+        }
+        async fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn service(id: &'static str, answer: fn(u32) -> (u64, Option<&'static str>)) -> Arc<Service> {
+        Arc::new(Service {
+            id,
+            calls: 0.into(),
+            answer,
+        })
+    }
+
+    /// One batch of one row, as the manager sends it.
+    async fn ask(service: &Arc<Service>, retry: &RetryConfig) -> Result<ProviderCall> {
+        let request = TranslationRequest {
+            entry_id: "row".into(),
+            source: "Hello".into(),
+            source_lang: "en".into(),
+            target_lang: "es".into(),
+            context: None,
+            glossary_hint: None,
+        };
+        let cancel = CancellationToken::new();
+        call_provider(service.clone(), &[request], retry, &cancel).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_local_model_can_finish_its_batch() {
+        for (id, answers) in [
+            ("ollama", true),
+            ("lmstudio", true),
+            ("argos", true),
+            ("splitting", false),
+        ] {
+            let slow = service(id, |_| (400, None));
+            let call = ask(&slow, &RetryConfig::default()).await;
+            assert_eq!(call.is_ok(), answers, "{id}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_that_takes_too_long_keeps_the_first_reason() {
+        let blocked = service("splitting", |call| match call {
+            0 => (1, Some("Google Translate rate limit")),
+            _ => (400, None),
+        });
+        let error = ask(&blocked, &RetryConfig::default()).await.err().unwrap();
+        assert!(error.to_string().contains("rate limit"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_gives_up_a_service_that_is_gone() {
+        let gone = service("ollama", |_| (0, Some("Ollama connection failed: refused")));
+        let retry = RetryConfig::default();
+        let start = tokio::time::Instant::now();
+        for _ in 0..1250 {
+            let error = ask(&gone, &retry.clone()).await.err().unwrap();
+            assert!(error.to_string().contains("connection failed"), "{error}");
+        }
+        assert!(start.elapsed() < SILENCE_LIMIT + Duration::from_secs(10));
+        // The next run asks again.
+        let calls = gone.calls.load(Ordering::SeqCst);
+        assert!(ask(&gone, &RetryConfig::default()).await.is_err());
+        assert_eq!(gone.calls.load(Ordering::SeqCst), calls + 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_goes_on_after_one_long_call() {
+        // The server stops after 16 minutes of work, and three batches fail until it is back.
+        let slow = service("ollama", |call| match call {
+            0 => (960, Some("Ollama connection failed: reset")),
+            1..=8 => (0, Some("Ollama connection failed: refused")),
+            _ => (0, None),
+        });
+        let retry = RetryConfig::default();
+        for answers in [false, false, false, true] {
+            assert_eq!(ask(&slow, &retry).await.is_ok(), answers);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_goes_on_after_an_interruption() {
+        // Three attempts for each batch: the fifth answers, and so does every second one
+        // after it. The others need ten minutes to fail.
+        let shaky = service("ollama", |call| match call {
+            12 => (0, None),
+            call if call > 12 && call % 4 == 0 => (0, None),
+            call if call > 12 => (200, Some("Ollama connection failed: refused")),
+            _ => (0, Some("Ollama connection failed: refused")),
+        });
+        let retry = RetryConfig::default();
+        let mut answered = 0;
+        for _ in 0..40 {
+            answered += u32::from(ask(&shaky, &retry).await.is_ok());
+        }
+        assert_eq!(answered, 18);
     }
 
     /// Otherwise the user only learns that every row failed.

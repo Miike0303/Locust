@@ -120,16 +120,35 @@ pub(crate) const DECLINED: &str = "the model declined to translate this batch";
 pub(crate) const CUT_OFF: &str =
     "the answer was too long and was cut off; use a smaller batch size";
 
+/// The array that the prompt asks for, or the records of the input with a
+/// `translation`, as smaller models answer.
+fn translations(json: &str) -> Option<Vec<String>> {
+    if let Ok(array) = serde_json::from_str(json) {
+        return Some(array);
+    }
+    #[derive(Deserialize)]
+    struct Record {
+        index: usize,
+        translation: String,
+    }
+    let records: Vec<Record> = serde_json::from_str(json).ok()?;
+    let in_order = records.iter().enumerate().all(|(i, r)| r.index == i);
+    in_order.then(|| records.into_iter().map(|r| r.translation).collect())
+}
+
 pub(crate) fn parse_json_array(text: &str) -> std::result::Result<Vec<String>, String> {
     // Try direct parse first
-    if let Ok(arr) = serde_json::from_str::<Vec<String>>(text) {
+    if let Some(arr) = translations(text) {
         return Ok(arr);
     }
+    // A local model can write its reasoning first, which quotes the input.
+    let answer = text
+        .split_once("</think>")
+        .map_or(text, |(_, answer)| answer);
     // Lenient: find first [ and last ]
-    if let (Some(start), Some(end)) = (text.find('['), text.rfind(']')) {
+    if let (Some(start), Some(end)) = (answer.find('['), answer.rfind(']')) {
         if start <= end {
-            let substr = &text[start..=end];
-            if let Ok(arr) = serde_json::from_str::<Vec<String>>(substr) {
+            if let Some(arr) = translations(&answer[start..=end]) {
                 return Ok(arr);
             }
         }
@@ -508,6 +527,26 @@ mod tests {
     fn malformed_brackets_return_an_error_instead_of_panicking() {
         assert!(parse_json_array("] before [").is_err());
         assert!(parse_json_array("nothing to parse").is_err());
+    }
+
+    #[test]
+    fn reasoning_and_records_do_not_spoil_an_answer() {
+        for answer in [
+            r#"["Hola", "</think> [Adiós]"]"#,
+            r#"<think>The input is [{"index":0,"source":"Hello"}].</think>
+["Hola", "</think> [Adiós]"]"#,
+            r#"[{"index":0,"translation":"Hola"},{"index":1,"translation":"</think> [Adiós]"}]"#,
+        ] {
+            let parsed = parse_json_array(answer);
+            assert_eq!(parsed.unwrap(), ["Hola", "</think> [Adiós]"], "{answer}");
+        }
+        for answer in [
+            r#"[{"index":1,"translation":"Hola"},{"index":0,"translation":"Adiós"}]"#,
+            r#"[{"index":0,"source":"Hello"}]"#,
+            r#"[{"translation":"Hola"}]"#,
+        ] {
+            assert!(parse_json_array(answer).is_err(), "{answer}");
+        }
     }
 
     #[test]

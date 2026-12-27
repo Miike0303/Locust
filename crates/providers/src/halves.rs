@@ -17,6 +17,15 @@ fn is_bad_answer(error: &LocustError) -> bool {
         || message == CUT_OFF
         || message.starts_with("could not parse JSON array from response")
         || message.starts_with("translation count mismatch")
+        || is_too_long(message)
+}
+
+/// LM Studio, llama.cpp and OpenAI refuse a batch that is larger than the model's context.
+fn is_too_long(message: &str) -> bool {
+    message.contains("returned status 400")
+        && ["context length", "context size", "context_length"]
+            .iter()
+            .any(|text| message.contains(text))
 }
 
 /// Add what `spent` cost to `usage`.
@@ -267,6 +276,8 @@ mod tests {
             CUT_OFF,
             "translation count mismatch: sent 40 strings, got 39 back",
             "could not parse JSON array from response: Sorry",
+            "LM Studio (local LLM) returned status 400 Bad Request: {\"error\":\"the model is loaded with context length of only 4096 tokens\"}",
+            "Custom endpoint returned status 400 Bad Request: the request exceeds the available context size",
         ] {
             for bad in [0, 16, 39] {
                 let (calls, done, failed) = run(40, &[bad], error).await;
@@ -325,6 +336,8 @@ mod tests {
 
     #[tokio::test]
     async fn other_errors_are_not_asked_again_here() {
+        let error = "LM Studio (local LLM) returned status 400 Bad Request: no model is loaded";
+        assert_eq!(run(40, &[7], error).await.0, [40]);
         let error = "OpenAI returned status 429 Too Many Requests: retry after 20 s: slow down";
         let (calls, _, failed) = run(40, &[7], error).await;
         assert_eq!(calls, [40]);
