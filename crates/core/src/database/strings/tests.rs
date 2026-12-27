@@ -2711,6 +2711,56 @@ async fn a_catalog_from_before_a_game_update_finds_its_rows() {
     assert_eq!((report.unchanged, report.stale_sources), (4, 1));
 }
 
+/// The way out that the error of a pivot names after an update of the game.
+#[tokio::test]
+async fn the_translations_of_a_pivot_go_to_a_new_one_after_a_game_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows = |lines: &[&str]| -> Vec<StringEntry> {
+        let numbered = lines.iter().enumerate();
+        numbered
+            .map(|(n, text)| make_entry(&format!("script.rpy#{n}"), text))
+            .collect()
+    };
+    let (old, new) = (
+        rows(&["Ohayou", "Hai", "Sayonara"]),
+        rows(&["Ohayou", "Dare", "Hai", "Sayonara"]),
+    );
+    let first = Database::open_in_memory().unwrap();
+    first.save_entries(&old).unwrap();
+    for row in &old {
+        let english = format!("en {}", row.source);
+        let saved = first.save_translation(&row.id, &english, "manual").await;
+        assert!(saved.unwrap());
+    }
+    first.pivot_to(&temp.path().join("old.db")).unwrap();
+    let pivot = Database::open(&temp.path().join("old.db")).unwrap();
+    let catalog: Vec<_> = pivot
+        .get_entries(&EntryFilter::default())
+        .unwrap()
+        .into_iter()
+        .map(|row| crate::export::ImportedTranslation {
+            translation: format!("es {}", row.source),
+            id: row.id,
+            source: row.source,
+        })
+        .collect();
+    let error = pivot.merge_entries(&new).unwrap_err().to_string();
+    assert!(error.contains("make a new pivot of it"), "{error}");
+
+    first.merge_entries(&new).unwrap();
+    let added = first.save_translation("script.rpy#1", "en Dare", "manual");
+    assert!(added.await.unwrap());
+    first.pivot_to(&temp.path().join("new.db")).unwrap();
+    let pivot = Database::open(&temp.path().join("new.db")).unwrap();
+    let report = pivot
+        .save_imported_translations_batch(catalog)
+        .await
+        .unwrap();
+    assert_eq!((report.imported, report.stale_sources), (3, 0));
+    let last = pivot.get_entry("script.rpy#3").unwrap().unwrap();
+    assert_eq!(last.translation.as_deref(), Some("es en Sayonara"));
+}
+
 fn import_rows_bytes(db: &Database) -> Vec<u8> {
     // JSON values sort metadata keys, so fresh HashMaps serialize identically.
     let rows = serde_json::to_value(db.get_entries(&EntryFilter::default()).unwrap()).unwrap();

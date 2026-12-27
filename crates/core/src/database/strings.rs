@@ -1426,7 +1426,7 @@ impl Database {
                 };
                 if entry.source != expected.as_str() {
                     return Err(LocustError::Other(anyhow::anyhow!(
-                        "source_changed for pivot entry '{id}': selected game does not match the original extraction baseline; extract a fresh project for this game copy"
+                        "source_changed for pivot entry '{id}': selected game does not match the original extraction baseline; {PIVOT_AFTER_UPDATE}"
                     )));
                 }
                 if let Some(original_hash) = old.metadata.get("locres_source_hash") {
@@ -1459,7 +1459,7 @@ impl Database {
             }
             if !preserve_missing && matched + skipped_saved_ids.len() != existing.len() {
                 return Err(LocustError::Other(anyhow::anyhow!(
-                    "source_changed: extraction is missing entries from this pivot's original baseline; extract a fresh project for this game copy"
+                    "source_changed: extraction is missing entries from this pivot's original baseline; {PIVOT_AFTER_UPDATE}"
                 )));
             }
             // Do not mix newly extracted physical-language rows into a DB whose
@@ -1954,6 +1954,11 @@ fn validate_import_ids(updates: &[crate::export::ImportedTranslation]) -> Result
 
 /// Source, translation, status, and whether the translation is of an older source.
 type ImportRow = (String, Option<String>, String, bool);
+
+/// The text of a pivot is a translation, which only the first project can update.
+const PIVOT_AFTER_UPDATE: &str = "if the game was updated, update the project that this pivot \
+    was made from, make a new pivot of it, and import there the translations exported from this one; \
+    for another copy of the game, extract a fresh project";
 
 /// Use the caller's connection so a save reads and writes in the same transaction.
 fn read_import_rows(
