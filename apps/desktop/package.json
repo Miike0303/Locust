@@ -8,7 +8,7 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:unit": "tsx --test \"src/**/*.test.ts\" \"src/**/*.test.tsx\""
+    "test:unit": "tsx --test --test-timeout=300000 \"src/**/*.test.ts\" \"src/**/*.test.tsx\""
   },
   "dependencies": {
     "@tanstack/react-query": "^5.90.21",
