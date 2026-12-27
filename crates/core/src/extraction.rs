@@ -5619,7 +5619,7 @@ mod tests {
         let error = inject_direct_revision(
             &RequiresOriginal,
             &mut [],
-            (&[], &HashSet::new()),
+            (Some(&[]), &HashSet::new()),
             &BackupManager::new("unused".into()),
             Path::new("unused"),
             Path::new("unused"),
