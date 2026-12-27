@@ -113,6 +113,34 @@ struct Fingerprint {
     unix_mode: Option<u32>,
 }
 
+impl Fingerprint {
+    /// The same content after [`make_writable`].
+    fn writable(&self) -> Self {
+        Self {
+            sha256: self.sha256.clone(),
+            size: self.size,
+            readonly: false,
+            unix_mode: self
+                .unix_mode
+                .map(|mode| if self.readonly { mode | 0o200 } else { mode }),
+        }
+    }
+}
+
+/// For a private copy of a game file: the owner can write it.
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
+pub(crate) fn make_writable(path: &Path) -> std::io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)
+}
+
 /// Windows records no mode, and a copy to another system keeps neither the mode nor
 /// the read-only mark. Records of two systems are compared by content.
 impl PartialEq for Fingerprint {
@@ -2579,12 +2607,21 @@ fn prepare(
 ) -> Result<(InjectionReport, Plan)> {
     let work = operation.directory.join("work");
     fs::create_dir(&work)?;
+    // The plugin can write its copy of a read-only file. The game's own is checked below.
+    let copied = Inventory {
+        files: before
+            .files
+            .iter()
+            .map(|(path, value)| (path.clone(), value.writable()))
+            .collect(),
+        dirs: before.dirs.clone(),
+    };
     // Publishing the expected copied inventory first permits conservative
     // cleanup even if copying or plugin execution is interrupted.
     publish(
         &operation.root,
         &operation.directory.join("work-inventory.json"),
-        before,
+        &copied,
     )?;
     for dir in &before.dirs {
         fs::create_dir_all(work.join(safe_game_rel(dir)?))?;
@@ -2603,7 +2640,11 @@ fn prepare(
     bounded_file_work(&copies, workers, |(rel, value)| {
         ensure_no_links(&operation.root, rel)?;
         // Lost with the power, this copy is made again.
-        copy_checked(&operation.root.join(rel), &work.join(rel), value, false)
+        copy_checked(&operation.root.join(rel), &work.join(rel), value, false)?;
+        if value.readonly {
+            make_writable(&work.join(rel))?;
+        }
+        Ok(())
     })?;
     let selected_copy = if selected.is_file() {
         work.join(selected.file_name().unwrap())
@@ -2614,6 +2655,12 @@ fn prepare(
     let (injected, tracked) =
         crate::patch::stream::track_prepared_staging(|| inject(&work, &selected_copy));
     let mut report = injected?;
+    // What a plugin keeps of the archives it replaced goes with the private copy.
+    let private = [&work, &display_path(&work)].map(|path| path.display().to_string());
+    report.warnings.retain(|warning| {
+        let private = private.iter().any(|path| warning.contains(path));
+        !(private && warning.starts_with("previous archive retained at "))
+    });
     progress::step(progress::Step::Check, bytes);
     let after = inventory(&work, &work, false)?;
     for path in after.files.keys() {
@@ -2665,11 +2712,21 @@ fn prepare(
             )));
         }
     }
+    let read_only: Vec<_> = (before.files.iter())
+        .filter(|(path, value)| value.readonly && copied.files.get(*path) != after.files.get(*path))
+        .map(|(path, _)| path.as_str())
+        .collect();
+    if let Some(first) = read_only.first() {
+        return Err(error(format!(
+            "read-only game file: {first} ({} in total); clear its read-only attribute and inject again. The game was not changed",
+            read_only.len()
+        )));
+    }
     fs::create_dir(operation.directory.join("originals"))?;
     fs::create_dir(operation.directory.join("results"))?;
     let mut changes = Vec::new();
     for (path, result) in &after.files {
-        if before.files.get(path) == Some(result) || tracked.owns_file(&work.join(path)) {
+        if copied.files.get(path) == Some(result) || tracked.owns_file(&work.join(path)) {
             continue;
         }
         let index = changes.len();
