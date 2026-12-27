@@ -388,6 +388,7 @@ export type ValidationKind =
   | { InconsistentTranslation: { variants: number; common?: string | null } }
   | { NumberMismatch: { missing: string[]; extra: string[] } }
   | { JapaneseLeft: { text: string } }
+  | { EngineCode: { code: string; missing: boolean } }
   | { InvalidInjectionProvenance: { reason?: InjectionProvenanceReason | null } }
   | "EmptyTranslation"
   | "InvalidInjectionProvenance"
@@ -520,6 +521,7 @@ export function validationKindLabel(kind: ValidationKind): string {
   if ("InconsistentTranslation" in kind) return "InconsistentTranslation";
   if ("NumberMismatch" in kind) return "NumberMismatch";
   if ("JapaneseLeft" in kind) return "JapaneseLeft";
+  if ("EngineCode" in kind) return "EngineCode";
   if ("InvalidInjectionProvenance" in kind) return "InvalidInjectionProvenance";
   return "Unknown";
 }

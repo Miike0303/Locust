@@ -70,6 +70,7 @@ test("QA completed-run keys isolate project databases", () => {
 
 test("Japanese text left in a translation is only a notice", () => {
   assert.equal(qaIsAdvisoryKind("JapaneseLeft"), true);
+  assert.equal(qaIsAdvisoryKind("EngineCode"), false);
 });
 
 test("number mismatches are advisory in badges, summaries and filters", () => {

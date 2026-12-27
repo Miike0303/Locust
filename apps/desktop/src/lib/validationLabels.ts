@@ -16,6 +16,7 @@ const BADGE_LABEL_KEYS = {
   InconsistentTranslation: "validate.kind.inconsistentLabel",
   NumberMismatch: "validate.kind.numberMismatchLabel",
   JapaneseLeft: "validate.kind.japaneseLeftLabel",
+  EngineCode: "validate.kind.engineCodeLabel",
   StaleTranslation: "validate.kind.staleLabel",
   InvalidInjectionProvenance: "validate.kind.provenanceLabel",
 } as const satisfies Record<ValidationKindName, MessageKey>;
@@ -122,6 +123,11 @@ export function validationMessage(issue: MessageIssue, t: TranslateFn): string {
           missing: data.missing.join(", ") || t("validate.message.numberMismatchNone"),
           extra: data.extra.join(", ") || t("validate.message.numberMismatchNone"),
         });
+      }
+      break;
+    case "EngineCode":
+      if (typeof data.code === "string" && typeof data.missing === "boolean") {
+        return t(data.missing ? "validate.message.engineCodeMissing" : "validate.message.engineCode", { code: data.code });
       }
       break;
     case "JapaneseLeft":

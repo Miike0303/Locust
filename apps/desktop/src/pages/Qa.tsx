@@ -15,7 +15,7 @@ import { useEditorStore } from "../stores/editorStore";
 import EmptyState from "../components/EmptyState";
 
 const FILTER_KINDS: readonly string[] = [
-  "MissingPlaceholder", "ExtraPlaceholder", "ExceedsCharLimit", "ExceedsBinarySlot",
+  "MissingPlaceholder", "ExtraPlaceholder", "EngineCode", "ExceedsCharLimit", "ExceedsBinarySlot",
   "UnencodableTranslation", "EmptyTranslation", "IdenticalToSource",
   "InconsistentTranslation", "NumberMismatch", "JapaneseLeft", "StaleTranslation", "InvalidInjectionProvenance",
 ];

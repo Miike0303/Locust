@@ -183,9 +183,14 @@ def lifecycle(case, root, cli, timeout, summary):
         summary["checks"]["mock_attribution_and_no_memory"] = True
 
         validation = json.loads(commands.run("validate", "validate", db, "--json", accepted=(0, 1)))
-        # Mock reverses the text, so what it leaves is Japanese. Nothing else may be reported.
+        # Mock reverses the text, so what it leaves is Japanese. Ren'Py would read its
+        # tag as code. Nothing else may be reported.
+        codes = [(issue["entry_id"], issue["kind"]["EngineCode"]) for issue in validation["issues"]
+                 if "EngineCode" in issue["kind"]]
+        tagged = [("script.rpy#5", {"code": "[MOCK:en]", "missing": False})] if case.name == "renpy" else []
         require(validation["ignored"] == 0 and validation["count"] == len(validation["issues"])
-                and all(list(issue["kind"]) == ["JapaneseLeft"] for issue in validation["issues"]),
+                and codes == tagged
+                and all(list(issue["kind"]) in (["JapaneseLeft"], ["EngineCode"]) for issue in validation["issues"]),
                 "validation issues: " + json.dumps(validation))
         require(summary["commands"][-1]["exit"] == (1 if validation["count"] else 0), "validation exit/report mismatch")
         summary["checks"]["validation"] = True
