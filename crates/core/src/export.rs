@@ -1056,6 +1056,7 @@ fn parse_import_tmx(content: &str, project: &ImportLanguagePair) -> Result<Parse
     let mut reader = quick_xml::Reader::from_str(content);
     let mut sources = Vec::new();
     let mut variants = Vec::new();
+    let mut variant_ranges = Vec::new();
     let mut edits = Vec::new();
     let mut missing_source_at = None;
     let mut source_range = None;
@@ -1112,6 +1113,7 @@ fn parse_import_tmx(content: &str, project: &ImportLanguagePair) -> Result<Parse
                         }
                     } else {
                         variants.push(lang.clone());
+                        variant_ranges.push(range.clone());
                     }
                     if let Some(normalized) = normalize_import_language(&lang) {
                         if raw != normalized {
@@ -1134,6 +1136,30 @@ fn parse_import_tmx(content: &str, project: &ImportLanguagePair) -> Result<Parse
         .iter()
         .filter_map(|v| normalize_import_language(v))
         .collect();
+    // A header can say `en` over `en-US` variants, or the reverse. The strict reader
+    // takes one tag, so the variants get the one of the header.
+    if let Some(declared) = &declared_source {
+        let primary = |tag: &str| tag.split('-').next().map(str::to_owned);
+        let mut same: Vec<_> = (variant_tags.iter())
+            .filter(|tag| primary(tag) == primary(declared))
+            .collect();
+        same.sort();
+        same.dedup();
+        if let [only] = same[..] {
+            let scripts = (language_script(only), language_script(declared));
+            if only != declared && !matches!(scripts, (Some(a), Some(b)) if a != b) {
+                let mut renamed = std::collections::BTreeMap::new();
+                for (lang, range) in variants.iter_mut().zip(variant_ranges) {
+                    if normalize_import_language(lang).as_ref() == Some(only) {
+                        *lang = declared.clone();
+                        renamed.insert(range.start, range);
+                    }
+                }
+                edits.retain(|(range, _)| !renamed.contains_key(&range.start));
+                edits.extend(renamed.into_values().map(|range| (range, declared.clone())));
+            }
+        }
+    }
     let matching_variant = |expected: &str| {
         let same_primary = |tag: &&String| tag.split('-').next() == expected.split('-').next();
         variant_tags
@@ -1463,6 +1489,26 @@ mod tests {
             let check = validate_import_languages(&parsed.languages, &project).unwrap();
             assert_eq!(check.warnings[0].code, "region");
         }
+    }
+
+    #[test]
+    fn a_tmx_header_and_its_variants_can_differ_in_the_region() {
+        for (header, variant) in [("en", "en-US"), ("en-US", "en"), ("en", "en_us")] {
+            let content = language_catalog("tmx", "en", "es")
+                .replace("srclang=\"en\"", &format!("srclang=\"{header}\""))
+                .replace("xml:lang=\"en\"", &format!("xml:lang=\"{variant}\""));
+            let project = import_pair("en", "es");
+            let parsed = parse_import_catalog("tmx", &content, &project).unwrap();
+            validate_import_languages(&parsed.languages, &project).unwrap();
+            assert_eq!(parsed.updates[0].translation, "Traducción");
+        }
+        // Two regions of one language: nothing says which one is the source.
+        let content = language_catalog("tmx", "en-US", "en-GB")
+            .replace("srclang=\"en-US\"", "srclang=\"en\"");
+        assert!(parse_import_catalog("tmx", &content, &import_pair("en", "en-GB")).is_err());
+        let content = language_catalog("tmx", "zh-Hant", "es")
+            .replace("srclang=\"zh-Hant\"", "srclang=\"zh-Hans\"");
+        assert!(parse_import_catalog("tmx", &content, &import_pair("zh-Hans", "es")).is_err());
     }
 
     #[test]
