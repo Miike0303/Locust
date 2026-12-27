@@ -59,10 +59,11 @@ pub(crate) async fn restore_backup(
     // The blocking task owns exclusion even if its HTTP caller disconnects.
     let report = tokio::task::spawn_blocking(move || {
         let _exclusive = exclusive;
+        use locust_core::backup::progress::{track, track_cancellable};
         if params.dry_run {
-            manager.preview_restore(&id)
+            track_cancellable(&progress, || manager.preview_restore(&id))
         } else {
-            locust_core::backup::progress::track(&progress, || manager.restore_with_report(&id))
+            track(&progress, || manager.restore_with_report(&id))
         }
     })
     .await
@@ -71,8 +72,11 @@ pub(crate) async fn restore_backup(
         let msg = e.to_string();
         // Missing origin or unreadable manifest: the user can re-open the
         // original game folder or discard the backup. Anything else is ours.
-        let status = if matches!(&e, locust_core::LocustError::InjectionError(_))
-            || msg.starts_with("patch error: game busy:")
+        let status = if matches!(
+            &e,
+            locust_core::LocustError::InjectionError(_)
+                | locust_core::LocustError::InjectionCancelled
+        ) || msg.starts_with("patch error: game busy:")
             || msg.starts_with("game busy:")
         {
             StatusCode::CONFLICT
@@ -254,6 +258,32 @@ mod tests {
             status_before
         );
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_restore_preview_can_be_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("game");
+        std::fs::create_dir(&game).unwrap();
+        std::fs::write(game.join("data.bin"), vec![7; 32 << 20]).unwrap();
+        let mut state = create_test_state();
+        Arc::get_mut(&mut state).unwrap().backup_manager = Arc::new(
+            locust_core::backup::BackupManager::new(temp.path().join("backups")),
+        );
+        let backup = state.backup_manager.create_backup(&game).unwrap();
+        let params = BackupRestoreQuery { dry_run: true };
+        let preview = tokio::spawn(restore_backup(
+            State(state.clone()),
+            AxumPath(backup.id),
+            Query(params),
+        ));
+        while !state.file_progress.cancel() {
+            assert!(!preview.is_finished(), "nobody could cancel the preview");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let (status, _) = preview.await.unwrap().unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(try_project_operation(&state).is_ok());
     }
 
     #[tokio::test]

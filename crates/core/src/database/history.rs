@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +20,18 @@ pub struct StringRevision {
 }
 
 impl Database {
+    /// Texts that had a translation once and have none now.
+    pub(crate) fn cleared_entries(&self) -> Result<HashSet<String>> {
+        let conn = lock_connection(&self.conn);
+        let mut stmt = conn.prepare(
+            "SELECT id FROM strings s WHERE COALESCE(translation, '') = '' AND EXISTS (
+                 SELECT 1 FROM string_revisions r
+                 WHERE r.entry_id = s.id AND COALESCE(r.old_translation, '') <> '')",
+        )?;
+        let ids = stmt.query_map([], |row| row.get(0))?;
+        Ok(ids.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Return the latest revisions, retaining at most 50 per string.
     pub fn get_string_history(&self, entry_id: &str, limit: usize) -> Result<Vec<StringRevision>> {
         let conn = lock_connection(&self.conn);

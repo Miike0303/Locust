@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 use locust_core::{
     backup::{BackupEntry, BackupManager},
     database::{Database, RecordedBackup},
-    extraction::{inject_direct, FormatRegistry, MultiLangInjector},
+    extraction::{inject_direct, FormatRegistry, MultiLangInjector, MultiLangReport},
     injection_transaction::write_files_and_record_under_lock,
     models::{OutputMode, StringStatus},
     patch::{apply, pack_with_pristine_backup, rollback, ApplyOptions, GameLock, PackOptions},
@@ -55,6 +55,11 @@ impl Fixture {
     }
 
     async fn inject(&self, mode: OutputMode) {
+        let report = self.try_inject(mode, "es").await;
+        assert!(report.languages_failed.is_empty(), "{report:?}");
+    }
+
+    async fn try_inject(&self, mode: OutputMode, language: &str) -> MultiLangReport {
         let injector = MultiLangInjector::new(
             self.registry.clone(),
             self.db.clone(),
@@ -62,18 +67,11 @@ impl Fixture {
         );
         let output = (mode == OutputMode::Replace).then(|| self.temp.path().join("out"));
         let (progress, _events) = tokio::sync::mpsc::channel(64);
-        let report = injector
-            .inject(
-                &self.game,
-                "renpy",
-                mode,
-                vec!["es".into()],
-                output,
-                progress,
-            )
+        let languages = vec![language.into()];
+        injector
+            .inject(&self.game, "renpy", mode, languages, output, progress)
             .await
-            .unwrap();
-        assert!(report.languages_failed.is_empty(), "{report:?}");
+            .unwrap()
     }
 
     fn direct(&self) -> String {
@@ -442,6 +440,51 @@ async fn a_direct_injection_works_after_undoing_an_added_language() {
     assert!(script.contains("Es de mañana."), "{script}");
     let recording = fixture.db.get_injection(Some("es")).unwrap().unwrap();
     assert_eq!(recording.files.len(), 1, "{:?}", recording.files);
+}
+
+/// The lines of the added language are found by the original text.
+#[tokio::test]
+async fn a_language_is_not_added_to_a_game_with_a_direct_translation() {
+    let fixture = Fixture::new().await;
+    let direct = fixture.direct();
+    let script = fs::read(fixture.game.join("game/script.rpy")).unwrap();
+    let report = fixture.try_inject(OutputMode::Add, "fr").await;
+    let (language, reason) = &report.languages_failed[0];
+    assert_eq!(language, "fr");
+    assert!(
+        reason.contains("Add refused") && reason.contains("game/script.rpy"),
+        "{reason}"
+    );
+    assert!(!fixture.game.join("game/tl").exists());
+    assert_eq!(
+        fs::read(fixture.game.join("game/script.rpy")).unwrap(),
+        script
+    );
+    assert_eq!(fixture.backups().list_backups().unwrap().len(), 1);
+
+    fixture.backups().restore(&direct).unwrap();
+    let report = fixture.try_inject(OutputMode::Add, "fr").await;
+    assert!(report.languages_failed.is_empty(), "{report:?}");
+    assert!(fixture.game.join("game/tl/fr").is_dir());
+}
+
+/// The translated script no longer has the lines that the added language names.
+#[tokio::test]
+async fn a_direct_translation_says_which_added_languages_it_hides() {
+    for (language, hides) in [("fr", true), ("es", false)] {
+        let fixture = Fixture::new().await;
+        fixture.inject(OutputMode::Add).await;
+        let (registry, db, game) = (&fixture.registry, &fixture.db, &fixture.game);
+        let languages = [language.to_string()];
+        let report =
+            inject_direct(registry, db, &fixture.backups(), game, "renpy", &languages).unwrap();
+        let mut warnings = report.warnings.iter();
+        assert_eq!(
+            warnings.any(|text| text.contains("added to it (es)")),
+            hides,
+            "{report:?}"
+        );
+    }
 }
 
 /// The archive of the patch goes before the one of the game.

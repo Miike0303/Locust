@@ -43,7 +43,8 @@
 //! that a future writer can safely mutate aliases. Empty members have no occupied
 //! bytes; their offsets must still be outside metadata and at/before EOF, and
 //! may coincide with each other or with nonempty members. Metadata ends are
-//! permitted; metadata starts are excluded. Empty archives work.
+//! permitted; metadata starts are excluded, but for the start of a v3 directory,
+//! where Godot leaves an empty last member. Empty archives work.
 //!
 //! # Bounds and separation
 //!
@@ -398,8 +399,14 @@ pub fn read_index<R: Read + Seek>(reader: &mut R) -> io::Result<PckIndex> {
         }
         let end = entry.offset + entry.size; // Both additions checked above.
         let in_header = entry.offset < profile.header_size();
-        let in_directory =
-            entry.offset < position && (end > directory_offset || entry.offset >= directory_offset);
+        // Godot writes the V3 directory right after the last member. When that one is
+        // empty, both have the same offset and share no byte.
+        let empty_before_directory = matches!(profile, VersionProfile::V3)
+            && entry.size == 0
+            && entry.offset == directory_offset;
+        let in_directory = !empty_before_directory
+            && entry.offset < position
+            && (end > directory_offset || entry.offset >= directory_offset);
         if in_header || in_directory {
             return Err(invalid("PCK member overlaps header or index"));
         }

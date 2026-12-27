@@ -113,6 +113,34 @@ struct Fingerprint {
     unix_mode: Option<u32>,
 }
 
+impl Fingerprint {
+    /// The same content after [`make_writable`].
+    fn writable(&self) -> Self {
+        Self {
+            sha256: self.sha256.clone(),
+            size: self.size,
+            readonly: false,
+            unix_mode: self
+                .unix_mode
+                .map(|mode| if self.readonly { mode | 0o200 } else { mode }),
+        }
+    }
+}
+
+/// For a private copy of a game file: the owner can write it.
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
+pub(crate) fn make_writable(path: &Path) -> std::io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)
+}
+
 /// Windows records no mode, and a copy to another system keeps neither the mode nor
 /// the read-only mark. Records of two systems are compared by content.
 impl PartialEq for Fingerprint {
@@ -795,6 +823,47 @@ pub(crate) fn refuse_direct_copy_source(selection: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The lines of an added language would not match the translated scripts: the game
+/// would show nothing of it. Called under GameLock, before the backup.
+pub(crate) fn refuse_add_over_direct(selection: &Path) -> Result<()> {
+    let root = root_for(selection)?;
+    let generations = committed_generations_with(&root, true)?;
+    let active = load(&root)?;
+    for (index, change) in committed_owners(&generations)?.into_values() {
+        let identity = committed_identity(&generations[index], active.as_ref())?;
+        if identity.and_then(|id| id.mode) != Some(InjectionMode::Direct) {
+            continue;
+        }
+        // The backup is of the version before: restoring it would undo an update.
+        if let Some(changed) = updated_injected_file(&root)? {
+            return Err(crate::extraction::injected_file_changed(&changed));
+        }
+        return Err(error(format!(
+            "Add refused: game file {:?} holds the text of a Direct injection, and an added \
+             language needs the original text. Restore the original backup first (locust backups, \
+             then locust restore-backup <id>, with --dry-run to see what it would replace, \
+             saved games included), or use a fresh pristine game copy. \
+             No new backup or output has been created.",
+            change.path
+        )));
+    }
+    Ok(())
+}
+
+/// The languages with files that Add wrote and nothing replaced or undid.
+pub(crate) fn added_languages(root: &Path) -> Result<BTreeSet<String>> {
+    let root = root_for(root)?;
+    let active = load(&root)?;
+    let generations = committed_generations(&root)?;
+    let mut languages = BTreeSet::new();
+    for (index, _) in committed_owners(&generations)?.into_values() {
+        let identity = committed_identity(&generations[index], active.as_ref())?;
+        let added = identity.filter(|id| id.mode == Some(InjectionMode::Add));
+        languages.extend(added.and_then(|id| id.language));
+    }
+    Ok(languages)
+}
+
 fn unrecorded_direct_output(
     selection: &Path,
     recording: Option<&crate::database::InjectionRecording>,
@@ -863,6 +932,19 @@ fn output_chains(
         }
     }
     Ok(chains)
+}
+
+/// The content that each file had before the first of the injections that were
+/// written one on top of the other, by `output_key`. New files are not in it.
+pub(crate) fn contents_before_injection(root: &Path) -> Result<BTreeMap<PathBuf, (String, u64)>> {
+    let generations = committed_generations(&root.canonicalize()?)?;
+    let first = output_chains(&generations)?
+        .into_iter()
+        .filter_map(|(key, chain)| {
+            let original = chain.first()?.1.original.as_ref()?;
+            Some((key, (original.sha256.clone(), original.size)))
+        });
+    Ok(first.collect())
 }
 
 /// Undoing the last of several Direct injections puts back the result of an
@@ -1036,6 +1118,26 @@ pub(crate) fn injected_file_in_place(
         }
     }
     Ok(None)
+}
+
+/// The files that the game did not have before Locust added a language to it.
+pub fn added_language_files(selection: &Path) -> Result<BTreeSet<PathBuf>> {
+    let root = root_for(selection)?;
+    let active = load(&root)?;
+    let mut added = BTreeSet::new();
+    for generation in committed_generations(&root)? {
+        let identity = committed_identity(&generation, active.as_ref())?;
+        if identity.and_then(|id| id.mode) != Some(InjectionMode::Add) {
+            continue;
+        }
+        for change in &generation.plan.files {
+            let relative = safe_game_rel(&change.path)?;
+            if change.original.is_none() && !generation.restored.contains(&output_key(&relative)) {
+                added.insert(root.join(relative));
+            }
+        }
+    }
+    Ok(added)
 }
 
 /// A file with a Direct translation that now has contents from outside of Locust.
@@ -2579,12 +2681,21 @@ fn prepare(
 ) -> Result<(InjectionReport, Plan)> {
     let work = operation.directory.join("work");
     fs::create_dir(&work)?;
+    // The plugin can write its copy of a read-only file. The game's own is checked below.
+    let copied = Inventory {
+        files: before
+            .files
+            .iter()
+            .map(|(path, value)| (path.clone(), value.writable()))
+            .collect(),
+        dirs: before.dirs.clone(),
+    };
     // Publishing the expected copied inventory first permits conservative
     // cleanup even if copying or plugin execution is interrupted.
     publish(
         &operation.root,
         &operation.directory.join("work-inventory.json"),
-        before,
+        &copied,
     )?;
     for dir in &before.dirs {
         fs::create_dir_all(work.join(safe_game_rel(dir)?))?;
@@ -2603,7 +2714,11 @@ fn prepare(
     bounded_file_work(&copies, workers, |(rel, value)| {
         ensure_no_links(&operation.root, rel)?;
         // Lost with the power, this copy is made again.
-        copy_checked(&operation.root.join(rel), &work.join(rel), value, false)
+        copy_checked(&operation.root.join(rel), &work.join(rel), value, false)?;
+        if value.readonly {
+            make_writable(&work.join(rel))?;
+        }
+        Ok(())
     })?;
     let selected_copy = if selected.is_file() {
         work.join(selected.file_name().unwrap())
@@ -2614,6 +2729,12 @@ fn prepare(
     let (injected, tracked) =
         crate::patch::stream::track_prepared_staging(|| inject(&work, &selected_copy));
     let mut report = injected?;
+    // What a plugin keeps of the archives it replaced goes with the private copy.
+    let private = [&work, &display_path(&work)].map(|path| path.display().to_string());
+    report.warnings.retain(|warning| {
+        let private = private.iter().any(|path| warning.contains(path));
+        !(private && warning.starts_with("previous archive retained at "))
+    });
     progress::step(progress::Step::Check, bytes);
     let after = inventory(&work, &work, false)?;
     for path in after.files.keys() {
@@ -2665,11 +2786,21 @@ fn prepare(
             )));
         }
     }
+    let read_only: Vec<_> = (before.files.iter())
+        .filter(|(path, value)| value.readonly && copied.files.get(*path) != after.files.get(*path))
+        .map(|(path, _)| path.as_str())
+        .collect();
+    if let Some(first) = read_only.first() {
+        return Err(error(format!(
+            "read-only game file: {first} ({} in total); clear its read-only attribute and inject again. The game was not changed",
+            read_only.len()
+        )));
+    }
     fs::create_dir(operation.directory.join("originals"))?;
     fs::create_dir(operation.directory.join("results"))?;
     let mut changes = Vec::new();
     for (path, result) in &after.files {
-        if before.files.get(path) == Some(result) || tracked.owns_file(&work.join(path)) {
+        if copied.files.get(path) == Some(result) || tracked.owns_file(&work.join(path)) {
             continue;
         }
         let index = changes.len();

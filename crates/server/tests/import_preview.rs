@@ -869,6 +869,7 @@ async fn project_language_changes_in_config_or_ledger_stale_accepted_pairs() {
                     .record_translation_run(&TranslationRun {
                         source_lang: "en".into(),
                         target_lang: "fr".into(),
+                        strings_translated: 1,
                         ..Default::default()
                     })
                     .await
@@ -910,6 +911,7 @@ async fn pivot_imports_use_semantic_pair_after_reopen_and_ignore_physical_source
         .record_translation_run(&TranslationRun {
             source_lang: "en".into(),
             target_lang: "es".into(),
+            strings_translated: 1,
             ..Default::default()
         })
         .await

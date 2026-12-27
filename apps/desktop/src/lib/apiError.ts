@@ -321,6 +321,8 @@ const INJECTED_FILE_CHANGED = /^injection error: source_changed: previously inje
 
 const COPY_OF_INJECTED = /^injection error: Replace copy refused: source file "([^"\r\n]+)" is still owned by a Direct or unknown-mode injection\. [^\r\n]+$/;
 
+const ADD_TO_INJECTED = /^injection error: Add refused: game file "([^"\r\n]+)" holds the text of a Direct injection, [^\r\n]+$/;
+
 /** Reasons to refuse a translated copy. Only the folder of the copy and the sizes are shown. */
 function mapCopyRefusal(body: string): string | null {
 	const unfinished = COPY_UNFINISHED.exec(body);
@@ -331,6 +333,8 @@ function mapCopyRefusal(body: string): string | null {
 	if (changed?.[0] === body) return t("api.error.injectedFileChanged", { file: changed[1] });
 	const injected = COPY_OF_INJECTED.exec(body);
 	if (injected?.[0] === body) return t("api.error.copyOfInjected", { file: injected[1] });
+	const added = ADD_TO_INJECTED.exec(body);
+	if (added?.[0] === body) return t("api.error.addToInjected", { file: added[1] });
 	const space = DISK_SPACE.exec(body);
 	if (space) {
 		const gigabytes = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
@@ -454,6 +458,7 @@ export class ApiError extends Error {
 			?? (DISK_SPACE.test(originalBody) ? "api.error.diskSpace" : undefined)
 			?? (COPY_UNFINISHED.test(originalBody) ? "api.error.copyUnfinished" : undefined)
 			?? (COPY_OF_INJECTED.test(originalBody) ? "api.error.copyOfInjected" : undefined)
+			?? (ADD_TO_INJECTED.test(originalBody) ? "api.error.addToInjected" : undefined)
 			?? (INJECTED_FILE_CHANGED.test(originalBody) ? "api.error.injectedFileChanged" : undefined);
 	}
 }

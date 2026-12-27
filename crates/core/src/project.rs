@@ -119,6 +119,7 @@ fn preflight_project_open_with(
         if format_id.is_some() || registry.detect(&path).is_some() {
             source_plugin(registry, raw_path, &path, format_id)?;
         }
+        crate::backup::refuse_unfinished_restore(game_folder(&path), None)?;
         let existing =
             owned_saved_dbs_with(&path, config_dir, |candidate| std::fs::metadata(candidate))?;
         if existing.len() > 1 {
@@ -3241,6 +3242,69 @@ mod tests {
         let _ = std::fs::remove_file(&candidates[0]);
         let _ = std::fs::remove_file(&candidates[1]);
         let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn a_read_only_game_file_is_named_and_only_stops_a_direct_injection_that_changes_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let game = fixture.path().join("game");
+        std::fs::create_dir(&game).unwrap();
+        let script = game.join("extract.tsv");
+        std::fs::write(&script, "hero\tOriginal").unwrap();
+        std::fs::write(game.join("other.txt"), "other").unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        let inject = |name: &'static str| {
+            crate::injection_transaction::run(
+                &game,
+                "tsv-test",
+                Some("en"),
+                || Ok(()),
+                move |_, selected| {
+                    let file = selected.join(name);
+                    std::fs::write(&file, "translated")?;
+                    Ok(InjectionReport {
+                        files_modified: 1,
+                        strings_written: 1,
+                        strings_skipped: 0,
+                        warnings: vec![],
+                        files_written: vec![file],
+                        skip_reasons: Default::default(),
+                    })
+                },
+                |_| Ok(()),
+            )
+        };
+        let error = inject("extract.tsv").unwrap_err().to_string();
+        assert!(
+            error.contains("read-only game file: extract.tsv (1 in total)"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&script).unwrap(), b"hero\tOriginal");
+        let (_, report, _) = inject("other.txt").unwrap();
+        assert_eq!(report.files_modified, 1);
+        assert_eq!(
+            std::fs::read(game.join("other.txt")).unwrap(),
+            b"translated"
+        );
+        assert!(std::fs::metadata(&script).unwrap().permissions().readonly());
+        crate::injection_transaction::make_writable(&script).unwrap();
+        inject("extract.tsv").unwrap();
+    }
+
+    #[test]
+    fn a_preflight_names_the_restore_that_was_stopped() {
+        let fixture = tempfile::tempdir().unwrap();
+        let game = fixture.path().join("game");
+        std::fs::create_dir(&game).unwrap();
+        std::fs::write(game.join("extract.tsv"), "hero\tOriginal").unwrap();
+        std::fs::write(game.join(".locust-unfinished-restore"), "backup-7").unwrap();
+        let found = preflight_project_open_with(&registry(), &game, None, fixture.path()).unwrap();
+        let ProjectOpenPreflight::NeedsAttention { reason } = found else {
+            panic!("a half-restored game needs attention");
+        };
+        assert!(reason.contains("backup-7"), "{reason}");
     }
 
     #[test]

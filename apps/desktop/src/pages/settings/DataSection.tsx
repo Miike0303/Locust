@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import ConfirmDialog from "../../components/ConfirmDialog";
 import FileActivityLine from "../../components/FileActivity";
 import type { BackupRestoreReport } from "../../lib/api";
-import { deleteBackup, getBackupsReport, previewBackupRestore, restoreBackup } from "../../lib/api";
+import { cancelFileActivity, deleteBackup, getBackupsReport, previewBackupRestore, restoreBackup } from "../../lib/api";
 import { ApiError } from "../../lib/apiError";
 import { formatDateTime } from "../../lib/dates";
 import { useLocale, useT } from "../../lib/i18n";
@@ -60,7 +60,12 @@ function RestoreConfirmation({ open, action, preview, onConfirm, onCancel, onRet
               id: action.id, game: action.game, path: report?.destination || action.sourcePath || action.game,
             })}
           </p>
-          {preview.status === "loading" && <p role="status">{t("settings.data.preview.loading")}</p>}
+          {preview.status === "loading" && (
+            <div className="text-body">
+              <p role="status">{t("settings.data.preview.loading")}</p>
+              <p className="min-h-5 text-text-muted"><FileActivityLine /></p>
+            </div>
+          )}
           {preview.status === "error" && (
             <div role="alert" className="text-danger space-y-2 break-words">
               <p>{t("settings.data.preview.failed", { error: preview.error })}</p>
@@ -109,6 +114,10 @@ export default function DataSection() {
   const previewRequest = useRef(0);
   const previewTask = useRef<Promise<BackupRestoreReport> | null>(null);
   const cancelPendingAction = () => {
+    // The preview reads the whole game, and nothing else can start meanwhile.
+    if (pendingAction?.kind === "restore" && preview.status === "loading") {
+      cancelFileActivity().catch(() => {});
+    }
     previewRequest.current++;
     setPendingAction(null);
   };
