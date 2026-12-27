@@ -72,13 +72,24 @@ pub(crate) fn inject_into_originals(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{kirikiri::KirikiriPlugin, sugarcube::SugarCubePlugin};
+    use crate::{
+        html_game::HtmlGamePlugin, kirikiri::KirikiriPlugin, nscripter::NScripterPlugin,
+        renpy::RenPyPlugin, sugarcube::SugarCubePlugin, tyrano::TyranoPlugin,
+    };
     use locust_core::{
         backup::BackupManager,
         database::Database,
         extraction::{inject_direct, FormatRegistry},
     };
     use std::{collections::BTreeMap, fs};
+
+    /// Save a translation as the editor does; an empty one clears the row.
+    fn edit(db: &Database, id: &str, text: &str) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert!(runtime
+            .block_on(db.save_translation(id, text, "manual"))
+            .unwrap());
+    }
 
     /// Edit, clear and undo translations over three Direct injections. `edits`
     /// holds the first and the second text of each row, in extraction order; an
@@ -104,12 +115,13 @@ pub(crate) mod tests {
         registry.register(Box::new(plugin()));
         let mut rows = plugin().extract(game).unwrap();
         assert!(rows.len() >= edits.len());
+        db.save_entries(&rows).unwrap();
         for pass in 0..3 {
             for (row, texts) in rows.iter_mut().zip(edits) {
                 let text = texts.get(pass).map_or(row.source.as_str(), |text| text);
                 row.translation = (!text.is_empty()).then(|| text.to_string());
+                edit(&db, &row.id, text);
             }
-            db.save_entries(&rows).unwrap();
             inject_direct(
                 &registry,
                 &db,
@@ -166,6 +178,105 @@ Take [[the road|Road]] home.</tw-passagedata>"#;
                 [" a casa.", " a casa."],
             ],
         );
+    }
+
+    #[test]
+    fn a_cleared_translation_gives_the_original_text_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let file = dir.path().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        let edits = &[["Uno.", ""], ["Dos.", "Dos dos."], ["Tres.", ""]];
+        let story = "label start:\n    \"Good morning.\"\n    \"It is late.\"\n";
+        write("renpy/game/script.rpy", story);
+        let ending = "label ending:\n    \"The end.\"\n";
+        write("renpy/game/z_ending.rpy", ending);
+        assert_edits_are_written(RenPyPlugin::new, &dir.path().join("renpy"), edits);
+
+        write(
+            "tyrano/data/scenario/first.ks",
+            "Good morning.[p]\nIt is late.[p]\n",
+        );
+        write("tyrano/data/scenario/last.ks", "The end.[p]\n");
+        let tagged = &[
+            ["Uno.[p]", ""],
+            ["Dos.[p]", "Dos dos.[p]"],
+            ["Tres.[p]", ""],
+        ];
+        assert_edits_are_written(TyranoPlugin::new, &dir.path().join("tyrano"), tagged);
+
+        let page = "<html><body><p>Good morning.</p><p>It is late.</p><p>Bye.</p></body></html>";
+        write("html/index.html", page);
+        assert_edits_are_written(HtmlGamePlugin::new, &dir.path().join("html"), edits);
+
+        let script = "*define\ngame\n*start\nおはよう。\\\nもう遅い。\\\nさようなら。\\\nend\n";
+        let (script, _, _) = encoding_rs::SHIFT_JIS.encode(script);
+        fs::create_dir(dir.path().join("nscripter")).unwrap();
+        fs::write(dir.path().join("nscripter/0.txt"), script).unwrap();
+        let edits = &[["一。\\", ""], ["二。\\", "二二。\\"], ["三。\\", ""]];
+        assert_edits_are_written(NScripterPlugin::new, &dir.path().join("nscripter"), edits);
+    }
+
+    /// The file stays when its original is not the one in the backup, or when a row of
+    /// the project was read from the translated game.
+    #[test]
+    fn a_cleared_translation_never_undoes_other_changes_of_the_file() {
+        for extract_again in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            let game = dir.path().join("game");
+            fs::create_dir(&game).unwrap();
+            let first = "label start:\n    \"Good morning.\"\n";
+            fs::write(game.join("a.rpy"), first).unwrap();
+            let second = "label two:\n    \"It is late.\"\n    \"The end.\"\n";
+            fs::write(game.join("b.rpy"), second).unwrap();
+            let db = Database::open_in_memory().unwrap();
+            let mut registry = FormatRegistry::new();
+            registry.register(Box::new(RenPyPlugin::new()));
+            let backups = BackupManager::new(store.path().to_path_buf());
+            let inject = || {
+                let languages = ["es".to_string()];
+                inject_direct(&registry, &db, &backups, dir.path(), "renpy", &languages).unwrap()
+            };
+            let id = |source: &str| {
+                let rows = db.get_entries(&Default::default()).unwrap();
+                rows.into_iter()
+                    .find(|row| row.source == source)
+                    .unwrap()
+                    .id
+            };
+            db.save_entries(&RenPyPlugin::new().extract(dir.path()).unwrap())
+                .unwrap();
+            edit(&db, &id("Good morning."), "Uno.");
+            if extract_again {
+                edit(&db, &id("It is late."), "Dos.");
+            }
+            inject();
+            if extract_again {
+                db.save_entries(&RenPyPlugin::new().extract(dir.path()).unwrap())
+                    .unwrap();
+            } else {
+                let changed = format!("{second}    $ money = 1000\n");
+                fs::write(game.join("b.rpy"), changed).unwrap();
+                edit(&db, &id("It is late."), "Dos.");
+            }
+            edit(&db, &id("The end."), "Tres.");
+            inject();
+            let translated = fs::read_to_string(game.join("b.rpy")).unwrap();
+            assert!(translated.contains("Dos.") && translated.contains("Tres."));
+
+            edit(&db, &id("The end."), "");
+            let report = inject();
+            assert_eq!(
+                fs::read_to_string(game.join("b.rpy")).unwrap(),
+                translated,
+                "{extract_again}"
+            );
+            let warned = |text: &String| text.starts_with("b.rpy may still have the text");
+            assert!(report.warnings.iter().any(warned), "{:?}", report.warnings);
+        }
     }
 
     /// A file that no row changes any more is reported, so that it is recorded.

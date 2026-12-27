@@ -23,10 +23,12 @@ pub(super) fn correct_memory(
     let Some(previous) = previous.filter(|previous| *previous != corrected) else {
         return Ok(());
     };
-    // The rows hold the language of the last run; names can be equal in two of them.
+    // The rows hold the language of the last run that translated something. Names
+    // can be equal in two languages.
     let target: Option<String> = conn
         .prepare_cached(
             "SELECT '-' || target_lang FROM translation_runs
+             WHERE strings_translated > 0
              ORDER BY started_at DESC, id DESC LIMIT 1",
         )?
         .query_row([], |row| row.get(0))
@@ -772,13 +774,17 @@ mod tests {
             db.save_memory(&hash, "Attack", "Ataque", "en-gl")
                 .await
                 .unwrap();
-            db.record_translation_run(&crate::database::TranslationRun {
-                source_lang: "en".into(),
-                target_lang: "es".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+            // The second one failed before its first text.
+            for (target, strings_translated) in [("es", 1), ("gl", 0)] {
+                db.record_translation_run(&crate::database::TranslationRun {
+                    source_lang: "en".into(),
+                    target_lang: target.into(),
+                    strings_translated,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            }
             match way {
                 "edit" => {
                     let saved = db.save_translation("row", text, "manual").await;
@@ -844,6 +850,7 @@ mod tests {
             db.record_translation_run(&crate::database::TranslationRun {
                 source_lang: "en".into(),
                 target_lang: "es".into(),
+                strings_translated: 1,
                 ..Default::default()
             })
             .await

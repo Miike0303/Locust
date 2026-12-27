@@ -81,6 +81,20 @@ impl TyranoPlugin {
         root.join("tyrano").is_dir() || root.join("data").join("scenario").is_dir()
     }
 
+    /// KAG3 also keeps its scripts in `data/scenario/`. Tyrano has none of these
+    /// start files, and reads only UTF-8.
+    fn is_unpacked_kirikiri(root: &Path) -> bool {
+        let data = root.join("data");
+        !root.join("tyrano").is_dir()
+            && [root, data.as_path()].iter().any(|dir| {
+                dir.join("startup.tjs").is_file()
+                    || dir.join("system").join("Initialize.tjs").is_file()
+            })
+            && Self::find_scenario_ks(root).iter().any(|script| {
+                std::fs::read(script).is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err())
+            })
+    }
+
     fn scenario_dir(root: &Path) -> PathBuf {
         root.join("data").join("scenario")
     }
@@ -170,14 +184,18 @@ impl TyranoPlugin {
                 return false;
             }
             // parent is scenario; grandparent should be data
-            return parent
-                .parent()
-                .and_then(|p| p.file_name())
+            let data = parent.parent().unwrap_or(parent);
+            return data
+                .file_name()
                 .and_then(|n| n.to_str())
                 .map(|n| n.eq_ignore_ascii_case("data"))
-                .unwrap_or(false);
+                .unwrap_or(false)
+                && !data.parent().is_some_and(Self::is_unpacked_kirikiri);
         }
         if !path.is_dir() {
+            return false;
+        }
+        if Self::is_unpacked_kirikiri(path) {
             return false;
         }
         // Prefer positive scenario .ks; also claim empty Tyrano trees so extract can
@@ -1797,6 +1815,10 @@ impl FormatPlugin for TyranoPlugin {
             .to_path_buf()
     }
 
+    fn keeps_cleared_texts(&self) -> bool {
+        true
+    }
+
     fn prepare_revision_entries(
         &self,
         entries: &mut [StringEntry],
@@ -2412,6 +2434,9 @@ mod tests {
                     generation + 1
                 );
                 assert!(report.reports["en"].skip_reasons.is_empty());
+                // The archive that the plugin kept was in the private copy, now gone.
+                let kept = |w: &String| w.starts_with("previous archive retained at ");
+                assert!(!report.warnings.iter().any(kept), "{:?}", report.warnings);
                 let id = report.pristine_backup_id.unwrap();
                 if let Some(first) = &pristine {
                     assert_eq!(&id, first);
@@ -4689,6 +4714,28 @@ block comment body\r\n\
         let dir = dir_guard.path().to_path_buf();
         fs::write(dir.join("scenario.ks"), sample_scenario().as_bytes()).unwrap();
         assert!(!TyranoPlugin::new().detect(&dir));
+    }
+
+    #[test]
+    fn an_unpacked_kirikiri_game_is_not_tyrano() {
+        let (shift_jis, _, _) = encoding_rs::SHIFT_JIS.encode("こんにちは。[l][r]\n");
+        for start in ["data/startup.tjs", "data/system/Initialize.tjs"] {
+            let game = tempdir();
+            let scenario = game.path().join("data").join("scenario");
+            fs::create_dir_all(&scenario).unwrap();
+            fs::create_dir_all(game.path().join("data").join("system")).unwrap();
+            fs::write(game.path().join(start), "// start").unwrap();
+            fs::write(scenario.join("ascii.ks"), "[wait time=100]\n").unwrap();
+            fs::write(scenario.join("first.ks"), &shift_jis).unwrap();
+            assert!(!TyranoPlugin::new().detect(&scenario.join("first.ks")));
+            let registry = crate::default_registry();
+            let format = registry.detect(game.path()).unwrap();
+            assert_eq!(format.id(), "kirikiri", "{start}");
+            assert_eq!(format.extract(game.path()).unwrap().len(), 1);
+            // The folder of the engine decides.
+            fs::create_dir(game.path().join("tyrano")).unwrap();
+            assert!(TyranoPlugin::new().detect(game.path()));
+        }
     }
 
     #[test]

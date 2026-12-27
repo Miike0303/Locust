@@ -289,7 +289,7 @@ fn v3_refuses_directory_and_payload_overflows_out_of_bounds_and_metadata_overlap
         put64(
             &mut bad,
             first.size_position as usize,
-            if offset < index.directory_offset {
+            if offset <= index.directory_offset {
                 2
             } else {
                 0
@@ -408,6 +408,22 @@ fn v3_accepts_empty_archive_and_empty_member_at_metadata_boundaries() {
         read_member(&mut Cursor::new(&bytes), &index.entries[0], 0).unwrap(),
         b""
     );
+}
+
+#[test]
+fn v3_accepts_an_empty_last_member_at_the_start_of_the_directory() {
+    let mut bytes = assemble(
+        3,
+        &[("res://main.dtl", b"hero: Hi\n"), ("res://empty.txt", b"")],
+    );
+    let index = read_index(&mut Cursor::new(&bytes)).unwrap();
+    let empty = index.entries.iter().find(|entry| entry.size == 0).unwrap();
+    let stored = index.directory_offset - (empty.offset - empty.stored_offset);
+    put64(&mut bytes, empty.offset_position as usize, stored);
+    let index = read_index(&mut Cursor::new(&bytes)).unwrap();
+    let empty = index.entries.iter().find(|entry| entry.size == 0).unwrap();
+    assert_eq!(empty.offset, index.directory_offset);
+    assert!(godot_pck::verify_member(&mut Cursor::new(&bytes), empty).unwrap());
 }
 
 // Literal-byte oracle independent of read_index/rebuild/verify_rebuild. It also

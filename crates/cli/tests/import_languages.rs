@@ -35,6 +35,7 @@ impl Fixture {
             .block_on(db.record_translation_run(&TranslationRun {
                 source_lang: source.into(),
                 target_lang: target.into(),
+                strings_translated: 1,
                 ..Default::default()
             }))
             .unwrap();

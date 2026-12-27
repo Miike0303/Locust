@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use crate::models::{
 
 use super::html_ids::{saved_html_ids, SavedRow, MARKER};
 use super::memory::correct_memory;
-use super::moved_rows::{moved_rows, MovedRows};
+use super::moved_rows::{find_rows, moved_rows, MovedRows};
 use super::{
     lock_connection, sha256_hex, write_transaction, Database, EntryFilter, FileStats, GuardedMerge,
     ImportApplyReport, ImportChange, ImportPreview, MergeStats, PivotResult, ProjectStats,
@@ -750,9 +751,9 @@ impl Database {
                 let mut write = tx.prepare_cached(
                     "UPDATE strings SET translation = ?1, status = 'translated', provider_used = 'import', translated_at = ?2, metadata = CASE WHEN ?5 THEN json_remove(metadata, '$.locust_stale_translation') ELSE metadata END WHERE id = ?3 AND source = ?4",
                 )?;
-                let current = read_import_rows(&tx, &updates)?;
-                for entry in updates {
-                    let decision = classify_import(current.get(&entry.id), &entry, keep_existing);
+                let (updates, current) = locate_import_rows(&tx, &updates)?;
+                for entry in updates.iter() {
+                    let decision = classify_import(current.get(&entry.id), entry, keep_existing);
                     if matches!(decision, ImportDecision::Fill | ImportDecision::Replace { .. } | ImportDecision::Confirm { .. })
                         && write.execute(params![entry.translation, now, entry.id, entry.source, !entry.translation.trim().is_empty()])? == 0 {
                         continue;
@@ -789,8 +790,8 @@ impl Database {
             return Ok(preview);
         }
         let conn = lock_connection(&self.conn);
-        let current = read_import_rows(&conn, updates)?;
-        for entry in updates {
+        let (updates, current) = locate_import_rows(&conn, updates)?;
+        for entry in updates.iter() {
             let decision = classify_import(current.get(&entry.id), entry, keep_existing);
             decision.record(&mut preview.report);
             let changes = match decision {
@@ -839,8 +840,17 @@ impl Database {
     ) -> Result<String> {
         validate_import_ids(updates)?;
         let conn = lock_connection(&self.conn);
+        let catalog = updates;
+        let (updates, _) = locate_import_rows(&conn, catalog)?;
+        // Which entry goes to which row is a part of what the user accepted.
+        let moved: BTreeMap<&str, &str> = catalog
+            .iter()
+            .zip(updates.iter())
+            .filter(|(entry, located)| entry.id != located.id)
+            .map(|(entry, located)| (entry.id.as_str(), located.id.as_str()))
+            .collect();
         let mut current = BTreeMap::new();
-        for entry in updates {
+        for entry in updates.iter() {
             current.insert(entry.id.clone(), None);
         }
         for chunk in updates.chunks(500) {
@@ -863,7 +873,7 @@ impl Database {
                 current.insert(id, Some(fields));
             }
         }
-        Ok(sha256_hex(&serde_json::to_vec(&current)?))
+        Ok(sha256_hex(&serde_json::to_vec(&(current, moved))?))
     }
 
     /// Commit a provider batch atomically. Unlike an import, a missing entry is
@@ -1424,7 +1434,7 @@ impl Database {
                 };
                 if entry.source != expected.as_str() {
                     return Err(LocustError::Other(anyhow::anyhow!(
-                        "source_changed for pivot entry '{id}': selected game does not match the original extraction baseline; extract a fresh project for this game copy"
+                        "source_changed for pivot entry '{id}': selected game does not match the original extraction baseline; {PIVOT_AFTER_UPDATE}"
                     )));
                 }
                 if let Some(original_hash) = old.metadata.get("locres_source_hash") {
@@ -1457,7 +1467,7 @@ impl Database {
             }
             if !preserve_missing && matched + skipped_saved_ids.len() != existing.len() {
                 return Err(LocustError::Other(anyhow::anyhow!(
-                    "source_changed: extraction is missing entries from this pivot's original baseline; extract a fresh project for this game copy"
+                    "source_changed: extraction is missing entries from this pivot's original baseline; {PIVOT_AFTER_UPDATE}"
                 )));
             }
             // Do not mix newly extracted physical-language rows into a DB whose
@@ -1954,13 +1964,19 @@ fn validate_import_ids(updates: &[crate::export::ImportedTranslation]) -> Result
 }
 
 /// Source, translation, status, and whether the translation is of an older source.
-type ImportRow = (String, Option<String>, String, bool);
+pub(super) type ImportRow = (String, Option<String>, String, bool);
+pub(super) type ImportRows = HashMap<String, ImportRow>;
+
+/// The text of a pivot is a translation, which only the first project can update.
+const PIVOT_AFTER_UPDATE: &str = "if the game was updated, update the project that this pivot \
+    was made from, make a new pivot of it, and import there the translations exported from this one; \
+    for another copy of the game, extract a fresh project";
 
 /// Use the caller's connection so a save reads and writes in the same transaction.
 fn read_import_rows(
     conn: &Connection,
     updates: &[crate::export::ImportedTranslation],
-) -> Result<HashMap<String, ImportRow>> {
+) -> Result<ImportRows> {
     let mut current = HashMap::with_capacity(updates.len());
     for chunk in updates.chunks(500) {
         let placeholders = vec!["?"; chunk.len()].join(",");
@@ -1984,6 +2000,51 @@ fn read_import_rows(
         }
     }
     Ok(current)
+}
+
+/// The rows that a catalog is for, and their state. An update of the game changes
+/// the ids of the lines after a new one (see `moved_rows`): a catalog that was
+/// exported before it has the old ids. Only a row with the same source is taken.
+fn locate_import_rows<'a>(
+    conn: &Connection,
+    updates: &'a [crate::export::ImportedTranslation],
+) -> Result<(Cow<'a, [crate::export::ImportedTranslation]>, ImportRows)> {
+    let current = read_import_rows(conn, updates)?;
+    let in_place = |entry: &crate::export::ImportedTranslation| {
+        let row = current.get(&entry.id);
+        row.is_some_and(|(source, ..)| *source == entry.source)
+    };
+    if updates.iter().all(in_place) {
+        return Ok((Cow::Borrowed(updates), current));
+    }
+    // The ids of these say more than a place, and are matched in another way.
+    let unity: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM strings
+             WHERE json_type(metadata, '$.unity_identity') IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if unity {
+        return Ok((Cow::Borrowed(updates), current));
+    }
+    let mut statement = conn.prepare(
+        "SELECT id, source, translation, status,
+             json_type(metadata, '$.locust_stale_translation') IS NOT NULL
+         FROM strings",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            let state = (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+            Ok((row.get(0)?, state))
+        })?
+        .collect::<rusqlite::Result<ImportRows>>()?;
+    let mut located = updates.to_vec();
+    for (entry, id) in located.iter_mut().zip(find_rows(updates, &rows)) {
+        if let Some(id) = id {
+            entry.id = id;
+        }
+    }
+    Ok((Cow::Owned(located), rows))
 }
 
 fn classify_import(

@@ -153,7 +153,7 @@ impl TranslationProvider for ArgosProvider {
             .await
             .map_err(|e| {
                 LocustError::ProviderError(crate::error_sanitizer::sanitize_provider_error(&format!(
-                    "Argos is not running at {}. Install with: pip install argostranslate && argos-translate-server. Error: {}",
+                    "Argos is not running at {}. Locust needs a LibreTranslate server. Install and start it with: pip install libretranslate && libretranslate. Error: {}",
                     self.base_url, e
                 ), &[]))
             })?;
@@ -330,7 +330,7 @@ mod tests {
         server.await.unwrap();
         let err_msg = result.unwrap_err().to_string();
         assert!(err_msg.contains(&format!("Argos is not running at http://{address}")));
-        assert!(err_msg.contains("pip install argostranslate && argos-translate-server"));
+        assert!(err_msg.contains("pip install libretranslate && libretranslate"));
     }
 
     #[tokio::test]
@@ -344,7 +344,7 @@ mod tests {
         let error = provider.health_check().await.unwrap_err().to_string();
         endpoint.assert();
         assert!(error.contains("Argos health check failed with status 503"));
-        assert!(!error.contains("argostranslate"));
+        assert!(!error.contains("libretranslate"));
     }
 
     #[tokio::test]
