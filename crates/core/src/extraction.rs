@@ -181,6 +181,12 @@ pub trait FormatPlugin: Send + Sync {
         self.inject(path, entries)
     }
 
+    /// Whether the added language finds its lines by the text or the code that the
+    /// game had when it was extracted. A Direct injection changes those.
+    fn add_needs_original_scripts(&self) -> bool {
+        false
+    }
+
     fn inject_add(
         &self,
         _path: &Path,
@@ -1387,6 +1393,9 @@ impl MultiLangInjector {
                 plugin,
                 Some(lang),
                 || {
+                    if plugin.add_needs_original_scripts() {
+                        crate::injection_transaction::refuse_add_over_direct(&selected)?;
+                    }
                     let prior = crate::injection_transaction::matching_add_recording(
                         recording_root,
                         &self.db,
