@@ -198,14 +198,15 @@ pub trait FormatPlugin: Send + Sync {
     /// `generated` came from Direct injections, not with the game. Take the
     /// translations out that `rows`, all rows of the project, no longer has. A
     /// transaction cannot remove a file, so it has to say what the game says without
-    /// it. Returns the files that changed.
+    /// it. Returns the files that changed and the warnings: what cannot be read must
+    /// not stop the injection.
     fn reset_generated_files(
         &self,
         _path: &Path,
         _rows: &[StringEntry],
         _generated: &[PathBuf],
-    ) -> Result<Vec<PathBuf>> {
-        Ok(Vec::new())
+    ) -> Result<(Vec<PathBuf>, Vec<String>)> {
+        Ok(Default::default())
     }
 
     /// Whether the added language finds its lines by the text or the code that the
@@ -725,7 +726,9 @@ fn inject_direct_revision(
             let row_files: HashSet<_> = rows.iter().map(file_of).collect();
             generated.retain(|file| file.is_file() && !row_files.contains(file));
             if every_row_is_known && plugin.keeps_generated_texts() && !generated.is_empty() {
-                let mut reset = plugin.reset_generated_files(selected_copy, &rows, &generated)?;
+                let (mut reset, unread) =
+                    plugin.reset_generated_files(selected_copy, &rows, &generated)?;
+                warnings.extend(unread);
                 reset.retain(|file| !written.contains(&identity(file)));
                 report.files_modified += reset.len();
                 report.files_written.extend(reset);

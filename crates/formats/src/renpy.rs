@@ -4940,13 +4940,35 @@ impl FormatPlugin for RenPyPlugin {
         true
     }
 
+    /// Without a text for the filter, `inject` removes it, which a transaction refuses.
+    fn inject_revision(
+        &self,
+        path: &Path,
+        entries: &mut [StringEntry],
+        originals: &HashMap<PathBuf, RevisionOriginal>,
+    ) -> Result<InjectionReport> {
+        self.prepare_revision_entries(entries, originals)?;
+        let (compiled, others): (Vec<&StringEntry>, Vec<&StringEntry>) =
+            (entries.iter()).partition(|row| row.tags.iter().any(|tag| tag == "rpyc"));
+        let reasons: Vec<_> = compiled.into_iter().map(nothing_to_write).collect();
+        if reasons.is_empty() || reasons.contains(&None) {
+            return self.inject(path, entries);
+        }
+        let others: Vec<_> = others.into_iter().cloned().collect();
+        let mut report = self.inject(path, &others)?;
+        for reason in reasons.into_iter().flatten() {
+            report.skip(reason, 1);
+        }
+        Ok(report)
+    }
+
     fn reset_generated_files(
         &self,
         path: &Path,
         rows: &[StringEntry],
         generated: &[PathBuf],
-    ) -> Result<Vec<PathBuf>> {
-        let mut changed = Vec::new();
+    ) -> Result<(Vec<PathBuf>, Vec<String>)> {
+        let (mut changed, mut warnings) = (Vec::new(), Vec::new());
         let mut write = |file: &PathBuf, text: &[u8]| -> Result<()> {
             if std::fs::read(file)? != text {
                 std::fs::write(file, text)?;
@@ -4971,49 +4993,63 @@ impl FormatPlugin for RenPyPlugin {
         } else {
             path.parent().unwrap_or(path).to_path_buf()
         };
-        // The scripts of an archive, by the names that their rows have.
-        let mut archives = BTreeMap::new();
+        let real_dir = game_dir.canonicalize().unwrap_or_else(|_| game_dir.clone());
+        // The scripts of an archive, by the names that their rows have, and whether
+        // the injection writes a translation into them.
+        let mut archives: BTreeMap<&PathBuf, HashMap<&str, bool>> = BTreeMap::new();
         for row in rows.iter().filter(|row| !compiled(row)) {
             let script = row.id.rsplit_once('#').map_or("", |(name, _)| name);
             let script = script.rsplit('#').next().unwrap_or_default();
             if row.file_path.extension().is_some_and(|ext| ext == "rpa") {
-                let translated = archives.entry(&row.file_path).or_insert_with(HashSet::new);
-                if nothing_to_write(row).is_none() {
-                    translated.insert(script);
-                }
+                let translated = (row.translation.as_ref()).is_some_and(|t| *t != row.source);
+                let scripts = archives.entry(&row.file_path).or_default();
+                *scripts.entry(script).or_default() |= translated;
             }
         }
         let scripts: Vec<_> = generated
             .iter()
             .filter(|file| file.extension().is_some_and(|ext| ext == "rpy"))
-            .filter_map(|file| Some((file, file.strip_prefix(&game_dir).ok()?)))
-            .filter(|(_, member)| !member.starts_with("tl") && *member != filter)
-            .filter(|(_, member)| {
-                let name = member.file_name().unwrap_or_default().to_string_lossy();
-                !archives.values().any(|texts| texts.contains(&*name))
+            .filter_map(|file| {
+                let member = file.strip_prefix(&game_dir);
+                let member = member.or_else(|_| file.strip_prefix(&real_dir));
+                Some((file, member.ok()?))
             })
+            .filter(|(_, member)| !member.starts_with("tl") && *member != filter)
+            .map(|(file, member)| (file, member, script_name(member)))
+            .filter(|(.., name)| !archives.values().any(|s| s.get(&**name) == Some(&true)))
             .collect();
-        if scripts.is_empty() {
-            return Ok(changed);
-        }
-        let members =
-            std::env::temp_dir().join(format!("locust_rpa_reset_{}", uuid::Uuid::new_v4()));
-        let mut reset = || -> Result<()> {
-            for archive in archives.keys() {
+        let mut originals = BTreeMap::new();
+        for (archive, names) in &archives {
+            if !scripts.iter().any(|(.., name)| names.contains_key(&**name)) {
+                continue;
+            }
+            let members =
+                std::env::temp_dir().join(format!("locust_rpa_reset_{}", uuid::Uuid::new_v4()));
+            let read = || -> Result<Vec<(&PathBuf, Vec<u8>)>> {
                 std::fs::create_dir_all(&members)?;
                 Self::extract_rpa(archive, &members, &mut Vec::new())?;
+                let found = scripts
+                    .iter()
+                    .map(|(file, member, _)| (*file, members.join(member)));
+                let found = found.filter(|(_, member)| member.is_file());
+                found
+                    .map(|(file, member)| Ok((file, std::fs::read(member)?)))
+                    .collect()
+            };
+            match read() {
+                Ok(found) => originals.extend(found),
+                Err(error) => warnings.push(format!(
+                    "scripts of {} may still have the text of translations that were removed, \
+                     because it cannot be read: {error}",
+                    archive.file_name().unwrap_or_default().to_string_lossy()
+                )),
             }
-            for (file, member) in &scripts {
-                let member = members.join(member);
-                if member.is_file() {
-                    write(file, &std::fs::read(member)?)?;
-                }
-            }
-            Ok(())
-        };
-        let result = reset();
-        let _ = std::fs::remove_dir_all(&members);
-        result.map(|()| changed)
+            let _ = std::fs::remove_dir_all(&members);
+        }
+        for (file, text) in originals {
+            write(file, &text)?;
+        }
+        Ok((changed, warnings))
     }
 
     fn prepare_revision_entries(
@@ -5730,6 +5766,10 @@ fn nothing_to_write(entry: &StringEntry) -> Option<&'static str> {
         Some(text) if text == entry.source => Some("unchanged"),
         Some(_) => None,
     }
+}
+
+fn script_name(script: &Path) -> std::borrow::Cow<'_, str> {
+    script.file_name().unwrap_or_default().to_string_lossy()
 }
 
 /// The names that Ren'Py takes after `translate`.
@@ -7096,7 +7136,7 @@ mod tests {
         for row in &rows {
             let text = match row.source.as_str() {
                 "Loose line!" | "Packed three." => continue,
-                "Packed one." => row.source.as_str(),
+                "Packed one." | "Compiled choice" => row.source.as_str(),
                 _ => "",
             };
             db.save_translation(&row.id, text, "manual").await.unwrap();
@@ -7122,11 +7162,31 @@ mod tests {
         assert_eq!(read("two.rpy"), two);
         assert_eq!(read("source.rpy"), "\"Loose line!\"\n");
         assert_eq!(inject().files_written, Vec::<PathBuf>::new());
+
+        // A script that the project reads from the game folder is not a generated one.
+        let packed: Vec<_> = rows
+            .iter()
+            .filter(|row| row.id.contains("two.rpy"))
+            .collect();
+        for row in &packed {
+            let text = format!("ES {}", row.source);
+            db.save_translation(&row.id, &text, "manual").await.unwrap();
+        }
+        inject();
+        let mut own = RenPyPlugin::new().extract(dir.path()).unwrap();
+        own.retain(|row| row.file_path.ends_with("two.rpy"));
+        assert_eq!(own.len(), 2);
+        db.save_entries(&own).unwrap();
+        let translated = read("two.rpy");
+        for row in &packed {
+            db.save_translation(&row.id, "", "manual").await.unwrap();
+        }
+        inject();
+        assert_eq!(read("two.rpy"), translated);
     }
 
-    /// A script that the project reads from the game folder is not a generated one.
     #[test]
-    fn a_generated_script_with_rows_of_its_own_stays() {
+    fn a_generated_script_stays_while_it_has_a_translation_or_its_archive_is_broken() {
         let dir = tempfile::tempdir().unwrap();
         let game = dir.path().join("game");
         fs::create_dir(&game).unwrap();
@@ -7137,15 +7197,29 @@ mod tests {
         fs::write(&file, written).unwrap();
         let reset = |rows: &[StringEntry]| {
             let generated = [file.clone()];
-            let changed = RenPyPlugin::new().reset_generated_files(dir.path(), rows, &generated);
-            (changed.unwrap(), fs::read_to_string(&file).unwrap())
+            let result = RenPyPlugin::new().reset_generated_files(dir.path(), rows, &generated);
+            let (changed, warnings) = result.unwrap();
+            let text = fs::read_to_string(&file).unwrap();
+            (changed, warnings.len(), text)
         };
         // This text is still translated, but its line was not found.
         rows[0].translation = Some("ES two.".into());
-        assert_eq!(reset(&rows), (Vec::new(), written.to_string()));
+        assert_eq!(reset(&rows), (Vec::new(), 0, written.to_string()));
+        // The injection writes a blank line, too.
+        rows[0].translation = Some(" ".into());
+        assert_eq!(reset(&rows), (Vec::new(), 0, written.to_string()));
         rows[0].translation = None;
+        let archive = fs::read(game.join("scripts.rpa")).unwrap();
+        fs::write(game.join("scripts.rpa"), "broken").unwrap();
+        assert_eq!(reset(&rows), (Vec::new(), 1, written.to_string()));
+        fs::write(game.join("scripts.rpa"), archive).unwrap();
+        // Another archive of the project does not matter.
+        let mut other = rows[0].clone();
+        other.id = "gone.rpa#other.rpy#1".into();
+        other.file_path = game.join("gone.rpa");
+        rows.push(other);
         let original = "\"Packed two.\"\n\"Packed three.\"\n".to_string();
-        assert_eq!(reset(&rows), (vec![file.clone()], original));
+        assert_eq!(reset(&rows), (vec![file.clone()], 0, original));
     }
 
     #[test]

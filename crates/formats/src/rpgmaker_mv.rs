@@ -3445,7 +3445,15 @@ impl RpgMakerMvPlugin {
             let target_path = data_dir.join(&target_name);
             let src_path = data_dir.join(&src_name);
             let added_before = target_path.exists();
-            if translations.is_empty() && !added_before {
+            // An added pack has the texts of translations that the project has no more.
+            let ours = target_path
+                .canonicalize()
+                .is_ok_and(|path| created.contains(&path));
+            let rows = originals.remove(&pack).unwrap_or_default();
+            if added_before && !ours {
+                kept += rows.iter().filter(|(_, e)| cleared.contains(&e.id)).count();
+            }
+            if translations.is_empty() && !ours {
                 continue;
             }
 
@@ -3463,16 +3471,10 @@ impl RpgMakerMvPlugin {
                 serde_json::Map::new()
             };
 
-            // The pack of the game may have the texts of a Direct injection, and the
-            // added one those of translations that the project has no more.
-            let ours = target_path
-                .canonicalize()
-                .is_ok_and(|path| created.contains(&path));
-            for (key, entry) in originals.remove(&pack).unwrap_or_default() {
+            // The pack of the game may have the texts of a Direct injection.
+            for (key, entry) in rows {
                 if !added_before || (ours && cleared.contains(&entry.id)) {
                     obj.insert(key, serde_json::Value::String(entry.source.clone()));
-                } else if cleared.contains(&entry.id) {
-                    kept += 1;
                 }
             }
             for (k, v) in translations {

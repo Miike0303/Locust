@@ -2089,7 +2089,7 @@ impl FormatPlugin for KirikiriPlugin {
         path: &Path,
         rows: &[StringEntry],
         generated: &[PathBuf],
-    ) -> Result<Vec<PathBuf>> {
+    ) -> Result<(Vec<PathBuf>, Vec<String>)> {
         let root = Self::root_dir(path);
         let translated =
             |row: &StringEntry| (row.translation.as_ref()).is_some_and(|text| *text != row.source);
@@ -2101,11 +2101,20 @@ impl FormatPlugin for KirikiriPlugin {
                     .or_default() |= translated(row);
             }
         }
-        let invalid = |e: String| parse_err("Locust patch", e);
-        let mut changed = Vec::new();
+        let file_name = |path: &Path| {
+            let name = path.file_name().unwrap_or_default();
+            name.to_string_lossy().into_owned()
+        };
+        let may_have = |what: &str, error: String| {
+            format!(
+                "{what} may still have the text of translations that were removed, because its \
+                 original cannot be read: {error}"
+            )
+        };
+        let (mut changed, mut warnings) = (Vec::new(), Vec::new());
         for file in generated {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            if patch_number(&name).is_none() {
+            let name = file_name(file);
+            if patch_number(&name).is_none() || members.values().all(|translated| *translated) {
                 continue;
             }
             let (scripts, patched) = (base_scripts(&root), game_patch_members(&root, Some(file)));
@@ -2116,19 +2125,30 @@ impl FormatPlugin for KirikiriPlugin {
             };
             let in_use: std::collections::HashSet<_> = members
                 .iter()
-                .filter(|((archive, _), translated)| **translated || *archive == name)
+                .filter(|((archive, _), translated)| {
+                    **translated || file_name(Path::new(archive)) == name
+                })
                 .flat_map(|((archive, inner), _)| names(archive, inner))
                 .collect();
-            let archive = Xp3Archive::open(file).map_err(|e| invalid(e.to_string()))?;
-            let mut contents = Vec::new();
-            for entry in &archive.entries {
-                let data = archive.read_entry(entry);
-                contents.push((
-                    entry.name.clone(),
-                    data.map_err(|e| invalid(e.to_string()))?,
-                ));
-            }
-            drop(archive);
+            let read = |path: &Path, wanted: Option<&str>| {
+                let archive = Xp3Archive::open(path).map_err(|e| e.to_string())?;
+                let mut contents = Vec::new();
+                let entries = archive.entries.iter();
+                for entry in entries
+                    .filter(|entry| wanted.is_none_or(|name| entry.name.replace('\\', "/") == name))
+                {
+                    let data = archive.read_entry(entry).map_err(|e| e.to_string())?;
+                    contents.push((entry.name.clone(), data));
+                }
+                Ok::<_, String>(contents)
+            };
+            let mut contents = match read(file, None) {
+                Ok(contents) => contents,
+                Err(error) => {
+                    warnings.push(may_have(&name, error));
+                    continue;
+                }
+            };
             let mut reset = false;
             for ((base, inner), _) in members.iter().filter(|(_, translated)| !**translated) {
                 let names = names(base, inner);
@@ -2136,13 +2156,14 @@ impl FormatPlugin for KirikiriPlugin {
                 if !contents.iter().any(|(name, _)| left(name)) {
                     continue;
                 }
-                let base =
-                    Xp3Archive::open(&root.join(base)).map_err(|e| invalid(e.to_string()))?;
-                let Some(&index) = index_xp3_names(&base.entries).get(inner) else {
-                    continue;
+                let original = match read(&root.join(base), Some(inner)) {
+                    Ok(mut found) if !found.is_empty() => found.swap_remove(0).1,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        warnings.push(may_have(inner, error));
+                        continue;
+                    }
                 };
-                let original = base.read_entry(&base.entries[index]);
-                let original = original.map_err(|e| invalid(e.to_string()))?;
                 for (_, data) in contents.iter_mut().filter(|(name, _)| left(name)) {
                     reset |= *data != original;
                     data.clone_from(&original);
@@ -2150,11 +2171,12 @@ impl FormatPlugin for KirikiriPlugin {
             }
             if reset {
                 let bytes = kirikiri_xp3::write_xp3(&contents);
-                std::fs::write(file, bytes.map_err(|e| invalid(e.to_string()))?)?;
+                let bytes = bytes.map_err(|e| parse_err("Locust patch", e.to_string()))?;
+                std::fs::write(file, bytes)?;
                 changed.push(file.clone());
             }
         }
-        Ok(changed)
+        Ok((changed, warnings))
     }
 
     fn inject(&self, path: &Path, entries: &[StringEntry]) -> Result<InjectionReport> {
@@ -2571,6 +2593,14 @@ for(var i = 2; ; i++) {
         assert_eq!(last["scenario/night/end.ks"], scripts[3].1);
         assert!(inject().files_written.is_empty());
         assert_eq!(fs::read(game.join("data.xp3")).unwrap(), base);
+
+        // What cannot be read does not stop an injection.
+        fs::write(game.join("data.xp3"), "broken").unwrap();
+        let patch = [game.join("patch.xp3")];
+        let reset = KirikiriPlugin::new().reset_generated_files(&game, &rows, &patch);
+        let (changed, warnings) = reset.unwrap();
+        assert_eq!((changed.len(), warnings.len()), (0, 4), "{warnings:?}");
+        assert_eq!(read(), last);
     }
 
     #[test]

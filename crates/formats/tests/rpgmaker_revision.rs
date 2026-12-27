@@ -550,10 +550,11 @@ async fn an_added_pack_has_the_original_of_the_texts_without_a_translation() {
     add(&german, "de").await;
     let expected = json!({"yes":"Jawohl","no":"Nein","bye":"Gute Nacht"});
     assert_eq!(written("de"), expected);
+    let shipped = fs::read(data.join("lang_g_de.json")).unwrap();
     // Its own text is not known any more.
     save(german.clone(), vec![("yes", "")]).await;
     let warnings = add(&german, "de").await;
-    assert_eq!(written("de"), expected);
+    assert_eq!(fs::read(data.join("lang_g_de.json")).unwrap(), shipped);
     assert!(
         warnings[0].starts_with("1 texts without a translation"),
         "{warnings:?}"
