@@ -4,6 +4,8 @@ use std::ops::Range;
 use rusqlite::{params, Connection};
 
 use super::html_ids::MARKER as HTML;
+use super::strings::ImportRows;
+use crate::export::ImportedTranslation;
 
 /// Id and text of a row.
 type Row<'a> = (&'a str, &'a str);
@@ -202,6 +204,118 @@ impl MovedRows {
              DROP TABLE temp.moved_rows;",
         )
     }
+}
+
+/// The rows of the entries of a catalog that are not at their place any more. Only
+/// a row with the same text is taken. A catalog can lack many rows of the project,
+/// so an entry that is at its place stays there unless the catalog has all the rows
+/// with its text, and a reviewed text does not give way to a moved entry.
+pub(super) fn find_rows(catalog: &[ImportedTranslation], now: &ImportRows) -> Vec<Option<String>> {
+    #[derive(Default)]
+    struct Equal<'a> {
+        entries: usize,
+        in_place: usize,
+        translation: Option<&'a str>,
+        differ: bool,
+    }
+
+    let pages = HashMap::new();
+    let has_text = |id: &str, text: &str| now.get(id).is_some_and(|row| row.0 == text);
+    let mut groups: HashMap<_, Equal> = HashMap::new();
+    let mut in_place = HashSet::new();
+    for entry in catalog {
+        let (id, text) = (entry.id.as_str(), entry.source.as_str());
+        let group = groups
+            .entry((File::of(id, &pages), kind(id), text))
+            .or_default();
+        group.entries += 1;
+        if has_text(id, text) {
+            group.in_place += 1;
+            in_place.insert(id);
+        }
+        let translation = Some(entry.translation.as_str());
+        group.differ |= group.entries > 1 && group.translation != translation;
+        group.translation = translation;
+    }
+    let mut rows: HashMap<_, usize> = HashMap::new();
+    for (id, (text, ..)) in now {
+        let key = (File::of(id, &pages), kind(id), text.as_str());
+        *rows.entry(key).or_default() += 1;
+    }
+    let moved = moved_rows(
+        catalog
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.source.as_str())),
+        now.iter()
+            .map(|(id, (text, ..))| (id.as_str(), text.as_str())),
+        &pages,
+        false,
+    );
+    let moved: HashMap<&str, &str> = moved
+        .renamed
+        .iter()
+        .map(|(old, new)| (old.as_str(), new.as_str()))
+        .collect();
+
+    let find = |entry: &ImportedTranslation| -> Option<&str> {
+        let (id, text) = (entry.id.as_str(), entry.source.as_str());
+        let mut new = *moved.get(id)?;
+        if !has_text(new, text) {
+            return None;
+        }
+        let group = &groups[&(File::of(id, &pages), kind(id), text)];
+        if group.in_place == group.entries {
+            return None;
+        }
+        // Whether the entry changes nothing there, and whether the text is reviewed.
+        let text_of = |new: &str| {
+            let (_, translation, status, _) = &now[new];
+            let translation = translation.as_deref().unwrap_or_default();
+            let same = translation.is_empty() || translation == entry.translation;
+            (same, status == "reviewed" || status == "approved")
+        };
+        let equal_rows = rows.get(&(File::of(new, &pages), kind(new), text));
+        if equal_rows != Some(&group.entries) {
+            // Which of them is not certain: the entry must say the same as the others,
+            // and not take the place of an entry or of another translation.
+            if group.differ || in_place.contains(id) {
+                return None;
+            }
+            while in_place.contains(new) {
+                new = *moved.get(new)?;
+            }
+            if !has_text(new, text) || !text_of(new).0 {
+                return None;
+            }
+        } else if text_of(new) == (false, true) {
+            return None;
+        }
+        Some(new)
+    };
+    let mut found: Vec<Option<&str>> = catalog.iter().map(find).collect();
+
+    // No entry goes to the row of another one that stays.
+    let mut taken_by: HashMap<&str, usize> = HashMap::new();
+    let mut staying = Vec::new();
+    for (index, new) in found.iter().enumerate() {
+        match new {
+            Some(new) => {
+                taken_by.insert(*new, index);
+            }
+            None => staying.push(index),
+        }
+    }
+    while let Some(index) = staying.pop() {
+        let id = catalog[index].id.as_str();
+        if !in_place.contains(id) {
+            continue;
+        }
+        if let Some(other) = taken_by.remove(id) {
+            found[other] = None;
+            staying.push(other);
+        }
+    }
+    found.into_iter().map(|id| id.map(str::to_string)).collect()
 }
 
 struct Pairs {
