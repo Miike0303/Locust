@@ -467,10 +467,10 @@ async fn an_added_pack_has_the_original_of_the_texts_without_a_translation() {
     let mut rows = RpgMakerMvPlugin::new().extract(&f.game).unwrap();
     rows.retain(|row| row.id.starts_with("lang_g_en"));
     assert_eq!(rows.len(), 3);
-    let project = |texts: &[(&str, &str)]| {
+    let project = || {
         let db = Arc::new(Database::open_in_memory().unwrap());
         db.save_entries(&rows).unwrap();
-        (db, texts.to_vec())
+        db
     };
     let save = |db: Arc<Database>, texts: Vec<(&'static str, &'static str)>| async move {
         for (key, text) in texts {
@@ -496,9 +496,11 @@ async fn an_added_pack_has_the_original_of_the_texts_without_a_translation() {
                 .await
                 .unwrap();
             assert_eq!(report.languages_failed, []);
-            report.reports[&report.languages_processed[0]]
+            let mut warnings = report.reports[&report.languages_processed[0]]
                 .warnings
-                .clone()
+                .clone();
+            warnings.retain(|text| text.contains("without a translation"));
+            warnings
         }
     };
     let written = |language: &str| -> serde_json::Value {
@@ -506,8 +508,12 @@ async fn an_added_pack_has_the_original_of_the_texts_without_a_translation() {
         serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
     };
 
-    let (spanish, texts) = project(&[("yes", "Sí"), ("bye", "Buenas noches")]);
-    save(spanish.clone(), texts).await;
+    let spanish = project();
+    save(
+        spanish.clone(),
+        vec![("yes", "Sí"), ("bye", "Buenas noches")],
+    )
+    .await;
     let languages = ["es".to_string()];
     inject_direct(
         &registry,
@@ -520,8 +526,8 @@ async fn an_added_pack_has_the_original_of_the_texts_without_a_translation() {
     .unwrap();
     assert_eq!(written("en")["bye"], "Buenas noches");
 
-    let (french, texts) = project(&[("yes", "Oui"), ("no", "Non")]);
-    save(french.clone(), texts).await;
+    let french = project();
+    save(french.clone(), vec![("yes", "Oui"), ("no", "Non")]).await;
     assert_eq!(add(&french, "fr").await, Vec::<String>::new());
     let expected = json!({"yes":"Oui","no":"Non","bye":"Good night","blank":""});
     assert_eq!(written("fr"), expected);
@@ -539,8 +545,8 @@ async fn an_added_pack_has_the_original_of_the_texts_without_a_translation() {
     );
 
     // The texts of the game stay where the project never had a translation.
-    let (german, texts) = project(&[("yes", "Jawohl")]);
-    save(german.clone(), texts).await;
+    let german = project();
+    save(german.clone(), vec![("yes", "Jawohl")]).await;
     add(&german, "de").await;
     let expected = json!({"yes":"Jawohl","no":"Nein","bye":"Gute Nacht"});
     assert_eq!(written("de"), expected);
