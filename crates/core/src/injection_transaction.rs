@@ -823,6 +823,47 @@ pub(crate) fn refuse_direct_copy_source(selection: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The lines of an added language would not match the translated scripts: the game
+/// would show nothing of it. Called under GameLock, before the backup.
+pub(crate) fn refuse_add_over_direct(selection: &Path) -> Result<()> {
+    let root = root_for(selection)?;
+    let generations = committed_generations_with(&root, true)?;
+    let active = load(&root)?;
+    for (index, change) in committed_owners(&generations)?.into_values() {
+        let identity = committed_identity(&generations[index], active.as_ref())?;
+        if identity.and_then(|id| id.mode) != Some(InjectionMode::Direct) {
+            continue;
+        }
+        // The backup is of the version before: restoring it would undo an update.
+        if let Some(changed) = updated_injected_file(&root)? {
+            return Err(crate::extraction::injected_file_changed(&changed));
+        }
+        return Err(error(format!(
+            "Add refused: game file {:?} holds the text of a Direct injection, and an added \
+             language needs the original text. Restore the original backup first (locust backups, \
+             then locust restore-backup <id>, with --dry-run to see what it would replace, \
+             saved games included), or use a fresh pristine game copy. \
+             No new backup or output has been created.",
+            change.path
+        )));
+    }
+    Ok(())
+}
+
+/// The languages with files that Add wrote and nothing replaced or undid.
+pub(crate) fn added_languages(root: &Path) -> Result<BTreeSet<String>> {
+    let root = root_for(root)?;
+    let active = load(&root)?;
+    let generations = committed_generations(&root)?;
+    let mut languages = BTreeSet::new();
+    for (index, _) in committed_owners(&generations)?.into_values() {
+        let identity = committed_identity(&generations[index], active.as_ref())?;
+        let added = identity.filter(|id| id.mode == Some(InjectionMode::Add));
+        languages.extend(added.and_then(|id| id.language));
+    }
+    Ok(languages)
+}
+
 fn unrecorded_direct_output(
     selection: &Path,
     recording: Option<&crate::database::InjectionRecording>,

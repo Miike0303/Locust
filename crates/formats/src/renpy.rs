@@ -5265,6 +5265,10 @@ impl FormatPlugin for RenPyPlugin {
         })
     }
 
+    fn add_needs_original_scripts(&self) -> bool {
+        true
+    }
+
     fn inject_add(
         &self,
         path: &Path,
