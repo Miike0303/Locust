@@ -1894,9 +1894,10 @@ pub(crate) fn repeated_texts(data_folder: &Path) -> HashSet<String> {
             }
             continue;
         }
-        let Ok(archive) = crate::unity_fs::UnityFsArchive::parse_path(&path) else {
+        let Ok(mut archive) = crate::unity_fs::UnityFsArchive::parse_path(&path) else {
             continue;
         };
+        archive.discard_storage_cache();
         for node in &archive.nodes {
             let bytes = archive.node_bytes(node).unwrap_or_default();
             if let Ok(sf) = SerializedFile::parse(bytes, path.join(&node.path)) {

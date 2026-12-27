@@ -854,3 +854,18 @@ fn alias_mount_name_splits_dedupe_to_one_resource() {
     let ids: Vec<_> = entries.iter().map(|entry| &entry.id).collect();
     assert_eq!(ids.len(), 1, "alias split must not duplicate ids: {ids:?}");
 }
+
+/// An index of 36 MiB: about 200,000 files with paths of usual length.
+#[test]
+fn the_index_of_a_big_game_is_read() {
+    let files: Vec<_> = (0..9_500)
+        .map(|i| PakWriteFile {
+            name: format!("Game/{i}{}.uasset", "x".repeat(4_000)),
+            data: Vec::new(),
+        })
+        .collect();
+    let pak = write_pak("../../../", 8, &files, "big.pak").unwrap();
+    let mut reader = Cursor::new(&pak);
+    let index = read_index_from_reader(&mut reader, pak.len() as u64, "big.pak");
+    assert_eq!(index.unwrap().records.len(), files.len());
+}
