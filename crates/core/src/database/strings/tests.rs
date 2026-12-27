@@ -2645,6 +2645,214 @@ async fn test_export_import_po_multi_hash_id_through_db() {
     assert_eq!(again.status, StringStatus::Translated);
 }
 
+/// The translator worked on the export while an update of the game added a line.
+#[tokio::test]
+async fn a_catalog_from_before_a_game_update_finds_its_rows() {
+    let db = Database::open_in_memory().unwrap();
+    let rows = |lines: &[&str]| -> Vec<StringEntry> {
+        let numbered = lines.iter().enumerate();
+        numbered
+            .map(|(n, text)| make_entry(&format!("script.rpy#{n}"), text))
+            .collect()
+    };
+    let old = ["Good morning.", "Yes.", "It is late.", "Yes.", "Bye."];
+    db.save_entries(&rows(&old)).unwrap();
+    let updates: Vec<_> = old
+        .iter()
+        .enumerate()
+        .map(|(n, text)| crate::export::ImportedTranslation {
+            id: format!("script.rpy#{n}"),
+            source: text.to_string(),
+            translation: format!("[{n}] {text}"),
+        })
+        .collect();
+    // A new line, and an edited one.
+    let new = [
+        "Good morning.",
+        "Who is it?",
+        "Yes.",
+        "It is very late.",
+        "Yes.",
+        "Bye.",
+    ];
+    db.merge_entries(&rows(&new)).unwrap();
+
+    let before = db.import_rows_fingerprint(&updates).unwrap();
+    let preview = db.preview_imported_translations(&updates, false).unwrap();
+    assert_eq!(
+        preview.fill_ids,
+        ["0", "2", "4", "5"].map(|n| format!("script.rpy#{n}"))
+    );
+    let report = db
+        .save_imported_translations_batch(updates.clone())
+        .await
+        .unwrap();
+    assert_eq!((report.imported, report.stale_sources), (4, 1));
+    assert_eq!(report.unknown_ids, 0);
+    let saved = |n: usize| {
+        let row = db.get_entry(&format!("script.rpy#{n}")).unwrap().unwrap();
+        row.translation
+    };
+    let expected = [
+        Some("[0] Good morning."),
+        None,
+        Some("[1] Yes."),
+        None,
+        Some("[3] Yes."),
+        Some("[4] Bye."),
+    ];
+    for (n, text) in expected.into_iter().enumerate() {
+        assert_eq!(saved(n).as_deref(), text, "row {n}");
+    }
+    assert_ne!(db.import_rows_fingerprint(&updates).unwrap(), before);
+
+    // The same catalog again changes nothing.
+    let report = db.save_imported_translations_batch(updates).await.unwrap();
+    assert_eq!((report.unchanged, report.stale_sources), (4, 1));
+}
+
+/// A catalog can lack rows, and a game has many equal lines.
+#[tokio::test]
+async fn a_partial_catalog_does_not_take_another_row_with_the_same_text() {
+    type Rows<'a> = &'a [(&'a str, &'a str)];
+    type Case<'a> = (Rows<'a>, &'a [(usize, &'a str, &'a str)], &'a [&'a str]);
+    let cases: [Case; 6] = [
+        // The second one is at its place; only the line after it was edited.
+        (
+            &[("Yes.", "Mine"), ("Hi.", ""), ("Yes.", ""), ("Hello", "")],
+            &[(2, "Yes.", "Sí."), (3, "Helo", "Hola")],
+            &["Mine", "", "Sí.", ""],
+        ),
+        // It is not known which of the three the first and the second one are.
+        (
+            &[
+                ("New.", ""),
+                ("Karen", ""),
+                ("Go.", ""),
+                ("Karen", ""),
+                ("Karen", ""),
+            ],
+            &[(0, "Karen", "A"), (1, "Go.", "Ve."), (2, "Karen", "B")],
+            &["", "", "Ve.", "", ""],
+        ),
+        // It does not matter when all of them say the same.
+        (
+            &[
+                ("New.", ""),
+                ("Karen", ""),
+                ("Go.", ""),
+                ("Karen", ""),
+                ("Karen", ""),
+            ],
+            &[(0, "Karen", "A"), (1, "Go.", "Ve."), (2, "Karen", "A")],
+            &["", "A", "Ve.", "", "A"],
+        ),
+        // The work in the project stays.
+        (
+            &[
+                ("New.", ""),
+                ("Karen", "Mine"),
+                ("Go.", ""),
+                ("Karen", ""),
+                ("Karen", ""),
+            ],
+            &[(0, "Karen", "A"), (1, "Go.", "Ve."), (2, "Karen", "A")],
+            &["", "Mine", "Ve.", "", "A"],
+        ),
+        // The only equal row now, but someone reviewed its text.
+        (
+            &[("Yes.", "Reviewed"), ("It is late.", ""), ("No.", "")],
+            &[(2, "Yes.", "Claro.")],
+            &["Reviewed", "", ""],
+        ),
+        (
+            &[("Yes.", "Mine"), ("It is late.", ""), ("No.", "")],
+            &[(2, "Yes.", "Claro.")],
+            &["Claro.", "", ""],
+        ),
+    ];
+    for (case, (rows, catalog, expected)) in cases.into_iter().enumerate() {
+        let db = Database::open_in_memory().unwrap();
+        let id = |n: usize| format!("script.rpy#{n}");
+        for (n, (source, translation)) in rows.iter().enumerate() {
+            db.save_entries(&[make_entry(&id(n), source)]).unwrap();
+            if !translation.is_empty() {
+                let saved = db.save_translation(&id(n), translation, "manual").await;
+                assert!(saved.unwrap());
+            }
+            if *translation == "Reviewed" {
+                db.update_entry_status_guarded(&id(n), StringStatus::Reviewed, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        let catalog = catalog
+            .iter()
+            .map(|&(n, source, text)| crate::export::ImportedTranslation {
+                id: id(n),
+                source: source.into(),
+                translation: text.into(),
+            })
+            .collect();
+        db.save_imported_translations_batch(catalog).await.unwrap();
+        let saved: Vec<_> = (0..rows.len())
+            .map(|n| db.get_entry(&id(n)).unwrap().unwrap().translation)
+            .map(Option::unwrap_or_default)
+            .collect();
+        assert_eq!(saved, expected, "case {case}");
+    }
+}
+
+/// The way out that the error of a pivot names after an update of the game.
+#[tokio::test]
+async fn the_translations_of_a_pivot_go_to_a_new_one_after_a_game_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let rows = |lines: &[&str]| -> Vec<StringEntry> {
+        let numbered = lines.iter().enumerate();
+        numbered
+            .map(|(n, text)| make_entry(&format!("script.rpy#{n}"), text))
+            .collect()
+    };
+    let (old, new) = (
+        rows(&["Ohayou", "Hai", "Sayonara"]),
+        rows(&["Ohayou", "Dare", "Hai", "Sayonara"]),
+    );
+    let first = Database::open_in_memory().unwrap();
+    first.save_entries(&old).unwrap();
+    for row in &old {
+        let english = format!("en {}", row.source);
+        let saved = first.save_translation(&row.id, &english, "manual").await;
+        assert!(saved.unwrap());
+    }
+    first.pivot_to(&temp.path().join("old.db")).unwrap();
+    let pivot = Database::open(&temp.path().join("old.db")).unwrap();
+    let catalog: Vec<_> = pivot
+        .get_entries(&EntryFilter::default())
+        .unwrap()
+        .into_iter()
+        .map(|row| crate::export::ImportedTranslation {
+            translation: format!("es {}", row.source),
+            id: row.id,
+            source: row.source,
+        })
+        .collect();
+    let error = pivot.merge_entries(&new).unwrap_err().to_string();
+    assert!(error.contains("make a new pivot of it"), "{error}");
+
+    first.merge_entries(&new).unwrap();
+    let added = first.save_translation("script.rpy#1", "en Dare", "manual");
+    assert!(added.await.unwrap());
+    first.pivot_to(&temp.path().join("new.db")).unwrap();
+    let pivot = Database::open(&temp.path().join("new.db")).unwrap();
+    let report = pivot
+        .save_imported_translations_batch(catalog)
+        .await
+        .unwrap();
+    assert_eq!((report.imported, report.stale_sources), (3, 0));
+    let last = pivot.get_entry("script.rpy#3").unwrap().unwrap();
+    assert_eq!(last.translation.as_deref(), Some("es en Sayonara"));
+}
+
 fn import_rows_bytes(db: &Database) -> Vec<u8> {
     // JSON values sort metadata keys, so fresh HashMaps serialize identically.
     let rows = serde_json::to_value(db.get_entries(&EntryFilter::default()).unwrap()).unwrap();

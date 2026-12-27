@@ -4932,6 +4932,10 @@ impl FormatPlugin for RenPyPlugin {
         })
     }
 
+    fn keeps_cleared_texts(&self) -> bool {
+        true
+    }
+
     fn prepare_revision_entries(
         &self,
         entries: &mut [StringEntry],
@@ -5263,6 +5267,10 @@ impl FormatPlugin for RenPyPlugin {
             warnings,
             files_written,
         })
+    }
+
+    fn add_needs_original_scripts(&self) -> bool {
+        true
     }
 
     fn inject_add(

@@ -199,6 +199,8 @@ for (const loading of [false, true]) {
     release(); await opening;
     assert.equal(writes().length, 0);
     assert.ok(!nodes(tree()).some(node => node.props?.open));
+    const cancels = h.calls.filter(call => call.url.endsWith("/file-activity/cancel"));
+    assert.equal(cancels.length, loading ? 1 : 0, "the server must stop reading the game");
   });
 }
 

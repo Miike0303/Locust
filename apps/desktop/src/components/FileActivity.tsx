@@ -50,7 +50,7 @@ export function CancelInjection() {
 	);
 }
 
-/** What a running injection or restore is doing. Mount it only while one runs. */
+/** What a running injection, restore or preview of a restore is doing. Mount it only while one runs. */
 export default function FileActivityLine({ fallback = null }: { fallback?: ReactNode }) {
 	const t = useT();
 	const { data, isError } = useFileActivity();
