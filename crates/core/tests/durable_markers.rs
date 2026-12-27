@@ -158,6 +158,7 @@ fn denied_marker_replacement_preserves_the_committed_generation_and_foreign_file
 #[test]
 fn killed_marker_writer_leaves_a_complete_discoverable_generation() {
     use std::{
+        io::Read,
         process::{Child, Command, Stdio},
         time::{Duration, Instant},
     };
@@ -176,11 +177,11 @@ fn killed_marker_writer_leaves_a_complete_discoverable_generation() {
             .unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "marker_update_child", "--ignored"])
+            .args(["--exact", "marker_update_child", "--ignored", "--nocapture"])
             .env("LOCUST_MARKER_CRASH_TEST_ROOT", root.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -189,10 +190,18 @@ fn killed_marker_writer_leaves_a_complete_discoverable_generation() {
         let mut child = Worker(command.spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            assert!(
-                child.0.try_wait().unwrap().is_none(),
-                "writer ended before interruption"
-            );
+            // Seen once, on a busy Windows machine. Its error says what stopped it.
+            if let Some(status) = child.0.try_wait().unwrap() {
+                let mut error = String::new();
+                child
+                    .0
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut error)
+                    .unwrap();
+                panic!("writer ended before interruption ({status}): {error}");
+            }
             // One run on Windows got "not found" here, once, with the writer alive.
             let marker = match fs::read(store.journal_path()) {
                 Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::NotFound => None,
