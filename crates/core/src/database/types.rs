@@ -250,6 +250,19 @@ impl GlossaryEntry {
                 return Err(format!("empty {field}"));
             }
         }
+        // The rows with the term would stay pending: `VisibleGlossary::mask` refuses these.
+        // A term with codes of its own only applies to a whole row, which can have them.
+        let code_in = |text: &str| {
+            let mut codes = ["\\", "{PL_", "{G_", "⟦L"].into_iter();
+            codes.find(|code| text.contains(code))
+        };
+        if let (None, Some(code)) = (code_in(&self.term), code_in(&self.translation)) {
+            return Err(format!(
+                "the translation '{}' has '{code}', which starts a game code; the \
+                 translation of a term without codes can only have text",
+                self.translation
+            ));
+        }
         match self.lang_pair.split_once('-') {
             Some((source, target)) if !source.is_empty() && !target.is_empty() => Ok(()),
             _ => Err(format!(

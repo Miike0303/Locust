@@ -3693,7 +3693,7 @@ mod tests {
         let before_b = glossary_snapshot(&b);
         for expected in [Some(a.as_path()), None] {
             let mut entry = glossary_entry();
-            entry.translation = format!("Updated {expected:?}");
+            entry.translation = format!("Updated {}", expected.is_some());
             apply_add_glossary_entry(&state, &entry, expected, None)
                 .await
                 .unwrap();

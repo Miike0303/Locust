@@ -1398,6 +1398,7 @@ mod tests {
         mark_project_open(&state).await;
         for (term, translation, lang_pair, reason) in [
             ("Guild", " ", "en-es", "empty translation"),
+            ("Guild", r"\C[2]Gremio\C[0]", "en-es", "starts a game code"),
             ("", "Gremio", "en-es", "empty term"),
             (
                 "Guild",
@@ -1425,6 +1426,16 @@ mod tests {
             assert!(body.contains(reason), "{body}");
             assert!(state.glossary.get_all(lang_pair).unwrap().is_empty());
         }
+        // A term with a code is a whole row of the game.
+        let response = client()
+            .post(format!("{url}/api/glossary"))
+            .json(&serde_json::json!({
+                "term": r"Hello \C[2]", "translation": r"Hola \C[2]", "lang_pair": "en-es"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
     }
 
     #[tokio::test]
