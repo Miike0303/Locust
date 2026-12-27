@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -750,9 +751,9 @@ impl Database {
                 let mut write = tx.prepare_cached(
                     "UPDATE strings SET translation = ?1, status = 'translated', provider_used = 'import', translated_at = ?2, metadata = CASE WHEN ?5 THEN json_remove(metadata, '$.locust_stale_translation') ELSE metadata END WHERE id = ?3 AND source = ?4",
                 )?;
-                let current = read_import_rows(&tx, &updates)?;
-                for entry in updates {
-                    let decision = classify_import(current.get(&entry.id), &entry, keep_existing);
+                let (updates, current) = locate_import_rows(&tx, &updates)?;
+                for entry in updates.iter() {
+                    let decision = classify_import(current.get(&entry.id), entry, keep_existing);
                     if matches!(decision, ImportDecision::Fill | ImportDecision::Replace { .. } | ImportDecision::Confirm { .. })
                         && write.execute(params![entry.translation, now, entry.id, entry.source, !entry.translation.trim().is_empty()])? == 0 {
                         continue;
@@ -789,8 +790,8 @@ impl Database {
             return Ok(preview);
         }
         let conn = lock_connection(&self.conn);
-        let current = read_import_rows(&conn, updates)?;
-        for entry in updates {
+        let (updates, current) = locate_import_rows(&conn, updates)?;
+        for entry in updates.iter() {
             let decision = classify_import(current.get(&entry.id), entry, keep_existing);
             decision.record(&mut preview.report);
             let changes = match decision {
@@ -839,8 +840,9 @@ impl Database {
     ) -> Result<String> {
         validate_import_ids(updates)?;
         let conn = lock_connection(&self.conn);
+        let (updates, _) = locate_import_rows(&conn, updates)?;
         let mut current = BTreeMap::new();
-        for entry in updates {
+        for entry in updates.iter() {
             current.insert(entry.id.clone(), None);
         }
         for chunk in updates.chunks(500) {
@@ -1981,6 +1983,63 @@ fn read_import_rows(
         }
     }
     Ok(current)
+}
+
+/// The rows that a catalog is for, and their state. An update of the game changes
+/// the ids of the lines after a new one (see `moved_rows`): a catalog that was
+/// exported before it has the old ids. Only a row with the same source is taken.
+fn locate_import_rows<'a>(
+    conn: &Connection,
+    updates: &'a [crate::export::ImportedTranslation],
+) -> Result<(
+    Cow<'a, [crate::export::ImportedTranslation]>,
+    HashMap<String, ImportRow>,
+)> {
+    let mut current = read_import_rows(conn, updates)?;
+    let in_place = |entry: &crate::export::ImportedTranslation| {
+        let row = current.get(&entry.id);
+        row.is_some_and(|(source, ..)| *source == entry.source)
+    };
+    if updates.iter().all(in_place) {
+        return Ok((Cow::Borrowed(updates), current));
+    }
+    // The ids of these say more than a place, and are matched in another way.
+    let unity: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM strings
+             WHERE json_type(metadata, '$.unity_identity') IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if unity {
+        return Ok((Cow::Borrowed(updates), current));
+    }
+    let mut statement = conn.prepare("SELECT id, source FROM strings")?;
+    let sources = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<HashMap<String, String>>>()?;
+    let pages = HashMap::new();
+    let moved = moved_rows(
+        updates
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.source.as_str())),
+        sources
+            .iter()
+            .map(|(id, source)| (id.as_str(), source.as_str())),
+        &pages,
+        false,
+    );
+    let new_ids: HashMap<String, String> = moved.renamed.into_iter().collect();
+    let mut located = updates.to_vec();
+    let mut found = Vec::new();
+    for entry in &mut located {
+        let new_id = new_ids.get(&entry.id);
+        if let Some(id) = new_id.filter(|id| sources.get(*id) == Some(&entry.source)) {
+            entry.id.clone_from(id);
+            found.push(entry.clone());
+        }
+    }
+    current.extend(read_import_rows(conn, &found)?);
+    Ok((Cow::Owned(located), current))
 }
 
 fn classify_import(

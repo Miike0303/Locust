@@ -2645,6 +2645,72 @@ async fn test_export_import_po_multi_hash_id_through_db() {
     assert_eq!(again.status, StringStatus::Translated);
 }
 
+/// The translator worked on the export while an update of the game added a line.
+#[tokio::test]
+async fn a_catalog_from_before_a_game_update_finds_its_rows() {
+    let db = Database::open_in_memory().unwrap();
+    let rows = |lines: &[&str]| -> Vec<StringEntry> {
+        let numbered = lines.iter().enumerate();
+        numbered
+            .map(|(n, text)| make_entry(&format!("script.rpy#{n}"), text))
+            .collect()
+    };
+    let old = ["Good morning.", "Yes.", "It is late.", "Yes.", "Bye."];
+    db.save_entries(&rows(&old)).unwrap();
+    let updates: Vec<_> = old
+        .iter()
+        .enumerate()
+        .map(|(n, text)| crate::export::ImportedTranslation {
+            id: format!("script.rpy#{n}"),
+            source: text.to_string(),
+            translation: format!("[{n}] {text}"),
+        })
+        .collect();
+    // A new line, and an edited one.
+    let new = [
+        "Good morning.",
+        "Who is it?",
+        "Yes.",
+        "It is very late.",
+        "Yes.",
+        "Bye.",
+    ];
+    db.merge_entries(&rows(&new)).unwrap();
+
+    let before = db.import_rows_fingerprint(&updates).unwrap();
+    let preview = db.preview_imported_translations(&updates, false).unwrap();
+    assert_eq!(
+        preview.fill_ids,
+        ["0", "2", "4", "5"].map(|n| format!("script.rpy#{n}"))
+    );
+    let report = db
+        .save_imported_translations_batch(updates.clone())
+        .await
+        .unwrap();
+    assert_eq!((report.imported, report.stale_sources), (4, 1));
+    assert_eq!(report.unknown_ids, 0);
+    let saved = |n: usize| {
+        let row = db.get_entry(&format!("script.rpy#{n}")).unwrap().unwrap();
+        row.translation
+    };
+    let expected = [
+        Some("[0] Good morning."),
+        None,
+        Some("[1] Yes."),
+        None,
+        Some("[3] Yes."),
+        Some("[4] Bye."),
+    ];
+    for (n, text) in expected.into_iter().enumerate() {
+        assert_eq!(saved(n).as_deref(), text, "row {n}");
+    }
+    assert_ne!(db.import_rows_fingerprint(&updates).unwrap(), before);
+
+    // The same catalog again changes nothing.
+    let report = db.save_imported_translations_batch(updates).await.unwrap();
+    assert_eq!((report.unchanged, report.stale_sources), (4, 1));
+}
+
 fn import_rows_bytes(db: &Database) -> Vec<u8> {
     // JSON values sort metadata keys, so fresh HashMaps serialize identically.
     let rows = serde_json::to_value(db.get_entries(&EntryFilter::default()).unwrap()).unwrap();
