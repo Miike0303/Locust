@@ -793,6 +793,18 @@ for (const locale of ["en", "es"] as const) {
 			}
 		}
 	});
+	test(`a text that is too long is explained in ${locale}`, () => {
+		setLocale(locale);
+		const context = locale === "es"
+			? "El texto no cabe en el contexto del modelo. Cargue el modelo con un contexto mayor o elija otro modelo."
+			: "The text does not fit in the context of the model. Load the model with a larger context, or choose another model.";
+		check("provider error: LM Studio (local LLM) returned status 400 Bad Request: loaded with context length of only 4096 tokens", context);
+		check("provider error: Custom endpoint returned status 400 Bad Request: exceeds the available context size", context);
+		assert.notEqual(localizeApiError("provider error: LM Studio (local LLM) returned status 400 Bad Request: no model"), context);
+		check("provider error: a text is too long for Google Translate", locale === "es"
+			? "Un texto es demasiado largo para Google Translate. Tradúzcalo a mano o con otro proveedor."
+			: "A text is too long for Google Translate. Translate it by hand or with another provider.");
+	});
 	test(`Grok session expiry gives desktop sign-in guidance in ${locale}`, () => {
 		setLocale(locale);
 		check(grokExpired, locale === "es"
@@ -1326,6 +1338,8 @@ const healthCases = [
   { name: "healthy", payload: { ok: true, message: "healthy" }, en: "The provider is ready.", es: "El proveedor está listo." },
   { name: "missing provider", payload: { ok: false, message: "provider not found" }, en: "The provider is unavailable. Review its configuration in Settings → Providers.", es: "El proveedor no está disponible. Revise su configuración en Ajustes → Proveedores." },
   { name: "stopped Ollama", payload: { ok: false, message: "provider error: Ollama is not running at http://localhost:11434. Install from https://ollama.ai. Error: connection refused" }, en: "Could not connect to Ollama. Start Ollama and check its address in Settings → Providers, then retry.", es: "No se pudo conectar con Ollama. Inicie Ollama y compruebe su dirección en Ajustes → Proveedores. Después, vuelva a intentarlo." },
+  { name: "stopped LM Studio", payload: { ok: false, message: "provider error: LM Studio (local LLM) health check failed: error sending request" }, en: "Could not connect to LM Studio. Start its local server and check its address in Settings → Providers, then retry.", es: "No se pudo conectar con LM Studio. Inicie su servidor local y compruebe su dirección en Ajustes → Proveedores. Después, vuelva a intentarlo." },
+  { name: "stopped Argos", payload: { ok: false, message: "provider error: Argos is not running at http://localhost:5000. Locust needs a LibreTranslate server. Error: connection refused" }, en: "Could not connect to Argos. It needs a LibreTranslate server: install it with “pip install libretranslate”, start it with “libretranslate”, check its address in Settings → Providers, then retry.", es: "No se pudo conectar con Argos. Necesita un servidor LibreTranslate: instálelo con «pip install libretranslate», inícielo con «libretranslate» y compruebe su dirección en Ajustes → Proveedores. Después, vuelva a intentarlo." },
   { name: "missing model", payload: { ok: false, message: "provider error: Model 'llama3.2' not found in Ollama. Run: ollama pull llama3.2" }, en: "The selected Ollama model is not installed. Download it in Ollama or select an installed model in Settings → Providers, then retry.", es: "El modelo seleccionado de Ollama no está instalado. Descárguelo en Ollama o seleccione un modelo instalado en Ajustes → Proveedores. Después, vuelva a intentarlo." },
   { name: "timeout key", payload: { ok: false, message: "opaque timeout diagnostic", message_key: "providers.healthCheckTimedOut" }, en: "Provider health check timed out", es: "Se agotó el tiempo de espera de la comprobación del proveedor" },
   { name: "unknown diagnostic and unrecognized key", payload: { ok: false, message: "unrecognized English diagnostic", message_key: "common.save" }, en: "The provider check failed. Review Settings → Providers and the activity details, then retry.", es: "La comprobación del proveedor falló. Revise Ajustes → Proveedores y los detalles de actividad. Después, vuelva a intentarlo." },

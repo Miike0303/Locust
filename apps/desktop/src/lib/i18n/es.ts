@@ -1077,6 +1077,8 @@ export const es: Record<keyof typeof en, string> = {
   "translate.providerSettings": "Estado y ajustes del proveedor",
   "providers.healthHealthy": "El proveedor está listo.",
   "providers.healthProviderMissing": "El proveedor no está disponible. Revise su configuración en Ajustes → Proveedores.",
+  "providers.healthLmStudioStopped": "No se pudo conectar con LM Studio. Inicie su servidor local y compruebe su dirección en Ajustes → Proveedores. Después, vuelva a intentarlo.",
+  "providers.healthArgosStopped": "No se pudo conectar con Argos. Necesita un servidor LibreTranslate: instálelo con «pip install libretranslate», inícielo con «libretranslate» y compruebe su dirección en Ajustes → Proveedores. Después, vuelva a intentarlo.",
   "providers.healthOllamaStopped": "No se pudo conectar con Ollama. Inicie Ollama y compruebe su dirección en Ajustes → Proveedores. Después, vuelva a intentarlo.",
   "providers.healthModelMissing": "El modelo seleccionado de Ollama no está instalado. Descárguelo en Ollama o seleccione un modelo instalado en Ajustes → Proveedores. Después, vuelva a intentarlo.",
   "providers.healthCheckFailed": "La comprobación del proveedor falló. Revise Ajustes → Proveedores y los detalles de actividad. Después, vuelva a intentarlo.",
@@ -1771,6 +1773,8 @@ export const es: Record<keyof typeof en, string> = {
   "api.error.xaiHandleNotFound":
     "Ese inicio de sesión de xAI caducó o no se encontró. Vuelva a iniciar sesión.",
   "api.error.unknownProviderCost": "No se conoce el precio de este modelo. Escríbalo en Ajustes → Proveedores → Políticas de modelos, elija otro modelo o quite el límite de presupuesto.",
+  "api.error.googleTextTooLong": "Un texto es demasiado largo para Google Translate. Tradúzcalo a mano o con otro proveedor.",
+  "api.error.providerContext": "El texto no cabe en el contexto del modelo. Cargue el modelo con un contexto mayor o elija otro modelo.",
   "api.error.providerDeclined": "El modelo se negó a traducir este lote. Traduzca esos textos a mano o pruebe otro modelo o proveedor.",
   "api.error.providerAnswerCut": "La respuesta era demasiado larga y quedó cortada. Reduzca el tamaño del lote en Ajustes → Valores predeterminados de traducción.",
   "api.error.providerCredentialsRejected": "{name} rechazó la clave API. Revísela en Ajustes → Proveedores.",

@@ -1096,6 +1096,8 @@ export const en = {
   "translate.providerSettings": "Provider health & settings",
   "providers.healthHealthy": "The provider is ready.",
   "providers.healthProviderMissing": "The provider is unavailable. Review its configuration in Settings → Providers.",
+  "providers.healthLmStudioStopped": "Could not connect to LM Studio. Start its local server and check its address in Settings → Providers, then retry.",
+  "providers.healthArgosStopped": "Could not connect to Argos. It needs a LibreTranslate server: install it with “pip install libretranslate”, start it with “libretranslate”, check its address in Settings → Providers, then retry.",
   "providers.healthOllamaStopped": "Could not connect to Ollama. Start Ollama and check its address in Settings → Providers, then retry.",
   "providers.healthModelMissing": "The selected Ollama model is not installed. Download it in Ollama or select an installed model in Settings → Providers, then retry.",
   "providers.healthCheckFailed": "The provider check failed. Review Settings → Providers and the activity details, then retry.",
@@ -1800,6 +1802,8 @@ export const en = {
   "api.error.xaiHandleNotFound":
     "That xAI login session expired or was not found. Start login again.",
   "api.error.unknownProviderCost": "The price of this model is not known. Enter it in Settings → Providers → Model policies, choose another model, or remove the budget limit.",
+  "api.error.googleTextTooLong": "A text is too long for Google Translate. Translate it by hand or with another provider.",
+  "api.error.providerContext": "The text does not fit in the context of the model. Load the model with a larger context, or choose another model.",
   "api.error.providerDeclined": "The model declined to translate this batch. Translate these strings by hand, or try another model or provider.",
   "api.error.providerAnswerCut": "The answer was too long and was cut off. Lower the batch size in Settings → Translation Defaults.",
   "api.error.providerCredentialsRejected": "{name} rejected the API key. Check it in Settings → Providers.",
