@@ -77,7 +77,7 @@ impl Database {
 
     /// Source language for export headers: prefer the latest run that targeted
     /// `target_lang`, else the latest run of any target, else `fallback`.
-    /// Config defaults are not project ground truth once a run exists.
+    /// Config defaults are not project ground truth once a run translated something.
     pub fn resolve_export_source_lang(&self, target_lang: &str, fallback: &str) -> Result<String> {
         use rusqlite::OptionalExtension;
 
@@ -87,6 +87,7 @@ impl Database {
             .query_row(
                 "SELECT source_lang FROM translation_runs
                  WHERE lower(target_lang) = lower(?1) AND source_lang <> ''
+                   AND strings_translated > 0
                  ORDER BY started_at DESC, id DESC LIMIT 1",
                 [target_lang],
                 |row| row.get::<_, String>(0),
@@ -97,7 +98,8 @@ impl Database {
         }
         Ok(conn
             .query_row(
-                "SELECT source_lang FROM translation_runs WHERE source_lang <> ''
+                "SELECT source_lang FROM translation_runs
+                 WHERE source_lang <> '' AND strings_translated > 0
                  ORDER BY started_at DESC, id DESC LIMIT 1",
                 [],
                 |row| row.get::<_, String>(0),
@@ -117,7 +119,8 @@ mod tests {
         target_lang: &str,
         fallback: &str,
     ) -> Result<String> {
-        let runs = db.get_translation_runs()?;
+        let mut runs = db.get_translation_runs()?;
+        runs.retain(|run| run.strings_translated > 0);
         if let Some(run) = runs
             .iter()
             .rev()
@@ -340,5 +343,16 @@ mod tests {
         );
         let empty = Database::open_in_memory().unwrap();
         assert_eq!(empty.resolve_export_source_lang("es", "ja").unwrap(), "ja");
+        // A run that failed at once says nothing about the rows.
+        let failed = TranslationRun {
+            source_lang: "en".into(),
+            target_lang: "es".into(),
+            ..Default::default()
+        };
+        rt.block_on(empty.record_translation_run(&failed)).unwrap();
+        for target in ["es", "fr"] {
+            let source = empty.resolve_export_source_lang(target, "ja").unwrap();
+            assert_eq!(source, "ja", "{target}");
+        }
     }
 }

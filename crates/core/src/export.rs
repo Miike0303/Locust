@@ -840,8 +840,10 @@ pub fn project_import_languages(
     fallback_target: &str,
 ) -> Result<ImportLanguagePair> {
     let runs = db.get_translation_runs()?;
+    // A run that failed or was stopped before its first text left nothing in the rows.
     let (source, target) = runs
-        .last()
+        .iter()
+        .rfind(|run| run.strings_translated > 0)
         .map(|run| (run.source_lang.as_str(), run.target_lang.as_str()))
         .unwrap_or((fallback_source, fallback_target));
     Ok(ImportLanguagePair {
@@ -1652,6 +1654,15 @@ mod tests {
             .record_translation_run(&TranslationRun {
                 source_lang: "en".into(),
                 target_lang: "es".into(),
+                strings_translated: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        pivot
+            .record_translation_run(&TranslationRun {
+                source_lang: "en".into(),
+                target_lang: "de".into(),
                 ..Default::default()
             })
             .await
