@@ -2430,6 +2430,9 @@ mod tests {
                     generation + 1
                 );
                 assert!(report.reports["en"].skip_reasons.is_empty());
+                // The archive that the plugin kept was in the private copy, now gone.
+                let kept = |w: &String| w.starts_with("previous archive retained at ");
+                assert!(!report.warnings.iter().any(kept), "{:?}", report.warnings);
                 let id = report.pristine_backup_id.unwrap();
                 if let Some(first) = &pristine {
                     assert_eq!(&id, first);

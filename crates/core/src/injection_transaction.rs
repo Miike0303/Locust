@@ -2655,6 +2655,12 @@ fn prepare(
     let (injected, tracked) =
         crate::patch::stream::track_prepared_staging(|| inject(&work, &selected_copy));
     let mut report = injected?;
+    // What a plugin keeps of the archives it replaced goes with the private copy.
+    let private = [&work, &display_path(&work)].map(|path| path.display().to_string());
+    report.warnings.retain(|warning| {
+        let private = private.iter().any(|path| warning.contains(path));
+        !(private && warning.starts_with("previous archive retained at "))
+    });
     progress::step(progress::Step::Check, bytes);
     let after = inventory(&work, &work, false)?;
     for path in after.files.keys() {
