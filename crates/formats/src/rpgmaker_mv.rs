@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use locust_core::backup::RevisionOriginal;
@@ -1713,12 +1713,25 @@ impl RpgMakerMvPlugin {
 
     /// Extract all Iavra multi-packs for the preferred source language.
     fn extract_iavra_packs(
+        game: &Path,
         data_dir: &Path,
         warnings: &mut Vec<String>,
     ) -> Result<Vec<StringEntry>> {
-        let packs = Self::list_iavra_packs(data_dir)?;
+        let mut packs = Self::list_iavra_packs(data_dir)?;
         if packs.is_empty() {
             return Ok(Vec::new());
+        }
+        // A language that Locust added is a translation, also when it is `en`.
+        let added: HashSet<PathBuf> =
+            locust_core::injection_transaction::added_language_files(game)?
+                .iter()
+                .filter_map(|file| file.canonicalize().ok())
+                .collect();
+        if !added.is_empty() {
+            packs.retain(|(_, _, path)| {
+                path.canonicalize()
+                    .map_or(true, |path| !added.contains(&path))
+            });
         }
         let langs: Vec<String> = {
             let mut u = packs
@@ -2642,7 +2655,7 @@ impl FormatPlugin for RpgMakerMvPlugin {
 
         // Iavra multi-pack first: these hold the real player-facing strings when
         // maps only store {{keys}}. Prefer source lang `en`, else first available.
-        match Self::extract_iavra_packs(&data_dir, &mut warnings) {
+        match Self::extract_iavra_packs(path, &data_dir, &mut warnings) {
             Ok(entries) => all_entries.extend(entries),
             Err(e) => {
                 tracing::warn!("Iavra pack extract skipped: {}", e);

@@ -452,3 +452,43 @@ fn direct_revision_selected_file() {
             .any(|new| words(&new.source) == words(row.translation.as_deref().unwrap())));
     }
 }
+
+/// `en` goes before `jp` when both came with the game.
+#[tokio::test]
+async fn an_added_language_does_not_become_the_source_of_the_language_packs() {
+    let f = Fixture::new(false, false);
+    let data = f.game.join("data");
+    fs::remove_file(data.join("lang_g_en.json")).unwrap();
+    fs::write(data.join("lang_g_jp.json"), r#"{"yes":"はい"}"#).unwrap();
+    let packs = || -> Vec<(String, String)> {
+        let rows = RpgMakerMvPlugin::new().extract(&f.game).unwrap();
+        rows.into_iter()
+            .filter(|row| row.id.starts_with("lang_"))
+            .map(|row| (row.id, row.source))
+            .collect()
+    };
+    let original = [("lang_g_jp.json#yes".to_string(), "はい".to_string())];
+    assert_eq!(packs(), original);
+
+    let mut rows = RpgMakerMvPlugin::new().extract(&f.game).unwrap();
+    rows.retain(|row| row.id.starts_with("lang_"));
+    rows[0].translation = Some("Yes".into());
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    db.save_entries(&rows).unwrap();
+    let (sender, _receiver) = tokio::sync::mpsc::channel(100);
+    let added = MultiLangInjector::new(Arc::new(f.registry), db, Arc::new(f.store))
+        .inject(
+            &f.game,
+            "rpgmaker-mv",
+            OutputMode::Add,
+            vec!["en".into()],
+            None,
+            sender,
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.languages_processed, ["en"]);
+    let written = fs::read_to_string(data.join("lang_g_en.json")).unwrap();
+    assert!(written.contains("Yes"), "{written}");
+    assert_eq!(packs(), original);
+}

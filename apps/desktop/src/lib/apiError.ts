@@ -105,7 +105,8 @@ const SINGLE_LINE_EXACT: Record<string, MessageKey> = {
 		"api.error.replaceOutputContainment",
 	"injection error: the output folder is inside the game; choose a folder outside it": "api.error.copyInsideGame",
 	"provider error: xAI session expired — run `locust auth grok` to log in again": "api.error.grokSessionExpired",
-	"provider error: provider request timeout: retry deadline exceeded": "api.error.providerConnection",
+	"provider error: provider request timeout: retry deadline exceeded": "api.error.providerTooSlow",
+	"provider error: a text is too long for Google Translate": "api.error.googleTextTooLong",
 	"provider error: the model declined to translate this batch": "api.error.providerDeclined",
 	"provider error: the answer was too long and was cut off; use a smaller batch size": "api.error.providerAnswerCut",
 	"provider error: cannot enforce a cost limit: this provider has no cost estimate": "api.error.unknownProviderCost",
@@ -148,6 +149,8 @@ const COMPATIBLE_PATTERN = COMPATIBLE_PROVIDERS.map(name => name.replace(/[()]/g
 const CREDENTIALS = new RegExp(String.raw`^provider error: (${COMPATIBLE_PATTERN}|Claude|DeepL) returned status (?:401(?: Unauthorized)?|403(?: Forbidden)?)(?:: .*)?$`);
 const REFUSED = new RegExp(String.raw`^provider error: (${COMPATIBLE_PATTERN}|Claude|DeepL) returned status (402|429|456)(?: [^:]*)?(?:: (.*))?$`);
 const RATE_LIMITED = new RegExp(String.raw`^provider error: (?:${COMPATIBLE_PATTERN}|Claude|DeepL|Ollama|Google Translate|Argos) returned status 429(?: Too Many Requests)?(?:: .*)?$`);
+// providers/halves.rs `is_too_long`, for a single row.
+const TOO_LONG = new RegExp(String.raw`^provider error: (?:${COMPATIBLE_PATTERN}|Claude|Ollama) returned status 400(?: Bad Request)?: .*context(?: length| size|_length)`);
 // google.rs `traffic_error`: Google also answers with 503 or a page with a challenge.
 const GOOGLE_LIMITED = /^provider error: Google Translate rate limit \([^()]*\)$/;
 
@@ -362,9 +365,10 @@ function mapProviderFailure(body: string): string | null {
 	if (status === "402" || status === "456" || CREDIT_CODES.test(detail) || (name === "OpenAI" && detail.includes("insufficient_quota"))) {
 		return t("api.error.providerOutOfCredit");
 	}
-	if (RATE_LIMITED.test(body) || GOOGLE_LIMITED.test(body)) {
-		return t("api.error.providerRateLimited");
-	}
+	if (TOO_LONG.test(body)) return t("api.error.providerContext");
+	if (RATE_LIMITED.test(body)) return t("api.error.providerRateLimited");
+	// A smaller batch would mean more requests.
+	if (GOOGLE_LIMITED.test(body)) return t("api.error.googleBlocked");
 
 	const budget = /^cost limit exceeded: estimated \$([0-9]+(?:\.[0-9]+)?) exceeds limit \$([0-9]+(?:\.[0-9]+)?)$/.exec(body);
 	if (budget) return t("api.error.costLimitExceeded", { estimated: budget[1], limit: budget[2] });
@@ -490,6 +494,8 @@ const HEALTH_MESSAGE_KEYS: readonly MessageKey[] = [
   "providers.healthHealthy",
   "providers.healthProviderMissing",
   "providers.healthOllamaStopped",
+  "providers.healthLmStudioStopped",
+  "providers.healthArgosStopped",
   "providers.healthModelMissing",
   "providers.healthCheckFailed",
 ];
@@ -502,6 +508,8 @@ export function normalizeProviderHealth(payload: ProviderHealthPayload): Provide
     if (payload.ok) key = "providers.healthHealthy";
     else if (rawMessage === "provider not found") key = "providers.healthProviderMissing";
     else if (rawMessage.startsWith("provider error: Ollama is not running at ")) key = "providers.healthOllamaStopped";
+    else if (rawMessage.startsWith("provider error: LM Studio (local LLM) health check failed: ")) key = "providers.healthLmStudioStopped";
+    else if (rawMessage.startsWith("provider error: Argos is not running at ")) key = "providers.healthArgosStopped";
     else if (/^provider error: Model '[^\r\n]+' not found in Ollama\. Run: ollama pull [^\r\n]+$/.test(rawMessage)) key = "providers.healthModelMissing";
   }
   return { ok: payload.ok, message: t(key), rawMessage };

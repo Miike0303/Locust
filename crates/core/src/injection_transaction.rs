@@ -934,6 +934,19 @@ fn output_chains(
     Ok(chains)
 }
 
+/// The content that each file had before the first of the injections that were
+/// written one on top of the other, by `output_key`. New files are not in it.
+pub(crate) fn contents_before_injection(root: &Path) -> Result<BTreeMap<PathBuf, (String, u64)>> {
+    let generations = committed_generations(&root.canonicalize()?)?;
+    let first = output_chains(&generations)?
+        .into_iter()
+        .filter_map(|(key, chain)| {
+            let original = chain.first()?.1.original.as_ref()?;
+            Some((key, (original.sha256.clone(), original.size)))
+        });
+    Ok(first.collect())
+}
+
 /// Undoing the last of several Direct injections puts back the result of an
 /// earlier one, with the same original game behind it. Returns the recording with
 /// the state of those files, and whether there are any. Any other content keeps
@@ -1105,6 +1118,26 @@ pub(crate) fn injected_file_in_place(
         }
     }
     Ok(None)
+}
+
+/// The files that the game did not have before Locust added a language to it.
+pub fn added_language_files(selection: &Path) -> Result<BTreeSet<PathBuf>> {
+    let root = root_for(selection)?;
+    let active = load(&root)?;
+    let mut added = BTreeSet::new();
+    for generation in committed_generations(&root)? {
+        let identity = committed_identity(&generation, active.as_ref())?;
+        if identity.and_then(|id| id.mode) != Some(InjectionMode::Add) {
+            continue;
+        }
+        for change in &generation.plan.files {
+            let relative = safe_game_rel(&change.path)?;
+            if change.original.is_none() && !generation.restored.contains(&output_key(&relative)) {
+                added.insert(root.join(relative));
+            }
+        }
+    }
+    Ok(added)
 }
 
 /// A file with a Direct translation that now has contents from outside of Locust.

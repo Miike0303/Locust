@@ -119,12 +119,13 @@ impl GoogleTranslateProvider {
         limiter: &RateLimiter,
     ) -> std::result::Result<Vec<TranslationResult>, ChunkError> {
         let url = format!("{base_url}/translate_a/t");
+        // Only this row fails: no request was made that could stop the others.
+        if requests.len() == 1 && source_form_bytes(&requests[0].source) > MAX_FORM_BYTES {
+            return Err(ChunkError::Malformed(LocustError::ProviderError(
+                "a text is too long for Google Translate".into(),
+            )));
+        }
         let response: Result<_> = async {
-            if requests.len() == 1 && source_form_bytes(&requests[0].source) > MAX_FORM_BYTES {
-                return Err(LocustError::ProviderError(
-                    "Google Translate source exceeds the 64 KiB POST form budget".into(),
-                ));
-            }
             if !limiter.acquire_http().await {
                 return Err(LocustError::ProviderError(
                     "Google live probe stopped after consecutive blocked responses".into(),
@@ -1422,6 +1423,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_text_that_is_too_long_does_not_stop_the_others() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/translate_a/t");
+            then.status(200).json_body(json!(["A"]));
+        });
+        let long = "猫".repeat(MAX_FORM_BYTES / 9 + 1);
+        let requests = requests(&["a", &long, "b"], "ja");
+        let mut done = Vec::new();
+        let provider = make_provider(&server);
+        let failed = provider.translate_partial(&requests, &mut done).await;
+        let failed = failed.unwrap();
+        assert_eq!(done.len(), 2);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, requests[1].entry_id);
+        assert!(failed[0].1.to_string().contains("too long"));
+    }
+
+    #[tokio::test]
     async fn unicode_post_chunks_obey_encoded_body_budget() {
         let server = MockServer::start();
         let sources = ["🦀".repeat(3000), "猫".repeat(4000), "🦊".repeat(3000)];
@@ -1458,7 +1478,7 @@ mod tests {
             .translate(&requests(&[&source], "ja"))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("POST form budget"));
+        assert!(error.to_string().contains("too long for Google Translate"));
         mock.assert_hits(0);
     }
 
