@@ -4,7 +4,6 @@ import { after, beforeEach, test } from "node:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { ApiError } from "../lib/apiError.ts";
 import type { FileStats, StringEntry } from "../lib/api.ts";
-import * as contextLibrary from "../lib/reviewContext.ts";
 import { draftProjectKey, projectScopedQueryFn } from "../lib/projectScope.ts";
 import { useProjectStore } from "../stores/projectStore.ts";
 import { draftEntryKey, editDraft, refreshDurableDrafts, useDraftStore } from "../stores/draftStore.ts";
@@ -67,15 +66,20 @@ const h = {
     this.values[index] = { deps, callback: wrapped };
     return wrapped;
   },
-  speakers: [] as { id: string; name: string; count: number; entry_ids: string[]; note: string }[],
+  speakers: {} as Record<string, string>,
   get format() { return useProjectStore.getState().project?.format_id ?? ""; },
   set format(format_id: string) { useProjectStore.getState().setProject({ ...project, format_id }); },
   contextFailure: false, contextWaits: {} as Record<string, Promise<void> | undefined>,
-  contextBuilds: [] as string[],
-  reviewContext: contextLibrary.reviewContext,
-  buildContextIndex(rows: StringEntry[]) {
-    this.contextBuilds.push(rows[0]?.file_path ?? "");
-    return contextLibrary.buildReviewContextIndex(rows);
+  contextReads: [] as string[],
+  // The server finds the script of a row and the order in it; one script per file is enough here.
+  async getNeighbors(id: string) {
+    this.contextReads.push(id);
+    const { file_path } = this.rows[id];
+    if (this.contextWaits[file_path]) await this.contextWaits[file_path];
+    if (this.contextFailure) throw new Error("Context unavailable");
+    const script = Object.values(this.rows).filter(entry => entry.file_path === file_path);
+    const index = script.findIndex(entry => entry.id === id);
+    return { entries: script.slice(Math.max(0, index - 3), index + 4), speakers: this.speakers };
   },
   focused: 0,
   storage: new Map<string, string>(), storageFailure: false,
@@ -96,10 +100,6 @@ const h = {
   reads: [] as { status?: string; file_path?: string; limit?: number; offset?: number }[],
   async getStrings(filter: { status?: string; file_path?: string; limit?: number; offset?: number }) {
     this.reads.push(filter);
-    if (filter.file_path && !filter.status) {
-      if (this.contextWaits[filter.file_path]) await this.contextWaits[filter.file_path];
-      if (this.contextFailure) throw new Error("Context unavailable");
-    }
     const entries = Object.values(this.rows).filter(entry =>
       (!filter.status || entry.status === filter.status) && (!filter.file_path || entry.file_path === filter.file_path));
     const offset = filter.offset ?? 0;
@@ -131,9 +131,8 @@ const hooks = registerHooks({
         "react-router-dom": `export const useNavigate=()=>path=>globalThis.__reviewTest.navigations.push(path);`,
         "@tanstack/react-query": `export const useQueryClient=()=>globalThis.__reviewTest.client;`,
         "../stores/projectStore": `const store=globalThis.__reviewTest.projectStore;export const useProjectStore=Object.assign(select=>select(store.getState()),{getState:store.getState});`,
-        "../lib/reviewContext": `const h=globalThis.__reviewTest;export const buildReviewContextIndex=rows=>h.buildContextIndex(rows);export const reviewContext=(...args)=>h.reviewContext(...args);`,
         "../lib/i18n": `export const useT=()=>globalThis.__reviewTest.t;`,
-        "../lib/api": `const h=globalThis.__reviewTest;export const getString=async id=>h.rows[id];export const getFileStats=()=>h.getFileStats();export const getStrings=filter=>h.getStrings(filter);export const patchString=(id,patch)=>h.patchString(id,patch);export const getSpeakers=async()=>({groups:h.speakers,unassigned_entry_ids:[]});`,
+        "../lib/api": `const h=globalThis.__reviewTest;export const getString=async id=>h.rows[id];export const getFileStats=()=>h.getFileStats();export const getStrings=filter=>h.getStrings(filter);export const patchString=(id,patch)=>h.patchString(id,patch);export const getStringNeighbors=id=>h.getNeighbors(id);`,
       };
       if (stubs[specifier]) return { url: `data:text/javascript,${encodeURIComponent(stubs[specifier])}`, shortCircuit: true };
     }
@@ -233,10 +232,10 @@ beforeEach(async () => {
   h.values = []; h.effects = []; h.pending = []; h.errors = [];
   h.rows = { A: row("A"), B: row("B") }; h.writes = []; h.saved = [];
   h.failure = null; h.waitForSave = null; h.invalidations = 0;
-  h.keydown = null; h.navigations = []; h.speakers = []; h.reads = [];
+  h.keydown = null; h.navigations = []; h.speakers = {}; h.reads = [];
   h.format = "renpy"; h.contextFailure = false; h.contextWaits = {}; h.focused = 0;
   h.storage.clear(); h.storageFailure = false; h.fetchWaits = {};
-  h.fileStatsFailure = false; h.contextBuilds = [];
+  h.fileStatsFailure = false; h.contextReads = [];
   render();
   await settle();
   assert.equal(textarea().props.value, "Translation A");
@@ -620,7 +619,7 @@ test("Review header uses the shared status badge and success progress color", as
 
 async function startWith(entries: StringEntry[]) {
   unmountReview();
-  h.contextBuilds = [];
+  h.contextReads = [];
   h.values = []; h.effects = []; h.pending = [];
   h.rows = Object.fromEntries(entries.map(entry => [entry.id, entry]));
   render();
@@ -644,20 +643,20 @@ test("context shows the first and last file edges, including rows outside the re
   assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]), ["r5", "r6", "r7", "r8"]);
   assert.ok(contextRows()[3].props.className.includes("border-accent"));
   assert.ok(contextRows().every(node => !node.props.onClick));
-  assert.ok(h.reads.some(filter => filter.file_path === "dialogue.json" && !filter.status));
 });
 
-test("context crosses a page boundary and keeps three rows on either side in locator order", async () => {
+test("Review asks for the lines around a row and never for all rows of its file", async () => {
   const entries = Array.from({ length: 5010 }, (_, i) => ({ ...row(`r${i}`), status: "pending" as StringEntry["status"] }));
   entries[4999].status = "translated";
   h.reads = [];
   await startWith(entries);
   assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]), [4996, 4997, 4998, 4999, 5000, 5001, 5002].map(n => `r${n}`));
-  assert.deepEqual(h.reads.filter(filter => filter.file_path === "dialogue.json").map(filter => filter.offset), [0, 5000]);
+  assert.deepEqual(h.contextReads, ["r4999"]);
+  assert.deepEqual(h.reads.map(filter => filter.status), ["translated", "reviewed"]);
 });
 
 test("known speaker membership is shown on the card and context; arbitrary context is not a speaker", async () => {
-  h.speakers = [{ id: "alice", name: "Alice", count: 1, entry_ids: ["A"], note: "" }];
+  h.speakers = { A: "Alice" };
   await startWith([{ ...row("A"), context: "scene 4", tags: ["dialogue"] }, row("B")]);
   assert.ok(nodes(render()).some(node => node.props?.["data-speaker"] === "Alice" && text(node) === "Alice"));
   assert.ok(nodes(contextRows()[0]).some(node => node.type === "strong" && text(node) === "Alice"));
@@ -798,14 +797,12 @@ for (const locale of ["en", "es"] as const) {
   });
 }
 
-test("context reuses fetched file pages and reflects saved and unsaved translations", async () => {
+test("context reflects saved and unsaved translations", async () => {
   await startWith([row("A"), row("B")]);
-  const reads = h.reads.filter(filter => filter.file_path).length;
   edit("New A");
   assert.ok(text(contextRows()[0]).includes("New A"));
   await approve();
   await settle();
-  assert.equal(h.reads.filter(filter => filter.file_path).length, reads);
   assert.ok(text(contextRows()[0]).includes("New A"));
 });
 
@@ -822,22 +819,6 @@ test("RPG Maker plain brackets are body text while engine controls are placehold
   assert.deepEqual(nodes(render()).filter(node => node.props?.["data-placeholder"]).map(text), ["\\V[1]"]);
   assert.equal(text(nodes(render()).find(node => node.props?.role === "status")), "Placeholders: 1/1 present");
 });
-
-for (const locator of [
-  (n: number) => `script.rpy#${n}`,
-  (n: number) => `Map001.json#0#event_1#page_0#cmd_${n}#msg`,
-  (n: number) => `Map001.json#0#event_${n}#page_0#cmd_0#msg`,
-  (n: number) => `Map001.json#0#event_1#page_${n}#cmd_0#msg`,
-]) {
-  test(`context orders numeric locators across 9/10: ${locator(8)}`, async () => {
-    const entries = Array.from({ length: 120 }, (_, i) => ({
-      ...row(locator(i + 1)), status: i === 7 ? "translated" : "pending",
-    } as StringEntry)).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-    await startWith(entries);
-    assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]),
-      [5, 6, 7, 8, 9, 10, 11].map(locator));
-  });
-}
 
 for (const [format, source, translated, expected] of [
   ["rpgmaker-mv", String.raw`Gold \g`, "Oro", String.raw`Placeholders: missing \g`],
@@ -873,19 +854,6 @@ for (const filePath of [String.raw`C:\Users\Mike\StarHarbor\game\options.rpy`, "
     assert.ok(label.props.className.includes("truncate"));
   });
 }
-
-test("context never crosses archive member boundaries in the same RPA file", async () => {
-  const entries = ["chapter1.rpyc", "chapter2.rpyc"].flatMap(member =>
-    Array.from({ length: 5 }, (_, n) => ({
-      ...row(`scripts.rpa#${member}#s${n}`), file_path: "scripts.rpa",
-      status: member === "chapter2.rpyc" && n === 0 ? "translated" : "pending",
-    } as StringEntry)));
-  await startWith(entries);
-  assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]),
-    [0, 1, 2, 3].map(n => `scripts.rpa#chapter2.rpyc#s${n}`));
-  assert.equal(contextRows()[0].props["aria-current"], true);
-});
-
 
 function scopeSelector() {
   const select = nodes(render()).find(node => node.type === "select");
@@ -1073,72 +1041,47 @@ test("file stats failure keeps All files review usable and exposes a retry", asy
   assert.deepEqual(nodes(scopeSelector()).filter(node => node.type === "option").map(node => node.props.value), ["", "A.json", "B.json"]);
 });
 
-test("many selections and approvals in one file build its complete context index once", async () => {
-  h.reads = [];
-  await startWith(Array.from({ length: 80 }, (_, n) => row(`r${n}`)));
-  assert.deepEqual(h.contextBuilds, ["dialogue.json"]);
-  for (let n = 0; n < 60; n++) {
-    if (n % 3 === 0) await approve();
-    else { button(t("review.skip")).props.onClick(); await settle(); }
-  }
-  for (let n = 0; n < 10; n++) {
-    button(t("review.previous")).props.onClick();
+test("the lines around a row stay visible until those of the next one arrive", async () => {
+  await startWith(Array.from({ length: 9 }, (_, n) => row(`r${n}`)));
+  let finish!: () => void;
+  h.contextWaits["dialogue.json"] = new Promise<void>(resolve => { finish = resolve; });
+  try {
+    button(t("review.skip")).props.onClick();
+    await settle();
+    assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]), ["r0", "r1", "r2", "r3"]);
+    assert.equal(contextRows()[1].props["aria-current"], true);
+    assert.ok(!text(render()).includes("Loading surrounding entries…"));
+  } finally {
+    finish();
     await settle();
   }
-  assert.deepEqual(h.contextBuilds, ["dialogue.json"]);
-  assert.equal(h.reads.filter(filter => filter.file_path === "dialogue.json" && !filter.status).length, 1,
-    "one request reads a file of this size");
-  assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]),
-    [47, 48, 49, 50, 51, 52, 53].map(n => `r${n}`));
-});
-
-test("switching file scope clears completed context indexes before returning to the same file", async () => {
-  await startWith(fileRows());
-  assert.deepEqual(h.contextBuilds, ["A.json"]);
-  selectScope("B.json");
-  await settle();
-  selectScope("A.json");
-  await settle();
-  selectScope("");
-  await settle();
-  assert.deepEqual(h.contextBuilds, ["A.json", "B.json", "A.json", "A.json"]);
+  assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]), ["r0", "r1", "r2", "r3", "r4"]);
 });
 
 for (const replacement of [
   { ...project, database_path: "/context.db" }, { ...project, path: "/context-game" },
   { ...project, format_id: "rpgmaker-mv" },
 ]) {
-  test(`project change clears the context index: ${draftProjectKey(replacement)}`, async () => {
-    assert.deepEqual(h.contextBuilds, ["dialogue.json"]);
+  test(`project change reads the context again: ${draftProjectKey(replacement)}`, async () => {
+    assert.deepEqual(h.contextReads, ["A"]);
     h.rows = { A: row("A"), B: { ...row("B"), translation: "Replacement neighbor", status: "pending" } };
     useProjectStore.getState().setProject(replacement);
     render();
     await settle();
-    assert.deepEqual(h.contextBuilds, ["dialogue.json", "dialogue.json"]);
+    assert.ok(h.contextReads.length > 1);
     assert.ok(text(contextRows()[1]).includes("Replacement neighbor"));
   });
 }
 
-test("context index LRU keeps four files and refreshes a file when revisited", async () => {
-  const files = ["A", "B", "C", "D", "A", "E", "B"];
-  await startWith(files.map((file, n) => ({ ...row(`${file}.rpy#s${n}`), file_path: `${file}.rpy` })));
-  for (let n = 1; n < files.length; n++) {
-    button(t("review.skip")).props.onClick();
-    await settle();
-  }
-  assert.deepEqual(h.contextBuilds, ["A.rpy", "B.rpy", "C.rpy", "D.rpy", "E.rpy", "B.rpy"]);
-});
-
-test("cached context keeps saved neighbor text and the selected live draft", async () => {
+test("context keeps saved neighbor text and the selected live draft", async () => {
   edit("Saved neighbor");
   await approve();
   assert.ok(text(contextRows()[0]).includes("Saved neighbor"));
   edit("Current draft");
   assert.ok(text(contextRows()[1]).includes("Current draft"));
-  assert.deepEqual(h.contextBuilds, ["dialogue.json"]);
 });
 
-test("navigation while context pages are pending builds only the completed file index", async () => {
+test("fast navigation shows the lines around the last row", async () => {
   let finish!: () => void;
   h.contextWaits["delayed.rpy"] = new Promise<void>(resolve => { finish = resolve; });
   await startWith(Array.from({ length: 60 }, (_, n) => ({
@@ -1148,10 +1091,8 @@ test("navigation while context pages are pending builds only the completed file 
     button(t("review.skip")).props.onClick();
     render();
   }
-  assert.deepEqual(h.contextBuilds, []);
   finish();
   await flushScope();
-  assert.deepEqual(h.contextBuilds, ["delayed.rpy"]);
   assert.deepEqual(contextRows().map(node => node.props["data-entry-id"]),
     [2, 3, 4, 5, 6, 7, 8].map(n => `delayed.rpy#s${n}`));
 });

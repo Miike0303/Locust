@@ -1,6 +1,7 @@
 mod batching;
 mod cost_limit;
 mod dialogue_window;
+pub(crate) use dialogue_window::natural_cmp;
 mod manager;
 mod protection;
 mod provider;

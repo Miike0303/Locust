@@ -538,3 +538,32 @@ pub(super) fn make_recorded_tree(base: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
     std::fs::write(&file, &bytes).unwrap();
     (root, file, bytes)
 }
+
+#[test]
+fn the_problems_of_a_removed_row_are_found_without_reading_the_others() {
+    let db = Database::open_in_memory().unwrap();
+    let plan: String = lock_connection(&db.conn)
+        .prepare("EXPLAIN QUERY PLAN DELETE FROM validation_issues WHERE entry_id = 'row'")
+        .unwrap()
+        .query_row([], |row| row.get(3))
+        .unwrap();
+    assert!(plan.starts_with("SEARCH"), "{plan}");
+}
+
+#[test]
+fn a_new_project_stores_its_rows_in_the_order_that_they_are_read() {
+    let db = Database::open_in_memory().unwrap();
+    let rows: Vec<_> = (0..200)
+        .rev()
+        .map(|n| make_entry(&format!("row-{n:03}"), "Hello"))
+        .collect();
+    db.merge_entries(&rows).unwrap();
+    let ids: Vec<String> = lock_connection(&db.conn)
+        .prepare("SELECT id FROM strings ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(ids.is_sorted(), "{ids:?}");
+}

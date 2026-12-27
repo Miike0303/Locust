@@ -697,6 +697,17 @@ export interface StringRevision {
   changed_at: string;
 }
 
+export interface StringNeighbors {
+  /** The row among the lines around it, in the order of its script. */
+  entries: StringEntry[];
+  /** Who says the lines that name a speaker, by row id. */
+  speakers: Record<string, string>;
+}
+
+/** Neighbors use the embedded HTTP server in desktop mode too. */
+export const getStringNeighbors = (id: string): Promise<StringNeighbors> =>
+  request(`/strings/${encodeURIComponent(id)}/neighbors`);
+
 /** History uses the embedded HTTP server in desktop mode too. */
 export const getStringHistory = (id: string): Promise<StringRevision[]> =>
   request(`/strings/${encodeURIComponent(id)}/history`);
