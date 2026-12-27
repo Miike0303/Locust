@@ -2374,7 +2374,7 @@ fn message_paragraphs(text: &str) -> (Vec<String>, Vec<usize>) {
 /// counts are separators, not extra display rows. If paragraph counts differ,
 /// the mapping is ambiguous: callers keep the previous wrapping behaviour on
 /// the entire translation, never discarding unmatched text or adding blanks.
-fn preserve_blank_line_layout(
+pub(crate) fn preserve_blank_line_layout(
     source: &str,
     translation: &str,
     mut wrap: impl FnMut(&str) -> Vec<String>,

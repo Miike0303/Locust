@@ -1206,6 +1206,9 @@ impl RpgMakerVxaPlugin {
                     .as_array()
                     .ok_or_else(|| format!("{field}: expected array of strings"))?;
                 for (index, value) in values.iter().enumerate() {
+                    if matches!(value, MarshalValue::Nil) {
+                        continue; // RGSS3 starts the type lists with an unused slot
+                    }
                     let text = value
                         .as_str()
                         .ok_or_else(|| format!("{field}#{index}: expected string"))?;
@@ -1780,12 +1783,15 @@ impl RpgMakerVxaPlugin {
             // A speaker line stays on its own line above the wrapped dialogue.
             let source = source_lines.join("\n");
             let split = crate::rpgmaker_mv::split_speaker_line(&source, translation);
-            let (speaker, body) = match split {
-                Some((speaker, body)) => (Some(speaker), body),
-                None => (None, translation),
+            let (speaker, source, body) = match split {
+                Some((speaker, body)) => (Some(speaker), source_lines[1..].join("\n"), body),
+                None => (None, source, translation),
             };
-            let flat = crate::rpgmaker_mv::one_line(body);
-            let wrapped = crate::rpgmaker_mv::wrap_message(&flat, width);
+            let wrap = |text: &str| {
+                crate::rpgmaker_mv::wrap_message(&crate::rpgmaker_mv::one_line(text), width)
+            };
+            let wrapped = crate::rpgmaker_mv::preserve_blank_line_layout(&source, body, wrap)
+                .unwrap_or_else(|| wrap(body));
             speaker.into_iter().chain(wrapped).collect()
         }
         .into_iter();
@@ -2465,6 +2471,29 @@ mod tests {
     }
 
     #[test]
+    fn a_nil_slot_of_the_system_lists_is_left_out() {
+        let mut root = system_fixture();
+        for field in ["@elements", "@skill_types", "@weapon_types", "@armor_types"] {
+            if let MarshalValue::Array(values) = root.get_ivar_mut(field).unwrap() {
+                values[0] = MarshalValue::Nil;
+            }
+        }
+        let dir = write_system_fixture("System.rvdata2", &root);
+        let plugin = RpgMakerVxaPlugin::new();
+        let extraction = plugin.extract_with_diagnostics(dir.path()).unwrap();
+        assert!(extraction.complete, "{:?}", extraction.warnings);
+        let mut rows = extraction.entries;
+        rows.retain(|row| row.id == "System.rvdata2#elements#1");
+        assert_eq!(rows[0].source, "Physical");
+        rows[0].translation = Some("Físico".into());
+        plugin.inject(dir.path(), &rows).unwrap();
+        let again = plugin.extract(dir.path()).unwrap();
+        assert!(again
+            .iter()
+            .any(|row| row.id == rows[0].id && row.source == "Físico"));
+    }
+
+    #[test]
     fn test_system_vxa_injection_preserves_other_ivars_and_encoding() {
         let dir = write_system_fixture("System.rvdata2", &system_fixture());
         let path = dir.path().join("Data/System.rvdata2");
@@ -2836,6 +2865,24 @@ mod tests {
             &mut next_object_id,
         );
         assert_eq!(lines_of(&list), vec!["Hola allí, amigo mío."]);
+
+        // The blank lines of the source stay.
+        let mut list = vec![
+            line("Hello there, my old friend."),
+            line("How are you?"),
+            line(""),
+            line("Fourth line of it."),
+            make_cmd(0, vec![]),
+        ];
+        RpgMakerVxaPlugin::apply_message_block(
+            &mut list,
+            0,
+            "Hola, viejo amigo.\n¿Qué tal?\n\nCuarta línea.",
+            Message101Role::FaceHeader,
+            &mut next_object_id,
+        );
+        let lines = lines_of(&list);
+        assert_eq!(lines[lines.len() - 2..], ["", "Cuarta línea."], "{lines:?}");
     }
 
     fn make_cmd(code: i64, params: Vec<MarshalValue>) -> MarshalValue {
