@@ -1038,6 +1038,26 @@ pub(crate) fn injected_file_in_place(
     Ok(None)
 }
 
+/// The files that the game did not have before Locust added a language to it.
+pub fn added_language_files(selection: &Path) -> Result<BTreeSet<PathBuf>> {
+    let root = root_for(selection)?;
+    let active = load(&root)?;
+    let mut added = BTreeSet::new();
+    for generation in committed_generations(&root)? {
+        let identity = committed_identity(&generation, active.as_ref())?;
+        if identity.and_then(|id| id.mode) != Some(InjectionMode::Add) {
+            continue;
+        }
+        for change in &generation.plan.files {
+            let relative = safe_game_rel(&change.path)?;
+            if change.original.is_none() && !generation.restored.contains(&output_key(&relative)) {
+                added.insert(root.join(relative));
+            }
+        }
+    }
+    Ok(added)
+}
+
 /// A file with a Direct translation that now has contents from outside of Locust.
 fn updated_injected_file(root: &Path) -> Result<Option<String>> {
     let active = load(root)?;
