@@ -5,7 +5,9 @@ use locust_core::database::{
     EntryFilter, FileStats, ProjectStats, StringFacets, StringRevision, TranslationRun,
 };
 use locust_core::models::{StringEntry, StringStatus};
+use locust_core::speakers::resolve_speaker;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::{err, run_owned_project_operation, try_project_operation, ApiError, AppState};
@@ -115,6 +117,36 @@ pub(crate) async fn get_string_history(
         .get_string_history(&id, 50)
         .map(Json)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+#[derive(Serialize)]
+pub(crate) struct Neighbors {
+    /// The row among the lines around it, in the order of its script.
+    entries: Vec<StringEntry>,
+    /// Who says the lines that name a speaker, by row id.
+    speakers: BTreeMap<String, String>,
+}
+
+pub(crate) async fn get_string_neighbors(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Neighbors>, ApiError> {
+    let Some(project) = state.current_project.read().await.clone() else {
+        return Err(err(StatusCode::NOT_FOUND, "entry not found"));
+    };
+    let entries = state
+        .db
+        .get_neighbors(&id, 3)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "entry not found"))?;
+    let speakers = entries
+        .iter()
+        .filter_map(|entry| {
+            let speaker = resolve_speaker(entry, &project.format_id)?;
+            Some((entry.id.clone(), speaker.name))
+        })
+        .collect();
+    Ok(Json(Neighbors { entries, speakers }))
 }
 
 #[derive(Deserialize)]
@@ -364,6 +396,42 @@ mod tests {
             response.json::<serde_json::Value>().await.unwrap(),
             serde_json::json!([])
         );
+    }
+
+    #[tokio::test]
+    async fn neighbors_name_the_speakers_of_an_open_project_only() {
+        let (url, _h, state) = setup_with_state().await;
+        let rows: Vec<_> = (1..=12)
+            .map(|n| {
+                let mut row =
+                    StringEntry::new(format!("a.rpy#{n}"), "Hello", PathBuf::from("a.rpy"));
+                if n == 9 {
+                    row.metadata.insert("speaker".into(), "Eileen".into());
+                }
+                row
+            })
+            .collect();
+        state.db.save_entries(&rows).unwrap();
+        let neighbors = |id: &str| {
+            client()
+                .get(format!("{url}/api/strings/{id}/neighbors"))
+                .send()
+        };
+        assert_eq!(neighbors("a.rpy%239").await.unwrap().status(), 404);
+        mark_project_open(&state).await;
+        assert_eq!(neighbors("a.rpy%2399").await.unwrap().status(), 404);
+        let response = neighbors("a.rpy%239").await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        let ids: Vec<_> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        let expected: Vec<_> = (6..=12).map(|n| format!("a.rpy#{n}")).collect();
+        assert_eq!(ids, expected);
+        assert_eq!(body["speakers"], serde_json::json!({ "a.rpy#9": "Eileen" }));
     }
 
     #[tokio::test]

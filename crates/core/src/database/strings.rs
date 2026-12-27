@@ -1610,6 +1610,9 @@ impl Database {
                      VALUES (?1, ?2, NULL, 'pending', ?3, ?4, ?5, ?6, ?7, NULL, ?8, NULL, NULL)",
             )?;
 
+            // Every later reader goes by id: rows stored in that order are read in one go.
+            let mut incoming: Vec<_> = incoming.into_iter().collect();
+            incoming.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             for (id, entry) in incoming {
                 let tags_json = serde_json::to_string(&entry.tags)?;
                 let file_path_str = entry.file_path.to_string_lossy().to_string();

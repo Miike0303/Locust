@@ -28,7 +28,7 @@ fn has_tag(entry: &StringEntry, tag: &str) -> bool {
 
 /// Ids embed script positions as decimal numbers (`a.ks#kag:10`), which the
 /// database sorts as text. Compare digit runs by value instead.
-fn natural_cmp(a: &str, b: &str) -> Ordering {
+pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     loop {
         match (a.first(), b.first()) {
