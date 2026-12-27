@@ -31,8 +31,8 @@ No fabricated physical LocRes offset is emitted.
 Header tables are bounded before allocation: 128 MiB metadata, one million chunks,
 four million compression blocks, and at most 1024 partitions. Directory walking
 validates links, cycles, ownership, reachable entries, FString encoding, path
-components and duplicates; depth is capped at 128 and total expanded paths at
-16 MiB. A resource is limited to 64 MiB decoded data, 256 MiB compressed reads and
+components and duplicates of LocRes files; depth is capped at 128 and the expanded
+paths of folders and LocRes files at 16 MiB in total. A resource is limited to 64 MiB decoded data, 256 MiB compressed reads and
 65,536 blocks. A block is limited to 16 MiB. Native extraction and PAK-overlay
 contents each have a 512 MiB aggregate budget.
 

@@ -43,7 +43,8 @@ pub(crate) async fn active_jobs(
     axum::Json(crate::active_jobs(&state))
 }
 
-/// `GET /api/file-activity`: what a running injection or restore is doing.
+/// `GET /api/file-activity`: what a running injection or restore, or the preview of one,
+/// is doing.
 pub(crate) async fn file_activity(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
 ) -> axum::Json<Option<locust_core::backup::progress::Activity>> {
@@ -51,7 +52,7 @@ pub(crate) async fn file_activity(
 }
 
 /// `POST /api/file-activity/cancel`: stop the running injection before it changes the
-/// game. The answer is false when it is too late.
+/// game, or the preview of a restore. The answer is false when it is too late.
 pub(crate) async fn cancel_file_activity(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
 ) -> axum::Json<bool> {

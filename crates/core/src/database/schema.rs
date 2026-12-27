@@ -102,6 +102,8 @@ pub(super) fn init_schema(conn: &Connection) -> Result<()> {
             message TEXT NOT NULL,
             resolved INTEGER NOT NULL DEFAULT 0
         );
+        CREATE INDEX IF NOT EXISTS idx_validation_issues_entry
+            ON validation_issues(entry_id);
 
         CREATE TABLE IF NOT EXISTS translation_runs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

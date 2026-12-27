@@ -431,37 +431,48 @@ pub struct BackupStorageUsage {
 
 type PayloadIndex = BTreeMap<(u64, String), Vec<PathBuf>>;
 
-fn try_link_payload(
-    candidates: &[PathBuf],
-    destination: &Path,
+/// A file of the game, and its place in a new backup.
+struct PayloadFile {
+    source: PathBuf,
+    destination: PathBuf,
     size: u64,
-    sha256: &str,
-    permissions: &fs::Permissions,
-    link_file: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<bool> {
-    let matches = |path: &Path| -> Result<bool> {
-        checked_absolute(path)?;
-        let meta = fs::metadata(path)?;
-        if !meta.is_file() || meta.len() != size || meta.permissions() != *permissions {
-            return Ok(false);
+    sha256: String,
+    permissions: fs::Permissions,
+}
+
+impl PayloadFile {
+    /// Share the payload of another backup that has the same content.
+    fn try_link(
+        &self,
+        candidates: &PayloadIndex,
+        link_file: &impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<bool> {
+        let usable = |path: &Path| -> Result<bool> {
+            checked_absolute(path)?;
+            let meta = fs::metadata(path)?;
+            Ok(meta.is_file() && meta.len() == self.size && meta.permissions() == self.permissions)
+        };
+        let key = (self.size, self.sha256.clone());
+        for candidate in candidates.get(&key).into_iter().flatten() {
+            // Manifests are only an index: missing, damaged, or unsafe payloads are
+            // never trusted. A different permission set also needs its own copy.
+            if !usable(candidate).unwrap_or(false)
+                || link_file(candidate, &self.destination).is_err()
+            {
+                continue;
+            }
+            // Only the linked name is hashed: the candidate can change until then.
+            // Unlink before copying; never truncate a shared inode.
+            let linked = usable(&self.destination).and_then(|usable| {
+                Ok(usable && sha256_file(&self.destination)? == (self.sha256.clone(), self.size))
+            });
+            if linked.unwrap_or(false) {
+                return Ok(true);
+            }
+            fs::remove_file(&self.destination)?;
         }
-        let (digest, actual_size) = sha256_file(path)?;
-        Ok(actual_size == size && digest == sha256)
-    };
-    for candidate in candidates {
-        // Manifests are only an index: missing, damaged, or unsafe payloads are
-        // never trusted. A different permission set also needs its own copy.
-        if !matches(candidate).unwrap_or(false) || link_file(candidate, destination).is_err() {
-            continue;
-        }
-        // Recheck the linked name in case the candidate changed between hashing
-        // and linking. Unlink before copying; never truncate a shared inode.
-        if matches(destination).unwrap_or(false) {
-            return Ok(true);
-        }
-        fs::remove_file(destination)?;
+        Ok(false)
     }
-    Ok(false)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -617,6 +628,23 @@ pub(crate) fn refuse_unfinished_restore(root: &Path, restoring: Option<&str>) ->
          \"{}\" to go on with the files as they are",
         crate::injection_transaction::display_path(&mark).display()
     )))
+}
+
+fn is_staged_restore(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(".locust-restore-")?.strip_suffix(".tmp"))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// The files that a killed restore was writing in this folder of the game.
+fn remove_staged_restores(dir: &Path) {
+    let Ok(items) = fs::read_dir(dir) else { return };
+    for item in items.flatten() {
+        if is_staged_restore(&item.file_name()) && item.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = fs::remove_file(item.path());
+        }
+    }
 }
 
 fn failure(message: impl Into<String>) -> LocustError {
@@ -880,6 +908,7 @@ fn preview_created_outputs(
     let mut removals = BTreeMap::new();
     let mut directories = Vec::new();
     let mut compiled = Vec::new();
+    let stopped = target.join(UNFINISHED_RESTORE).is_file();
     let mut walk = WalkDir::new(target)
         .follow_links(false)
         .min_depth(1)
@@ -903,6 +932,9 @@ fn preview_created_outputs(
             .to_owned();
         if relative == Path::new(UNFINISHED_RESTORE) {
             continue; // it goes when this restore ends
+        }
+        if stopped && entry.file_type().is_file() && is_staged_restore(entry.file_name()) {
+            continue; // this restore removes it
         }
         let key = output_key(&relative);
         let meta = fs::symlink_metadata(entry.path())?;
@@ -1051,7 +1083,7 @@ impl BackupManager {
     fn create_backup_with_linker(
         &self,
         game_path: &Path,
-        mut link_file: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+        link_file: impl Fn(&Path, &Path) -> std::io::Result<()> + Sync,
     ) -> Result<BackupEntry> {
         let source = checked_absolute(game_path)?.canonicalize()?;
         let kind = if source.is_dir() {
@@ -1102,8 +1134,7 @@ impl BackupManager {
         let unfinished = UnfinishedBackup(Some(path.clone()));
         let payload = path.join("payload");
         fs::create_dir(&payload)?;
-        let mut copies = Vec::new();
-        let mut copy_bytes = 0u64;
+        let mut files = Vec::new();
         for (rel, entry) in &inventory {
             let dest = payload.join(rel);
             match entry {
@@ -1118,33 +1149,36 @@ impl BackupManager {
                         source.join(rel)
                     };
                     checked_absolute(&src)?;
-                    let permissions = fs::metadata(&src)?.permissions();
-                    if let Some(paths) = candidates.get(&(*size, sha256.clone())) {
-                        if try_link_payload(
-                            paths,
-                            &dest,
-                            *size,
-                            sha256,
-                            &permissions,
-                            &mut link_file,
-                        )? {
-                            continue;
-                        }
-                    }
-                    copy_bytes = copy_bytes.saturating_add(*size);
-                    copies.push((src, dest));
+                    files.push(PayloadFile {
+                        permissions: fs::metadata(&src)?.permissions(),
+                        source: src,
+                        destination: dest,
+                        size: *size,
+                        sha256: sha256.clone(),
+                    });
                 }
             }
         }
+        let workers = file_worker_count(files.len(), size_bytes);
+        let linked = bounded_file_work(&files, workers, |file| {
+            file.try_link(&candidates, &link_file)
+        })?;
+        let copies: Vec<_> = files
+            .iter()
+            .zip(linked)
+            .filter_map(|(file, linked)| (!linked).then_some(file))
+            .collect();
+        let copy_bytes = copies.iter().map(|file| file.size).sum();
         let place = format!(
             "the backup of the game in \"{}\"",
             self.backup_root.display()
         );
         crate::patch::diskspace::ensure_room(&payload, copy_bytes, &place)?;
         let workers = file_worker_count(copies.len(), copy_bytes);
-        bounded_file_work(&copies, workers, |(src, dest)| {
-            checked_absolute(src)?;
-            let mut input = fs::File::open(src)?;
+        bounded_file_work(&copies, workers, |file| {
+            let dest = &file.destination;
+            checked_absolute(&file.source)?;
+            let mut input = fs::File::open(&file.source)?;
             let permissions = input.metadata()?.permissions();
             // Payloads are immutable once published. In particular,
             // create_new must never open an existing hard link to write.
@@ -1449,10 +1483,12 @@ impl BackupManager {
             backup_dir.clone()
         };
         // The backup and the game are read, and what is different is replaced.
-        progress::step(
-            progress::Step::Restore,
-            summary.size_bytes.saturating_mul(3),
-        );
+        let (step, times) = if dry_run {
+            (progress::Step::Check, 2)
+        } else {
+            (progress::Step::Restore, 3)
+        };
+        progress::step(step, summary.size_bytes.saturating_mul(times));
         let inventory = scan(&payload, v2.is_none())?;
         // Older backups must not resurrect an insertion journal from another
         // point in time. Current backups exclude only recognized recovery data.
@@ -1581,6 +1617,12 @@ impl BackupManager {
             crate::export::write_file_atomically(&mark, |file| {
                 file.write_all(backup_id.as_bytes())
             })?;
+        }
+        if started {
+            let folders: BTreeSet<_> = (inventory.keys())
+                .filter_map(|rel| destination(rel).parent().map(Path::to_path_buf))
+                .collect();
+            folders.iter().for_each(|dir| remove_staged_restores(dir));
         }
         for (rel, entry) in &inventory {
             let size = match entry {
@@ -1930,6 +1972,7 @@ impl BackupManager {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     thread_local! {
         pub(super) static REFERENCE_PROFILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
@@ -3776,9 +3819,9 @@ mod tests {
         let manager = BackupManager::new(root.path().to_owned());
         let first = manager.create_backup(game.path()).unwrap();
         let before = fs::metadata(&source).unwrap();
-        let mut attempts = 0;
+        let attempts = AtomicUsize::new(0);
         let result = manager.create_backup_with_linker(game.path(), |_, _| {
-            attempts += 1;
+            attempts.fetch_add(1, Ordering::SeqCst);
             fs::write(&source, b"modified")?;
             fs::File::options()
                 .write(true)
@@ -3789,7 +3832,7 @@ mod tests {
                 "force independent copy after source drift",
             ))
         });
-        assert!(attempts >= 1);
+        assert!(attempts.into_inner() >= 1);
         assert!(result.is_err());
         assert_eq!(fs::metadata(&source).unwrap().len(), before.len());
         assert_eq!(
@@ -3838,22 +3881,55 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_backup_reads_the_game_four_times() {
+        let game = create_game_dir();
+        let root = tempdir();
+        let manager = BackupManager::new(root.path().to_owned());
+        let first = manager.create_backup(game.path()).unwrap();
+        let progress = std::sync::Arc::new(progress::Progress::default());
+        let read = progress::track(&progress, || {
+            manager.create_backup(game.path()).unwrap();
+            progress.now().unwrap().done
+        });
+        // The game before and after, each linked file, and the finished backup.
+        assert_eq!(read, first.size_bytes * 4);
+    }
+
+    #[test]
+    fn a_restore_preview_shows_what_it_reads() {
+        let game = create_game_dir();
+        let root = tempdir();
+        let manager = BackupManager::new(root.path().to_owned());
+        let backup = manager.create_backup(game.path()).unwrap();
+        let progress = std::sync::Arc::new(progress::Progress::default());
+        let read = progress::track(&progress, || {
+            manager.preview_restore(&backup.id).unwrap();
+            progress.now().unwrap()
+        });
+        assert_eq!(read.step, progress::Step::Check);
+        assert_eq!(
+            (read.done, read.total),
+            (backup.size_bytes * 2, backup.size_bytes * 2)
+        );
+    }
+
+    #[test]
     fn backup_dedupe_link_failure_falls_back_to_copy() {
         let game = create_game_dir();
         let root = tempdir();
         let manager = BackupManager::new(root.path().to_owned());
         let first = manager.create_backup(game.path()).unwrap();
-        let mut attempts = 0;
+        let attempts = AtomicUsize::new(0);
         let second = manager
             .create_backup_with_linker(game.path(), |_, _| {
-                attempts += 1;
+                attempts.fetch_add(1, Ordering::SeqCst);
                 Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "injected hard-link failure",
                 ))
             })
             .unwrap();
-        assert_eq!(attempts, first.file_count);
+        assert_eq!(attempts.into_inner(), first.file_count);
         for (rel, entry) in scan_source(game.path()).unwrap() {
             if matches!(entry, InventoryEntry::File { .. }) {
                 assert_payload_sharing(&first, &second, &rel, false);
@@ -3878,15 +3954,15 @@ mod tests {
         fs::write(game.path().join("a"), b"original").unwrap();
         let manager = BackupManager::new(root.path().to_owned());
         let first = manager.create_backup(game.path()).unwrap();
-        let mut attempts = 0;
+        let attempts = AtomicUsize::new(0);
         let second = manager
             .create_backup_with_linker(game.path(), |from, to| {
-                attempts += 1;
+                attempts.fetch_add(1, Ordering::SeqCst);
                 fs::write(from, b"corrupt!")?;
                 fs::hard_link(from, to)
             })
             .unwrap();
-        assert_eq!(attempts, 1);
+        assert_eq!(attempts.into_inner(), 1);
         assert_payload_sharing(&first, &second, Path::new("a"), false);
         assert_eq!(fs::read(first.path.join("payload/a")).unwrap(), b"corrupt!");
         assert_eq!(
@@ -4267,6 +4343,10 @@ mod tests {
         fs::write(game.join("one.txt"), "original").unwrap();
         let mark = game.join(UNFINISHED_RESTORE);
         fs::write(&mark, &first.id).unwrap();
+        let staged = game.join(format!(".locust-restore-{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&staged, "orig").unwrap();
+        let other = game.join(".locust-restore-notes.tmp");
+        fs::write(&other, "not Locust's").unwrap();
 
         let error = crate::project::lock_game_source(&game).err().unwrap();
         assert!(error.to_string().contains(&first.id), "{error}");
@@ -4275,11 +4355,14 @@ mod tests {
         assert_eq!(fs::read(game.join("two.txt")).unwrap(), b"dos");
 
         let preview = manager.preview_restore(&first.id).unwrap();
-        assert!(preview.kept.is_empty());
+        assert_eq!(preview.kept.len(), 1); // the other file
         assert!(mark.exists());
+        assert!(staged.exists());
         manager.restore(&first.id).unwrap();
         assert_eq!(fs::read(game.join("two.txt")).unwrap(), b"original");
         assert!(!mark.exists());
+        assert!(!staged.exists());
+        assert!(other.exists());
         crate::project::lock_game_source(&game).unwrap();
     }
 

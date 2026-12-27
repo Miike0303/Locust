@@ -223,9 +223,6 @@ pub fn read_index(path: &Path) -> Result<IoStoreIndex> {
     let mut records = Vec::new();
     let mut total_virtual_paths = 0usize;
     for (name, chunk_index) in names {
-        if !is_locres_record_name(&name) {
-            continue;
-        }
         let virtual_path =
             mounted_resource_path(&mount_point, &name).map_err(|e| invalid(e.message))?;
         total_virtual_paths = total_virtual_paths
@@ -338,6 +335,7 @@ fn component(strings: &[String], index: u32) -> Result<&str> {
     Ok(name)
 }
 
+/// The mount point, and the name and chunk of each LocRes file.
 fn read_directory(data: &[u8], chunk_count: usize) -> Result<(String, Vec<(String, u32)>)> {
     let mut r = Reader { data, pos: 0 };
     let mount = r.string()?;
@@ -395,6 +393,11 @@ fn read_directory(data: &[u8], chunk_count: usize) -> Result<(String, Vec<(Strin
                 return Err(invalid("IoStore directory chunk index out of range"));
             }
             let part = component(&strings, file[0])?;
+            // A big game has hundreds of thousands of files without text.
+            if !is_locres_record_name(part) {
+                file_id = file[1];
+                continue;
+            }
             let name = if prefix.is_empty() {
                 part.to_string()
             } else {

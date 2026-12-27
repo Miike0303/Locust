@@ -12,6 +12,7 @@ mod history;
 mod html_ids;
 mod memory;
 mod moved_rows;
+mod neighbors;
 mod provenance;
 mod run_lease;
 #[cfg(test)]
