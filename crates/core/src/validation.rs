@@ -743,7 +743,9 @@ pub(crate) fn is_solved(stored: &serde_json::Value, entry: &StringEntry) -> bool
     };
     let one_of_many = matches!(
         kind,
-        ValidationKind::MissingPlaceholder { .. } | ValidationKind::ExtraPlaceholder { .. }
+        ValidationKind::MissingPlaceholder { .. }
+            | ValidationKind::ExtraPlaceholder { .. }
+            | ValidationKind::EngineCode { .. }
     );
     let same = |issue: &ValidationIssue| {
         if one_of_many {
@@ -762,6 +764,118 @@ pub(crate) fn is_solved(stored: &serde_json::Value, entry: &StringEntry) -> bool
     !Validator::validate_entry(entry)
         .iter()
         .any(|issue| same(issue) || invalid(issue))
+}
+
+/// What Ren'Py reads as code: `[...]`, `{...}`, or an opening bracket without its end.
+/// A doubled or escaped opening bracket is text, and so is a `{#comment}`, which is not shown.
+fn renpy_marks(text: &str) -> BTreeSet<&str> {
+    let bytes = text.as_bytes();
+    let mut marks = BTreeSet::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let open = bytes[at];
+        // Rows keep the escapes of the script: `\\[` is a bracket as well.
+        if open == b'\\' {
+            at += 2;
+            continue;
+        }
+        if !matches!(open, b'[' | b'{') {
+            at += 1;
+            continue;
+        }
+        if bytes.get(at + 1) == Some(&open) {
+            at += 2;
+            continue;
+        }
+        let mut depth = 0;
+        let end = text[at..].bytes().position(|byte| {
+            match byte {
+                b'[' if open == b'[' => depth += 1,
+                b']' if open == b'[' => depth -= 1,
+                b'}' if open == b'{' => return true,
+                _ => {}
+            }
+            open == b'[' && depth == 0
+        });
+        let Some(end) = end else {
+            marks.insert(&text[at..=at]);
+            break;
+        };
+        let mark = &text[at..=at + end];
+        if !mark.starts_with("{#") {
+            marks.insert(mark);
+        }
+        at += end + 1;
+    }
+    marks
+}
+
+/// The C# number formats of a text, such as `{0:N0}` and `{1,5}`.
+fn number_formats(text: &str) -> BTreeSet<&str> {
+    let inside = |part: &str| {
+        let end = part.find(['{', '}'])?;
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        let (width, format) = part[digits..end]
+            .split_once(':')
+            .unwrap_or((&part[digits..end], ""));
+        let width = width.strip_prefix(',').map_or(width.is_empty(), |width| {
+            width.trim_start_matches('-').parse::<u8>().is_ok()
+        });
+        // `N0`, `D2` or `#,##0.00`. A date or a plural rule can change with the language.
+        let letter = format.trim_start_matches(|c: char| "cCdDeEfFgGnNpPrRxX".contains(c));
+        let number = (format.len() - letter.len() <= 1
+            && letter.bytes().all(|byte| byte.is_ascii_digit()))
+            || format.bytes().all(|byte| b"0#.,%".contains(&byte));
+        let known = digits > 0 && digits < end && width && number;
+        (known && part[end..].starts_with('}')).then_some(end)
+    };
+    text.match_indices('{')
+        .filter_map(|(at, _)| Some(&text[at..at + inside(&text[at + 1..])? + 2]))
+        .collect()
+}
+
+/// Codes of the engine that the scanner of placeholders does not know, and that
+/// the source does not have (true) or has alone (false).
+fn changed_codes(entry: &StringEntry, translation: &str) -> Vec<(String, bool)> {
+    let format = match entry.metadata.get(crate::models::FORMAT_ID_METADATA_KEY) {
+        Some(id) => id.as_str(),
+        // Ren'Py rows do not name their format.
+        None => {
+            let extension = entry.file_path.extension().and_then(|text| text.to_str());
+            let scripts = ["rpy", "rpym", "rpyc", "rpymc", "rpa"];
+            let renpy = extension.is_some_and(|text| {
+                scripts
+                    .iter()
+                    .any(|script| text.eq_ignore_ascii_case(script))
+            });
+            renpy.then_some("renpy")
+        }
+    };
+    let physical = entry.injection_source().unwrap_or(&entry.source);
+    match format {
+        Some("renpy") => {
+            let mut known = renpy_marks(&entry.source);
+            known.extend(renpy_marks(physical));
+            // The game shows such a source as it is, without reading codes in it.
+            if known.contains("[") || known.contains("{") {
+                return Vec::new();
+            }
+            let marks = renpy_marks(translation);
+            let extra = marks.difference(&known);
+            extra.map(|mark| (mark.to_string(), true)).collect()
+        }
+        Some("unity") => {
+            let (source, translated) = (number_formats(physical), number_formats(translation));
+            let missing = source
+                .difference(&translated)
+                .map(|f| (f.to_string(), false));
+            let extra = translated
+                .difference(&source)
+                .map(|f| (f.to_string(), true));
+            missing.chain(extra).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 impl Validator {
@@ -881,6 +995,34 @@ impl Validator {
             Err(error) => issues.push(invalid_provenance_issue(entry, &error.into())),
         }
 
+        if !translation.trim().is_empty() {
+            for (placeholder, extra) in changed_codes(entry, translation) {
+                let message = if extra {
+                    format!("the game reads {placeholder} as code, and the source does not have it")
+                } else {
+                    format!("the translation lost {placeholder}")
+                };
+                let reported = |issue: &ValidationIssue| match &issue.kind {
+                    ValidationKind::ExtraPlaceholder { placeholder: known }
+                    | ValidationKind::MissingPlaceholder { placeholder: known } => {
+                        *known == placeholder
+                    }
+                    _ => false,
+                };
+                if !issues.iter().any(reported) {
+                    issues.push(ValidationIssue {
+                        entry_id: entry.id.clone(),
+                        kind: ValidationKind::EngineCode {
+                            code: placeholder.clone(),
+                            missing: !extra,
+                        },
+                        message,
+                        source: None,
+                    });
+                }
+            }
+        }
+
         // Representability is independent of binary-slot capacity and never
         // changes the semantic translation or its immutable pivot provenance.
         issues.extend(unencodable_translation_issue(entry).or_else(|| shift_jis_skip_issue(entry)));
@@ -956,6 +1098,7 @@ impl Validator {
                 ValidationKind::InconsistentTranslation { .. } => "InconsistentTranslation",
                 ValidationKind::NumberMismatch { .. } => "NumberMismatch",
                 ValidationKind::JapaneseLeft { .. } => "JapaneseLeft",
+                ValidationKind::EngineCode { .. } => "EngineCode",
                 ValidationKind::InvalidInjectionProvenance { .. } => "InvalidInjectionProvenance",
                 ValidationKind::StaleTranslation => "StaleTranslation",
             };
@@ -1010,6 +1153,75 @@ mod tests {
             e.status = StringStatus::Translated;
         }
         e
+    }
+
+    #[test]
+    fn brackets_that_the_engine_cannot_read_are_reported() {
+        let report = |format: &str, source: &str, translation: &str| {
+            let mut entry = make_entry("e1", source, Some(translation));
+            let key = crate::models::FORMAT_ID_METADATA_KEY;
+            entry.metadata.insert(key.into(), format.into());
+            let mut codes = Vec::new();
+            for issue in Validator::validate_entry(&entry) {
+                match issue.kind {
+                    ValidationKind::EngineCode { code, missing } => {
+                        codes.push(format!("{}{code}", if missing { '-' } else { '+' }))
+                    }
+                    ValidationKind::ExtraPlaceholder { placeholder } => {
+                        codes.push(format!("known {placeholder}"))
+                    }
+                    _ => {}
+                }
+            }
+            codes
+        };
+        for (source, translation, expected) in [
+            ("(laughs)", "[se ríe]", vec!["+[se ríe]"]),
+            ("(laughs)", "{se ríe} Hola", vec!["+{se ríe}"]),
+            ("Hello", "Hola [", vec!["+["]),
+            ("Hello", "Hola {b", vec!["+{"]),
+            ("Hello", "Hola [risas]", vec!["known [risas]"]),
+            ("Hello", "[[se ríe] y {{canta}", vec![]),
+            ("Hello", "Hola{#nota de voz}", vec![]),
+            ("Hello", r"\[se ríe] \{canta ya}", vec![]),
+            ("Hello", r"\\[se ríe]\", vec!["+[se ríe]"]),
+            ("Pay [price(2)[0]]", "Paga [price(2)[0]]", vec![]),
+            ("Pay [price(2)]", "Paga [precio(2)]", vec!["+[precio(2)]"]),
+            ("Press [ now", "Pulsa [ ya [de una vez]", vec![]),
+        ] {
+            assert_eq!(
+                report("renpy", source, translation),
+                expected,
+                "{translation}"
+            );
+        }
+        for (source, translation, expected) in [
+            ("Gold {0:N0}", "Oro", vec!["-{0:N0}"]),
+            ("Gold {0:N0}", "Oro {0:N0", vec!["-{0:N0}"]),
+            ("{0:N0} gold, {1,5}", "{1,5}: {0:N0} de oro", vec![]),
+            ("Gold", "Oro {0:D2}", vec!["+{0:D2}"]),
+            (
+                "{0:#,##0.0} {1,-5:F1}",
+                "Oro",
+                vec!["-{0:#,##0.0}", "-{1,-5:F1}"],
+            ),
+            ("{0:MM/dd}", "{0:dd/MM}", vec![]),
+            ("{0:plural:coin|coins}", "{0:plural:moneda|monedas}", vec![]),
+            ("(laughs)", "[se ríe] {a: b}", vec![]),
+        ] {
+            assert_eq!(
+                report("unity", source, translation),
+                expected,
+                "{translation}"
+            );
+        }
+        assert!(report("rpgmaker-mv", "(laughs)", "[se ríe] {0:N0").is_empty());
+        // As the extraction leaves them, without a format.
+        for (file, reports) in [("game/script.rpy", 1), ("game/archive.RPA", 1), ("a.ks", 0)] {
+            let mut entry = make_entry("e1", "(laughs)", Some("[se ríe]"));
+            entry.file_path = file.into();
+            assert_eq!(Validator::validate_entry(&entry).len(), reports, "{file}");
+        }
     }
 
     #[test]

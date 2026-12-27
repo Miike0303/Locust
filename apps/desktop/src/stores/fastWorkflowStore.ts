@@ -26,7 +26,7 @@ import { useProjectStore } from "./projectStore";
 import { useQueueStore } from "./queueStore";
 
 /** The injection writes texts with these issues; it refuses the others, also when the user ignored them. */
-const writableIssue = (kind: string) => qaIsAdvisoryKind(kind) || ["ExceedsCharLimit", "EmptyTranslation"].includes(kind);
+const writableIssue = (kind: string) => qaIsAdvisoryKind(kind) || ["ExceedsCharLimit", "EmptyTranslation", "EngineCode"].includes(kind);
 
 interface FastWorkflowStore {
   receipt: FastWorkflowReceipt | null;

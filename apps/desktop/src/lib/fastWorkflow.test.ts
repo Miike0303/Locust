@@ -1660,9 +1660,12 @@ test("an ignored issue lets the workflow go on, except a text that the injection
   const placeholder = { entry_id: "b", kind: { MissingPlaceholder: { placeholder: "{name}" } } };
   const tooLong = { entry_id: "b", kind: { ExceedsBinarySlot: { encoding: "utf8", limit: 4, actual: 9 } } };
   const same = { entry_id: "c", kind: "IdenticalToSource" };
+  const code = { entry_id: "d", kind: { EngineCode: { code: "[se ríe]", missing: false } } };
   for (const [issues, by_kind, ignored, open] of [
     [[long, same], { ExceedsCharLimit: 1, IdenticalToSource: 1 }, [0], 1],
     [[long, long], { ExceedsCharLimit: 2 }, [1], undefined],
+    [[code], { EngineCode: 1 }, [0], 0],
+    [[code], { EngineCode: 1 }, [], undefined],
     [[placeholder], { MissingPlaceholder: 1 }, [0], undefined],
     [[tooLong], { ExceedsBinarySlot: 1 }, [0], undefined],
   ] as const) {

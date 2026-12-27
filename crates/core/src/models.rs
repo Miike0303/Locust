@@ -576,6 +576,12 @@ pub enum ValidationKind {
     JapaneseLeft {
         text: String,
     },
+    /// The game would read this part as code, or lost a code of the source. The
+    /// injection writes the text: unlike a placeholder, it is not certain.
+    EngineCode {
+        code: String,
+        missing: bool,
+    },
     InvalidInjectionProvenance {
         /// Display detail only; excluded from the ignored-issue identity.
         #[serde(
