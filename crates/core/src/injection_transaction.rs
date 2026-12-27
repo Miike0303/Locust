@@ -822,6 +822,20 @@ pub(crate) fn refuse_add_over_direct(selection: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The languages with files that Add wrote and nothing replaced or undid.
+pub(crate) fn added_languages(root: &Path) -> Result<BTreeSet<String>> {
+    let root = root_for(root)?;
+    let active = load(&root)?;
+    let generations = committed_generations(&root)?;
+    let mut languages = BTreeSet::new();
+    for (index, _) in committed_owners(&generations)?.into_values() {
+        let identity = committed_identity(&generations[index], active.as_ref())?;
+        let added = identity.filter(|id| id.mode == Some(InjectionMode::Add));
+        languages.extend(added.and_then(|id| id.language));
+    }
+    Ok(languages)
+}
+
 fn unrecorded_direct_output(
     selection: &Path,
     recording: Option<&crate::database::InjectionRecording>,

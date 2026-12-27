@@ -330,7 +330,7 @@ pub fn inject_direct(
     } else {
         game_path
     };
-    let (run, report, outcomes) = crate::injection_transaction::run_with_backup(
+    let (run, mut report, outcomes) = crate::injection_transaction::run_with_backup(
         game_path,
         format_id,
         languages.first().map(String::as_str),
@@ -354,6 +354,20 @@ pub fn inject_direct(
             discard_direct_noop_backup(db, backup_manager, run, report, outcomes)
         },
     )?;
+    if plugin.add_needs_original_scripts() && !report.files_written.is_empty() {
+        let mut added =
+            crate::injection_transaction::added_languages(recording_root).unwrap_or_default();
+        added.retain(|language| !languages.contains(language));
+        if !added.is_empty() {
+            report.warnings.push(format!(
+                "the game no longer shows all the text of the languages that were added to it ({}): \
+                 they need its original text. To keep several languages, restore the backup from \
+                 before the first Direct injection, saved games included, and use Add for each \
+                 of them.",
+                added.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
     let pristine_backup_id = db
         .get_injection(languages.first().map(String::as_str))?
         .filter(|record| crate::database::paths_identical(&record.root, recording_root))

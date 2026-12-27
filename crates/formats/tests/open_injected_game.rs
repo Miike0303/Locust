@@ -468,6 +468,25 @@ async fn a_language_is_not_added_to_a_game_with_a_direct_translation() {
     assert!(fixture.game.join("game/tl/fr").is_dir());
 }
 
+/// The translated script no longer has the lines that the added language names.
+#[tokio::test]
+async fn a_direct_translation_says_which_added_languages_it_hides() {
+    for (language, hides) in [("fr", true), ("es", false)] {
+        let fixture = Fixture::new().await;
+        fixture.inject(OutputMode::Add).await;
+        let (registry, db, game) = (&fixture.registry, &fixture.db, &fixture.game);
+        let languages = [language.to_string()];
+        let report =
+            inject_direct(registry, db, &fixture.backups(), game, "renpy", &languages).unwrap();
+        let mut warnings = report.warnings.iter();
+        assert_eq!(
+            warnings.any(|text| text.contains("added to it (es)")),
+            hides,
+            "{report:?}"
+        );
+    }
+}
+
 /// The archive of the patch goes before the one of the game.
 #[tokio::test]
 async fn a_patch_with_an_archive_of_its_own_asks_too() {
